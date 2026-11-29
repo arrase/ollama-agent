@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from collections.abc import Sequence
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -393,9 +394,9 @@ class TestQueueDrainingBehavior(unittest.IsolatedAsyncioTestCase):
             streamed_prompts: list[str] = []
 
             async def fake_stream_events(
-                _rt: object, prompt: str | Command[object], _renderer: object, *, auto_close: bool = True
+                _rt: object, prompt: str | Command[object], _renderer: object, *, pinned_skills: Sequence[str] = ()
             ) -> None:
-                _ = auto_close
+                _ = pinned_skills
                 if isinstance(prompt, str):
                     streamed_prompts.append(prompt)
 
@@ -546,9 +547,9 @@ class TestToolApprovalModalAndQueue(unittest.IsolatedAsyncioTestCase):
             mock_interrupt.value = {"action_requests": [{"name": "read_file", "args": {"path": "main.py"}}]}
 
             async def fake_stream(
-                rt: object, _prompt: object, renderer: StreamingRenderer, *, auto_close: bool = True
+                rt: object, _prompt: object, renderer: StreamingRenderer, *, pinned_skills: Sequence[str] = ()
             ) -> None:
-                _ = auto_close
+                _ = pinned_skills
                 await renderer.handle_interrupt(
                     {"interrupts": [mock_interrupt]},
                     rt,
@@ -598,9 +599,9 @@ class TestToolApprovalModalAndQueue(unittest.IsolatedAsyncioTestCase):
             processed_calls: list[object] = []
 
             async def fake_stream_events(
-                _rt: object, prompt: str | Command[object], _renderer: object, *, auto_close: bool = True
+                _rt: object, prompt: str | Command[object], _renderer: object, *, pinned_skills: Sequence[str] = ()
             ) -> None:
-                _ = auto_close
+                _ = pinned_skills
                 processed_calls.append(prompt)
 
             with patch("ollama_agent.interfaces.tui.app.stream_agent_events", side_effect=fake_stream_events):
@@ -794,9 +795,9 @@ class TestSessionTransitionsWithQueue(unittest.IsolatedAsyncioTestCase):
             streamed: list[str] = []
 
             async def fake_stream_events(
-                _rt: object, prompt: str | Command[object], _renderer: object, *, auto_close: bool = True
+                _rt: object, prompt: str | Command[object], _renderer: object, *, pinned_skills: Sequence[str] = ()
             ) -> None:
-                _ = auto_close
+                _ = pinned_skills
                 if isinstance(prompt, str):
                     streamed.append(prompt)
 
@@ -833,9 +834,9 @@ class TestSessionTransitionsWithQueue(unittest.IsolatedAsyncioTestCase):
             streamed: list[str] = []
 
             async def fake_stream_events(
-                _rt: object, prompt: str | Command[object], _renderer: object, *, auto_close: bool = True
+                _rt: object, prompt: str | Command[object], _renderer: object, *, pinned_skills: Sequence[str] = ()
             ) -> None:
-                _ = auto_close
+                _ = pinned_skills
                 if isinstance(prompt, str):
                     streamed.append(prompt)
 
@@ -869,9 +870,9 @@ class TestSessionTransitionsWithQueue(unittest.IsolatedAsyncioTestCase):
             streamed: list[str] = []
 
             async def fake_stream_events(
-                _rt: object, prompt: str | Command[object], _renderer: object, *, auto_close: bool = True
+                _rt: object, prompt: str | Command[object], _renderer: object, *, pinned_skills: Sequence[str] = ()
             ) -> None:
-                _ = auto_close
+                _ = pinned_skills
                 if isinstance(prompt, str):
                     streamed.append(prompt)
 
@@ -906,10 +907,10 @@ class TestSessionTransitionsWithQueue(unittest.IsolatedAsyncioTestCase):
                         prompt: str | Command[object],
                         _renderer: object,
                         *,
-                        auto_close: bool = True,
+                        pinned_skills: Sequence[str] = (),
                         streamed: list[str] = streamed,
                     ) -> None:
-                        _ = auto_close
+                        _ = pinned_skills
                         if isinstance(prompt, str):
                             streamed.append(prompt)
 

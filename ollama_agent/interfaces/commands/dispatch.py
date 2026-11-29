@@ -155,12 +155,11 @@ def build_cli_handlers(
         ("rag", "delete"): lambda: delete_rag_database(_get_rag_ctx(), args.name),
         ("rag", "add"): rag_add,
         ("skill", "list"): lambda: list_skills(skills_ctx),
-        ("skill", "show"): lambda: show_skill(skills_ctx, args.skill_id),
-        ("skill", "delete"): lambda: delete_skill(skills_ctx, args.skill_id),
+        ("skill", "show"): lambda: show_skill(skills_ctx, args.name),
+        ("skill", "delete"): lambda: delete_skill(skills_ctx, args.name),
         ("skill", "create"): lambda: create_skill(
             skills_ctx,
-            args.skill_id,
-            name=args.name,
+            args.name,
             description=args.description,
             instructions=args.instructions,
             force=args.force,
@@ -307,16 +306,18 @@ class REPLEnvironment:
             return None
         if args[0] in ("show", "delete"):
             action = args[0]
-            usage = _("Usage: /skill show <id>") if action == "show" else _("Usage: /skill delete <id>")
-            skill_id = self._require_arg(args, 1, usage)
-            if skill_id is None:
+            usage = _("Usage: /skill show <name>") if action == "show" else _("Usage: /skill delete <name>")
+            name = self._require_arg(args, 1, usage)
+            if name is None:
                 return None
             if action == "show":
-                show_skill(self.skills_ctx, skill_id)
+                show_skill(self.skills_ctx, name)
             else:
-                delete_skill(self.skills_ctx, skill_id)
+                delete_skill(self.skills_ctx, name)
             return None
-        self._error(_("Unknown skill subcommand '{sub}'. Usage: /skill [list | show <id> | delete <id>]", sub=args[0]))
+        self._error(
+            _("Unknown skill subcommand '{sub}'. Usage: /skill [list | show <name> | delete <name>]", sub=args[0])
+        )
         return None
 
     def _handle_rag_add(self, sub_args: list[str]) -> object:

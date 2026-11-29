@@ -4,15 +4,19 @@ import asyncio
 import sqlite3
 import tempfile
 import unittest
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from importlib import resources
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from deepagents import create_deep_agent
 from deepagents.backends import FilesystemBackend
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.runnables import Runnable
+from langgraph.checkpoint.memory import MemorySaver
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
@@ -35,6 +39,20 @@ _DEFAULT_INSTRUCTIONS = (
     .read_text(encoding="utf-8")
     .strip()
 )
+
+
+class _FakeToolChatModel(GenericFakeChatModel):
+    """Minimal GenericFakeChatModel subclass supporting bind_tools for DeepAgents integration tests."""
+
+    def bind_tools(
+        self,
+        tools: Sequence[object],
+        *,
+        tool_choice: str | None = None,
+        **kwargs: Any,
+    ) -> Runnable[Any, Any]:
+        _ = tools, tool_choice, kwargs
+        return self
 
 
 class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
@@ -320,6 +338,8 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
         assert "operate on a virtual root" in instructions
         assert "You have full access to the host filesystem" not in instructions
         assert "Working Directory" in instructions
+        assert "Shell paths vs. virtual paths" in instructions
+        assert "never via shell commands" not in instructions
 
     def test_prepare_instructions_context_variables(self) -> None:
         settings = Settings(
@@ -807,3 +827,74 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
             )
             assert third is not None
             assert third["memory_contents"] == {"/MEMORY.md": "updated async memory"}
+
+    def test_prepare_stream_inputs(self) -> None:
+        runtime = AgentRuntime(settings=Settings())
+
+        inputs, warnings = runtime._prepare_stream_inputs("Hello")
+        assert warnings == []
+        assert isinstance(inputs, dict)
+        assert inputs["messages"] == [{"role": "user", "content": "Hello"}]
+        assert "skills_metadata" in inputs
+        assert inputs["skills_metadata"] is None
+        assert "pinned_skills" not in inputs
+
+        pinned_inputs, pinned_warnings = runtime._prepare_stream_inputs(
+            "Create a skill", pinned_skills=("skill-creator",)
+        )
+        assert pinned_warnings == []
+        assert isinstance(pinned_inputs, dict)
+        assert pinned_inputs["skills_metadata"] is None
+        assert pinned_inputs["pinned_skills"] == ["skill-creator"]
+
+        cmd: Command[Any] = Command(resume={"decisions": [{"type": "approve"}]})
+        cmd_inputs, cmd_warnings = runtime._prepare_stream_inputs(cmd, pinned_skills=("skill-creator",))
+        assert cmd_inputs is cmd
+        assert cmd_warnings == []
+
+    async def test_skills_live_reload_and_pinning_integration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            skills_dir = root / "skills"
+            (skills_dir / "alpha").mkdir(parents=True)
+            (skills_dir / "alpha" / "SKILL.md").write_text(
+                "---\nname: alpha\ndescription: Alpha skill\n---\n\nAlpha instructions body.\n",
+                encoding="utf-8",
+            )
+            backend = FilesystemBackend(root_dir=root, virtual_mode=True)
+            model = _FakeToolChatModel(messages=iter([AIMessage(content="Turn 1"), AIMessage(content="Turn 2")]))
+            graph = create_deep_agent(
+                model=model,
+                backend=backend,
+                skills=["/skills/"],
+                checkpointer=MemorySaver(),
+            )
+            runtime = AgentRuntime(settings=Settings(), thread_id="live-reload-thread")
+            runtime.graph = graph
+            config: Any = {"configurable": {"thread_id": runtime.thread_id}}
+
+            # Turn 1: discovers initial skill on disk
+            _ = [e async for e in runtime.run_streamed("Turn 1 prompt")]
+            state_t1 = await graph.aget_state(config)
+            assert [s["name"] for s in state_t1.values["skills_metadata"]] == ["alpha"]
+
+            # Write a new skill to disk between turns on the same thread
+            (skills_dir / "beta").mkdir(parents=True)
+            (skills_dir / "beta" / "SKILL.md").write_text(
+                "---\nname: beta\ndescription: Beta skill\n---\n\nBeta instructions body.\n",
+                encoding="utf-8",
+            )
+
+            # Turn 2: live-reloads new skill and pins 'alpha' via SkillsMiddleware
+            _ = [e async for e in runtime.run_streamed("Turn 2 prompt", pinned_skills=("alpha",))]
+            state_t2 = await graph.aget_state(config)
+            assert sorted(s["name"] for s in state_t2.values["skills_metadata"]) == ["alpha", "beta"]
+
+            pinned_messages = [
+                m
+                for m in state_t2.values["messages"]
+                if isinstance(m, HumanMessage) and m.additional_kwargs.get("lc_source") == "pinned_skill"
+            ]
+            assert len(pinned_messages) == 1
+            assert '<skill name="alpha"' in str(pinned_messages[0].content)
+            assert "Alpha instructions body." in str(pinned_messages[0].content)

@@ -14,7 +14,7 @@ from typing import Any
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.types import Overwrite
 
-from ..core.common import extract_text
+from ..core.common import extract_text, is_pinned_skill_message
 from ..i18n import _
 from ..settings.paths import HISTORY_DB_PATH
 
@@ -90,7 +90,7 @@ def load_past_user_prompts(db_path: Path = HISTORY_DB_PATH) -> list[str]:
             for typ, val in cursor.fetchall():
                 msg_list, _is_overwrite = _deserialize_messages(typ, val)
                 for msg in msg_list:
-                    if msg.type in ("human", "user"):
+                    if msg.type in ("human", "user") and not is_pinned_skill_message(msg):
                         text = extract_text(msg.content).strip()
                         if text and text not in seen:
                             seen.add(text)
@@ -185,6 +185,8 @@ def _format_snippet(role: str, text: str) -> str:
 def _extract_dialogue(msgs: list[Any]) -> list[tuple[str, str]]:
     dialogue: list[tuple[str, str]] = []
     for msg in msgs:
+        if is_pinned_skill_message(msg):
+            continue
         if msg.type in ("human", "ai", "user", "assistant", "tool"):
             text = extract_text(msg.content).strip()
             if text:

@@ -304,9 +304,9 @@ Slash commands provide complete control over model parameters, persistent sessio
 | `/task create` | `/task create [<id>]` | Launch an interactive agent-guided flow to create and save a new task. |
 | `/task delete` | `/task delete <id>` | Delete a saved task file. |
 | `/skill list` | `/skill list` | List all discovered procedural skills. See [Agent Skills](skills.md). |
-| `/skill show` | `/skill show <id>` | Display instructions and metadata for a specific skill. |
-| `/skill create` | `/skill create [<id>]` | Launch an interactive agent-guided flow to author a new skill package. |
-| `/skill delete` | `/skill delete <id>` | Delete a skill package from disk. |
+| `/skill show` | `/skill show <name>` | Display instructions and metadata for a specific skill. |
+| `/skill create` | `/skill create [<name>]` | Launch an interactive agent-guided flow to author a new skill package. |
+| `/skill delete` | `/skill delete <name>` | Delete a skill package from disk. |
 
 ### Knowledge & RAG
 
@@ -446,7 +446,6 @@ ollama-agent skill show api-design
 
 # Create a new skill
 ollama-agent skill create api-design \
-    --name "API Design Guidelines" \
     --description "RESTful and OpenAPI standards" \
     --instructions "Ensure all endpoints use nouns and camelCase properties." \
     [--force]

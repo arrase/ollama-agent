@@ -385,6 +385,91 @@ class TestDispatchAndCLI(unittest.TestCase):
             asyncio.run(handlers[("session", "export")]())
             mock_export.assert_called_once()
 
+    def test_cli_skill_create_parsing_dispatch_and_rejects_name_flag(self) -> None:
+        parser = create_argument_parser()
+        args = parser.parse_args(
+            [
+                "skill",
+                "create",
+                "git-helper",
+                "--description",
+                "Assists with git",
+                "--instructions",
+                "Run git status",
+            ]
+        )
+        assert args.command == "skill"
+        assert args.subcommand == "create"
+        assert args.name == "git-helper"
+        assert args.description == "Assists with git"
+        assert args.instructions == "Run git status"
+        assert not args.force
+        assert not hasattr(args, "skill_id")
+
+        skills_ctx = SkillsContext(console=recording_console())
+        with patch("ollama_agent.interfaces.commands.dispatch.create_skill") as mock_create:
+            handlers = build_cli_handlers(
+                args,
+                task_ctx=TasksContext(console=recording_console()),
+                rag_ctx=None,
+                skills_ctx=skills_ctx,
+                settings=Settings(),
+            )
+            handlers[("skill", "create")]()
+            mock_create.assert_called_once_with(
+                skills_ctx,
+                "git-helper",
+                description="Assists with git",
+                instructions="Run git status",
+                force=False,
+            )
+
+        args_force = parser.parse_args(
+            [
+                "skill",
+                "create",
+                "git-helper",
+                "--description",
+                "Updated",
+                "--instructions",
+                "Step 1",
+                "--force",
+            ]
+        )
+        assert args_force.force
+        with patch("ollama_agent.interfaces.commands.dispatch.create_skill") as mock_create_force:
+            handlers_force = build_cli_handlers(
+                args_force,
+                task_ctx=TasksContext(console=recording_console()),
+                rag_ctx=None,
+                skills_ctx=skills_ctx,
+                settings=Settings(),
+            )
+            handlers_force[("skill", "create")]()
+            mock_create_force.assert_called_once_with(
+                skills_ctx,
+                "git-helper",
+                description="Updated",
+                instructions="Step 1",
+                force=True,
+            )
+
+        with patch("sys.stderr", new_callable=io.StringIO), pytest.raises(SystemExit) as cm:
+            parser.parse_args(
+                [
+                    "skill",
+                    "create",
+                    "git-helper",
+                    "--name",
+                    "Git Helper",
+                    "--description",
+                    "Assists with git",
+                    "--instructions",
+                    "Run git status",
+                ]
+            )
+        assert cm.value.code == 2
+
     def test_cli_task_run_dispatch(self) -> None:
         parser = create_argument_parser()
         args = parser.parse_args(["task", "run", "my-task", "file=app.py", "--var", "mode=fast", "-y"])

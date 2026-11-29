@@ -247,7 +247,7 @@ flowchart TD
   - `manager.py`: Embedded Qdrant client, chunking strategies, and Ollama embedding pipelines.
   - `commands.py`: CLI and REPL commands for indexing, clearing, and querying RAG databases.
 - **`ollama_agent/skills/`**: Extensible agent capabilities following the Agent Skills specification.
-  - `manager.py`: Frontmatter parsing and dynamic skill loading from `.agent/skills/` and `~/.ollama-agent/skills/`.
+  - `manager.py`: Frontmatter parsing and dynamic skill loading from built-in (`/system_skills/`) and user (`~/.ollama-agent/skills/`, `/skills/`) directories.
   - `builtin/`: Bundled core skills (`mcp-configurator`, `memory-consolidator`, `skill-creator`, `task-creator`).
   - `commands.py`: Skill management and execution commands.
 - **`ollama_agent/tasks/`**: Reusable task automation.

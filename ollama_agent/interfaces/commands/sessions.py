@@ -21,7 +21,7 @@ from ...agent.episodic_memory import (
     resolve_session_id,
     search_past_conversations_in_db,
 )
-from ...core.common import extract_text
+from ...core.common import extract_text, is_pinned_skill_message
 from ...i18n import _
 from ...settings.paths import HISTORY_DB_PATH
 
@@ -164,6 +164,8 @@ def _format_exported_messages(messages: list[Any], export_title: str) -> list[st
     ]
 
     for msg in messages:
+        if is_pinned_skill_message(msg):
+            continue
         role = msg.type
         content = extract_text(msg.content)
 

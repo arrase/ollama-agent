@@ -244,11 +244,10 @@ def _add_skill_subcommands(subparsers: argparse._SubParsersAction[argparse.Argum
     skill_sub.add_parser("list", help=_("List all skills"))
 
     skill_show = skill_sub.add_parser("show", help=_("Show skill details"))
-    skill_show.add_argument("skill_id", type=str, help=_("Skill ID or prefix"))
+    skill_show.add_argument("name", type=str, help=_("Skill name or prefix"))
 
     skill_create = skill_sub.add_parser("create", help=_("Create a new skill"))
-    skill_create.add_argument("skill_id", type=str, help=_("Skill ID (directory name)"))
-    skill_create.add_argument("--name", type=str, required=True, help=_("Skill name"))
+    skill_create.add_argument("name", type=str, help=_("Skill name (directory name)"))
     skill_create.add_argument("--description", type=str, required=True, help=_("Skill description"))
     skill_create.add_argument(
         "--instructions",
@@ -259,7 +258,7 @@ def _add_skill_subcommands(subparsers: argparse._SubParsersAction[argparse.Argum
     skill_create.add_argument("--force", action="store_true", help=_("Overwrite skill if it already exists"))
 
     skill_delete = skill_sub.add_parser("delete", help=_("Delete a skill"))
-    skill_delete.add_argument("skill_id", type=str, help=_("Skill ID or prefix to delete"))
+    skill_delete.add_argument("name", type=str, help=_("Skill name or prefix to delete"))
 
 
 def _add_session_subcommands(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:

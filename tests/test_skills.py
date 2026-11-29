@@ -5,12 +5,15 @@ import unittest
 from pathlib import Path
 
 import pytest
+from deepagents.backends import CompositeBackend, FilesystemBackend
+from deepagents.middleware.skills import SkillMetadata, _list_skills
 
 from ollama_agent.settings.paths import BUILTIN_SKILLS_DIR
 from ollama_agent.skills.manager import (
     SkillManager,
     _parse_frontmatter,
     _read_skill,
+    validate_skill_name,
 )
 
 
@@ -50,10 +53,20 @@ class TestSkillsManager(unittest.TestCase):
         meta = _parse_frontmatter(text)
         assert meta["description"] == "uses --- as separator"
 
+    def test_parse_frontmatter_closing_delimiter_at_eof_without_newline_raises(self) -> None:
+        text = "---\nname: foo\ndescription: bar\n---"
+        with pytest.raises(ValueError, match="Unclosed YAML frontmatter"):
+            _parse_frontmatter(text)
+
+        skill_dir = self.skills_dir / "foo"
+        skill_dir.mkdir()
+        (skill_dir / "SKILL.md").write_text(text, encoding="utf-8")
+        with pytest.raises(ValueError, match="Unclosed YAML frontmatter"):
+            _read_skill(skill_dir)
+
     def test_create_and_get_skill(self) -> None:
         created_id = self.mgr.create(
             "git-helper",
-            name="Git Helper",
             description="Assists with git commands",
             instructions="Use git status before committing.",
         )
@@ -61,23 +74,54 @@ class TestSkillsManager(unittest.TestCase):
 
         loaded = self.mgr.get("git-helper")
         assert loaded is not None
-        assert loaded.name == "Git Helper"
+        assert loaded.name == "git-helper"
         assert loaded.description == "Assists with git commands"
         assert "Use git status" in loaded.content
 
     def test_create_existing_skill_without_overwrite_raises(self) -> None:
-        self.mgr.create("s1", name="N1", description="D1", instructions="I1")
+        self.mgr.create("s1", description="D1", instructions="I1")
         with pytest.raises(FileExistsError):
-            self.mgr.create("s1", name="N1", description="D1", instructions="I1", overwrite=False)
+            self.mgr.create("s1", description="D1", instructions="I1", overwrite=False)
 
     def test_get_missing_skill_raises(self) -> None:
         with pytest.raises(FileNotFoundError):
             self.mgr.get("nonexistent-skill")
 
+    def test_validate_skill_name_rejects_invalid_names(self) -> None:
+        invalid_names = [
+            "Git-Helper",
+            "git helper",
+            "git_helper",
+            "-git",
+            "git-",
+            "git--helper",
+            "a" * 65,
+            "",
+            "   ",
+        ]
+        for bad in invalid_names:
+            with self.subTest(name=bad), pytest.raises(ValueError):
+                validate_skill_name(bad)
+
+        assert validate_skill_name("git-helper-2") == "git-helper-2"
+        assert validate_skill_name("a" * 64) == "a" * 64
+
+    def test_windows_reserved_names_rejected_but_allowed_as_prefix(self) -> None:
+        for reserved in ("nul", "con", "aux", "prn", "com1", "lpt1"):
+            with self.subTest(name=reserved):
+                with pytest.raises(ValueError):
+                    validate_skill_name(reserved)
+                with pytest.raises(ValueError):
+                    self.mgr.create(reserved, description="Desc", instructions="Inst")
+
+        self.mgr.create("config-helper", description="Helps with config", instructions="Check config files.")
+        matches = self.mgr.find_matches("con")
+        assert [sid for sid, _ in matches] == ["config-helper"]
+
     def test_read_skill_requires_name_and_description(self) -> None:
         skill_dir = self.skills_dir / "incomplete"
         skill_dir.mkdir()
-        (skill_dir / "SKILL.md").write_text("---\nname: Only Name\n---\nbody", encoding="utf-8")
+        (skill_dir / "SKILL.md").write_text("---\nname: incomplete\n---\nbody", encoding="utf-8")
         with pytest.raises(ValueError):
             _read_skill(skill_dir)
 
@@ -85,46 +129,118 @@ class TestSkillsManager(unittest.TestCase):
         with pytest.raises(ValueError):
             _read_skill(skill_dir)
 
-        (skill_dir / "SKILL.md").write_text("---\nname: valid\ndescription: '   '\n---\nbody", encoding="utf-8")
+        (skill_dir / "SKILL.md").write_text("---\nname: incomplete\ndescription: '   '\n---\nbody", encoding="utf-8")
         with pytest.raises(ValueError):
             _read_skill(skill_dir)
 
+    def test_read_skill_rejects_spec_violations(self) -> None:
+        cases = [
+            (
+                "mismatch",
+                "---\nname: other-name\ndescription: Valid\n---\nbody\n",
+                "must match directory name",
+            ),
+            (
+                "long-desc",
+                f"---\nname: long-desc\ndescription: {'x' * 1025}\n---\nbody\n",
+                "exceeds 1024",
+            ),
+            (
+                "long-compat",
+                f"---\nname: long-compat\ndescription: Valid\ncompatibility: {'c' * 501}\n---\nbody\n",
+                "exceeds 500",
+            ),
+            (
+                "leading-blank",
+                "\n---\nname: leading-blank\ndescription: Valid\n---\nbody\n",
+                "must define non-empty",
+            ),
+            (
+                "leading-space",
+                "   ---\nname: leading-space\ndescription: Valid\n---\nbody\n",
+                "must define non-empty",
+            ),
+        ]
+        for dir_name, content, pattern in cases:
+            with self.subTest(case=dir_name):
+                skill_dir = self.skills_dir / dir_name
+                skill_dir.mkdir(parents=True, exist_ok=True)
+                (skill_dir / "SKILL.md").write_text(content, encoding="utf-8")
+                with pytest.raises(ValueError, match=pattern):
+                    _read_skill(skill_dir)
+
+    def test_read_skill_rejects_non_string_yaml_values_and_allows_numeric_name(self) -> None:
+        invalid_cases = [
+            ("true", "---\nname: true\ndescription: Valid\n---\nbody\n"),
+            ("desc-list", "---\nname: desc-list\ndescription: [a, b]\n---\nbody\n"),
+            ("desc-bool", "---\nname: desc-bool\ndescription: true\n---\nbody\n"),
+            ("desc-int", "---\nname: desc-int\ndescription: 123\n---\nbody\n"),
+            ("compat-list", "---\nname: compat-list\ndescription: Valid\ncompatibility: [python]\n---\nbody\n"),
+            ("compat-bool", "---\nname: compat-bool\ndescription: Valid\ncompatibility: true\n---\nbody\n"),
+        ]
+        for dir_name, content in invalid_cases:
+            with self.subTest(case=dir_name):
+                skill_dir = self.skills_dir / dir_name
+                skill_dir.mkdir(parents=True, exist_ok=True)
+                (skill_dir / "SKILL.md").write_text(content, encoding="utf-8")
+                with pytest.raises(ValueError):
+                    _read_skill(skill_dir)
+
+        numeric_dir = self.skills_dir / "123"
+        numeric_dir.mkdir()
+        (numeric_dir / "SKILL.md").write_text(
+            "---\nname: 123\ndescription: Numeric skill name\n---\nbody\n",
+            encoding="utf-8",
+        )
+        info = _read_skill(numeric_dir)
+        assert info.name == "123"
+
     def test_find_matches_prefix(self) -> None:
-        self.mgr.create("py", name="Python Base", description="Base tool", instructions="Run py")
-        self.mgr.create("py-lint", name="Python Linter", description="Lints code", instructions="Run ruff")
-        self.mgr.create("py-test", name="Python Tester", description="Runs tests", instructions="Run pytest")
+        self.mgr.create("py", description="Base tool", instructions="Run py")
+        self.mgr.create("py-lint", description="Lints code", instructions="Run ruff")
+        self.mgr.create("py-test", description="Runs tests", instructions="Run pytest")
 
         matches = self.mgr.find_matches("py")
         assert len(matches) == 3
         match_ids = [m[0] for m in matches]
         assert sorted(match_ids) == ["py", "py-lint", "py-test"]
 
+    def test_find_matches_trailing_hyphen_prefix(self) -> None:
+        self.mgr.create("py", description="Base tool", instructions="Run py")
+        self.mgr.create("py-lint", description="Lints code", instructions="Run ruff")
+        self.mgr.create("py-test", description="Runs tests", instructions="Run pytest")
+
+        matches = self.mgr.find_matches("py-")
+        assert [sid for sid, _ in matches] == ["py-lint", "py-test"]
+
     def test_delete_skill(self) -> None:
-        self.mgr.create("temp-skill", name="T", description="D", instructions="I")
+        self.mgr.create("temp-skill", description="D", instructions="I")
         self.mgr.delete("temp-skill")
         assert not (self.skills_dir / "temp-skill").exists()
         with pytest.raises(FileNotFoundError):
             self.mgr.delete("temp-skill")
 
     def test_list_all_sorted(self) -> None:
-        self.mgr.create("b-skill", name="Beta Skill", description="d", instructions="i")
-        self.mgr.create("a-skill", name="Alpha Skill", description="d", instructions="i")
+        self.mgr.create("b-skill", description="d", instructions="i")
+        self.mgr.create("a-skill", description="d", instructions="i")
 
         all_skills = self.mgr.list_all()
         assert len(all_skills) == 2
-        assert all_skills[0][1].name == "Alpha Skill"
-        assert all_skills[1][1].name == "Beta Skill"
+        assert all_skills[0][1].name == "a-skill"
+        assert all_skills[1][1].name == "b-skill"
 
-    def test_get_skill_with_lowercase_filename(self) -> None:
+    def test_lowercase_skill_filename_rejected_and_skipped(self) -> None:
         skill_dir = self.skills_dir / "custom-skill"
         skill_dir.mkdir(parents=True)
         (skill_dir / "skill.md").write_text(
-            "---\nname: Lowercase Skill\ndescription: Discovered via lowercase\n---\n# Help",
+            "---\nname: custom-skill\ndescription: Discovered via lowercase\n---\n# Help",
             encoding="utf-8",
         )
-        loaded = self.mgr.get("custom-skill")
-        assert loaded is not None
-        assert loaded.name == "Lowercase Skill"
+        with pytest.raises(ValueError, match=r"Missing SKILL\.md"):
+            _read_skill(skill_dir)
+        with pytest.raises(ValueError, match=r"Missing SKILL\.md"):
+            self.mgr.get("custom-skill")
+        assert self.mgr.list_all() == []
 
     def test_builtin_skills_present_and_valid(self) -> None:
         assert (BUILTIN_SKILLS_DIR / "skill-creator" / "SKILL.md").is_file()
@@ -161,7 +277,7 @@ class TestSkillsManager(unittest.TestCase):
         (self.skills_dir / "broken" / "SKILL.md").write_text("no frontmatter here", encoding="utf-8")
         (self.skills_dir / "good").mkdir()
         (self.skills_dir / "good" / "SKILL.md").write_text(
-            "---\nname: Good\ndescription: d\n---\nbody\n", encoding="utf-8"
+            "---\nname: good\ndescription: d\n---\nbody\n", encoding="utf-8"
         )
         names = [sid for sid, _ in self.mgr.list_all()]
         assert "good" in names
@@ -171,21 +287,47 @@ class TestSkillsManager(unittest.TestCase):
         mgr_with_builtin = SkillManager(self.skills_dir, builtin_skills_dir=BUILTIN_SKILLS_DIR)
         all_skills = mgr_with_builtin.list_all()
         assert len(all_skills) == 4
-        assert mgr_with_builtin.get("skill-creator").name == "skill-creator"
+        builtin_skill = mgr_with_builtin.get("skill-creator")
+        assert builtin_skill.name == "skill-creator"
+        builtin_description = builtin_skill.description
 
-        # User skill overrides builtin skill with same ID
+        # User skill overrides built-in skill with the same spec-compliant name
         mgr_with_builtin.create(
             "skill-creator",
-            name="Overridden Skill Creator",
-            description="Custom",
+            description="Custom user skill creator",
             instructions="Custom instructions",
         )
-        assert mgr_with_builtin.get("skill-creator").name == "Overridden Skill Creator"
-        assert len(mgr_with_builtin.list_all()) == 4
+        overridden = mgr_with_builtin.get("skill-creator")
+        assert overridden.name == "skill-creator"
+        assert overridden.description == "Custom user skill creator"
+        assert "Custom instructions" in overridden.content
+
+        listed = mgr_with_builtin.list_all()
+        assert len(listed) == 4
+        assert [sid for sid, _ in listed].count("skill-creator") == 1
+        assert dict(listed)["skill-creator"].description == "Custom user skill creator"
+
+        # Real deepagents._list_skills on CompositeBackend mirrors SkillsMiddleware last-one-wins
+        backend = CompositeBackend(
+            default=FilesystemBackend(root_dir=self.skills_dir, virtual_mode=True),
+            routes={
+                "/system_skills/": FilesystemBackend(root_dir=BUILTIN_SKILLS_DIR, virtual_mode=True),
+                "/skills/": FilesystemBackend(root_dir=self.skills_dir, virtual_mode=True),
+            },
+        )
+        merged: dict[str, SkillMetadata] = {}
+        for source_path in ("/system_skills/", "/skills/"):
+            for skill_meta in _list_skills(backend, source_path):
+                merged[skill_meta["name"]] = skill_meta
+        assert len(merged) == 4
+        assert merged["skill-creator"]["description"] == "Custom user skill creator"
+        assert merged["skill-creator"]["path"] == "/skills/skill-creator/SKILL.md"
 
         # Deleting the user override restores the built-in skill
         mgr_with_builtin.delete("skill-creator")
-        assert mgr_with_builtin.get("skill-creator").name == "skill-creator"
+        restored = mgr_with_builtin.get("skill-creator")
+        assert restored.name == "skill-creator"
+        assert restored.description == builtin_description
 
     def test_delete_builtin_skill_raises(self) -> None:
         mgr_with_builtin = SkillManager(self.skills_dir, builtin_skills_dir=BUILTIN_SKILLS_DIR)

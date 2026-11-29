@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import logging
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Self
@@ -291,6 +291,8 @@ class AgentRuntime:
     def _prepare_stream_inputs(
         self,
         prompt: str | Command[Any],
+        *,
+        pinned_skills: Sequence[str] = (),
     ) -> tuple[dict[str, Any] | Command[Any], list[str]]:
         if isinstance(prompt, Command):
             return prompt, []
@@ -315,7 +317,13 @@ class AgentRuntime:
         else:
             user_msg = {"role": "user", "content": processed_prompt}
 
-        return {"messages": [user_msg]}, mention_warnings
+        inputs: dict[str, Any] = {
+            "messages": [user_msg],
+            "skills_metadata": None,
+        }
+        if pinned_skills:
+            inputs["pinned_skills"] = list(pinned_skills)
+        return inputs, mention_warnings
 
     def _handle_stream_event(
         self,
@@ -340,6 +348,8 @@ class AgentRuntime:
     async def run_streamed(
         self,
         prompt: str | Command[Any],
+        *,
+        pinned_skills: Sequence[str] = (),
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Stream agent events for the given prompt."""
         graph = await self._ensure_graph()
@@ -349,7 +359,7 @@ class AgentRuntime:
         hide_reasoning = self.settings.model.reasoning_effort.lower() in REASONING_HIDE_VALUES
 
         try:
-            inputs, mention_warnings = self._prepare_stream_inputs(prompt)
+            inputs, mention_warnings = self._prepare_stream_inputs(prompt, pinned_skills=pinned_skills)
         except PromptProcessingError as exc:
             yield {"type": "error", "content": str(exc)}
             return

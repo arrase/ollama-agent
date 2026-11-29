@@ -22,8 +22,7 @@ Solve the user's task efficiently and transparently. Prefer tool use over guessi
   - `/agent/`, `/skills/`, `/tasks/`, `/system_skills/`: Virtual mounts with agent data. They are NOT real host directories.
 - Shell commands (`execute`) run on the real host filesystem, with their working directory set to the project directory:
   - `execute(command="pwd")` reports the REAL absolute path of that same project directory (see `Working Directory` in ENVIRONMENT). Both names refer to the same place: `read_file(file_path="/src/main.py")` and `execute(command="cat src/main.py")` read the same file.
-- Virtual mounts (`/agent/`, `/skills/`, ...) are only accessible via file tools, never via shell commands.
-- Do not access anything outside the project directory through shell commands.
+- Do not pass virtual mount paths (`/agent/`, `/skills/`, `/tasks/`, `/system_skills/`) directly to `execute`. When a skill instructs you to run a bundled helper script, translate its virtual prefix using the `Host path mappings` in "Shell paths vs. virtual paths". Otherwise, restrict shell commands to the project directory unless the user asks otherwise.
 {% endif %}
 
 {% if rag_active %}

@@ -183,6 +183,34 @@ class TestSessionCommands(unittest.IsolatedAsyncioTestCase):
         assert "Assistant" in content
         assert "Use `class MyClass:` syntax." in content
 
+    async def test_export_session_skips_pinned_skill_messages(self) -> None:
+        self._init_sample_db()
+        console = Console(file=io.StringIO(), record=True)
+        runtime_mock = MagicMock()
+
+        pinned_msg = HumanMessage(
+            content=(
+                '<skill name="skill-creator" path="/system_skills/skill-creator/SKILL.md">\n'
+                "Secret instructions\n</skill>"
+            ),
+            additional_kwargs={"lc_source": "pinned_skill"},
+        )
+        human_msg = HumanMessage(content="Create a git skill")
+        ai_msg = AIMessage(content="Sure, let's build your skill.")
+        runtime_mock.get_thread_messages = AsyncMock(return_value=[human_msg, pinned_msg, ai_msg])
+
+        out_file = Path(self.tmpdir.name) / "export_pinned.md"
+        exported_path = await export_session(
+            console, runtime_mock, "session-1234", output_path=str(out_file), db_path=self.db_path
+        )
+
+        assert exported_path is not None
+        content = out_file.read_text(encoding="utf-8")
+        assert "Create a git skill" in content
+        assert "Sure, let's build your skill." in content
+        assert "<skill" not in content
+        assert "Secret instructions" not in content
+
     async def test_export_session_not_found(self) -> None:
         console = Console(file=io.StringIO(), record=True)
         runtime_mock = MagicMock(stealth_mode=False)

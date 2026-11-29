@@ -6,7 +6,7 @@ import asyncio
 import logging
 import re
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -363,7 +363,12 @@ class OllamaAgentApp(App[None]):
         await self._run_stream(command, scroll, agent_msg)
 
     async def _run_stream(
-        self, prompt: str | Command[Any], scroll: ScrollableContainer, agent_msg: AgentResponse
+        self,
+        prompt: str | Command[Any],
+        scroll: ScrollableContainer,
+        agent_msg: AgentResponse,
+        *,
+        pinned_skills: Sequence[str] = (),
     ) -> None:
         """Stream one agent turn, reporting failures in the message widget.
 
@@ -375,11 +380,7 @@ class OllamaAgentApp(App[None]):
         renderer = _TUIStreamingRenderer(self, scroll, agent_msg)
         try:
             try:
-                await stream_agent_events(
-                    self.repl.runtime,
-                    prompt,
-                    renderer,
-                )
+                await stream_agent_events(self.repl.runtime, prompt, renderer, pinned_skills=pinned_skills)
             except asyncio.CancelledError:
                 self.show_system_notice(f"[bold #f87171]🛑 {_('Execution interrupted by user.')}[/bold #f87171]")
                 if self._prompt_queue:
