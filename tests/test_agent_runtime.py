@@ -7,17 +7,18 @@ import unittest
 from collections.abc import AsyncIterator
 from importlib import resources
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from deepagents.backends import FilesystemBackend
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
 from ollama_agent.agent.agent import AgentRuntime, _prepare_instructions
 from ollama_agent.agent.builtin_tools import rag_search, set_rag_manager
-from ollama_agent.agent.middleware import _stream_tool_events, stream_tool_events_mw
+from ollama_agent.agent.middleware import LiveMemoryMiddleware, _stream_tool_events, stream_tool_events_mw
 from ollama_agent.core.prompt_processor import PromptProcessingError
 from ollama_agent.rag import RAGError
 from ollama_agent.settings.config import (
@@ -691,6 +692,9 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
             subagents = kwargs["subagents"]
             assert len(subagents) == 2
             sub_spec = subagents[0]
+            assert len(sub_spec["middleware"]) == 2
+            assert sub_spec["middleware"][0] is stream_tool_events_mw
+            assert isinstance(sub_spec["middleware"][1], LiveMemoryMiddleware)
             assert "interrupt_on" in sub_spec
             sub_interrupt_on = sub_spec["interrupt_on"]
             assert "git_diff" in sub_interrupt_on
@@ -701,7 +705,9 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
 
             gp_spec = subagents[1]
             assert gp_spec["name"] == "general-purpose"
-            assert gp_spec["middleware"] == [stream_tool_events_mw]
+            assert len(gp_spec["middleware"]) == 2
+            assert gp_spec["middleware"][0] is stream_tool_events_mw
+            assert isinstance(gp_spec["middleware"][1], LiveMemoryMiddleware)
             assert "tools" not in gp_spec
             assert "interrupt_on" not in gp_spec
 
@@ -725,3 +731,32 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
             assert not sub_interrupt_on["git_diff"]["when"](req_sub)
 
         await runtime.aclose()
+
+    async def test_live_memory_middleware_reloads_on_every_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mem_file = Path(tmpdir) / "MEMORY.md"
+            mem_file.write_text("initial memory", encoding="utf-8")
+            backend = FilesystemBackend(root_dir=Path(tmpdir), virtual_mode=True)
+            mw = LiveMemoryMiddleware(backend=backend, sources=["/MEMORY.md"])
+            assert mw.name == "MemoryMiddleware"
+
+            runtime = MagicMock()
+            config: Any = {}
+
+            first = mw.before_agent(cast("Any", {}), runtime, config)
+            assert first is not None
+            assert first["memory_contents"] == {"/MEMORY.md": "initial memory"}
+
+            mem_file.write_text("updated sync memory", encoding="utf-8")
+            second = mw.before_agent(cast("Any", {"memory_contents": first["memory_contents"]}), runtime, config)
+            assert second is not None
+            assert second["memory_contents"] == {"/MEMORY.md": "updated sync memory"}
+
+            mem_file.write_text("updated async memory", encoding="utf-8")
+            third = await mw.abefore_agent(
+                cast("Any", {"memory_contents": second["memory_contents"]}),
+                runtime,
+                config,
+            )
+            assert third is not None
+            assert third["memory_contents"] == {"/MEMORY.md": "updated async memory"}

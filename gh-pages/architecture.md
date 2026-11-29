@@ -109,6 +109,7 @@ flowchart LR
 * **Exact Token Accounting**: Rather than guessing token usage with external approximation tools, the agent reads the exact evaluation metrics (`prompt_eval_count` and `eval_count`) returned by Ollama after each turn.
 * **Automatic Background Compaction**: When conversation tokens hit **85%** of the configured limit, the compaction engine summarizes older history while keeping recent messages and critical decisions intact.
 * **Autonomous & Natural Language Compaction**: The agent can autonomously trigger compaction when concluding large subtasks, or you can request it naturally (*"compact context before we write the tests"*).
+* **Short-Term Memory & Artifact Offloading (`artifacts_root="/agent/artifacts"`)**: `CompositeBackend` configures `artifacts_root="/agent/artifacts"`, routing `SummarizationMiddleware` offloaded conversation history (`/agent/artifacts/conversation_history/`) and `FilesystemMiddleware` oversized tool outputs (`/agent/artifacts/large_tool_results/`) into `~/.ollama-agent/artifacts/` rather than polluting the project working directory or attempting writes to the host root `/`.
 * **Live Visual Gauge**: The REPL header features a real-time visual meter displaying current context consumption against your model's ceiling.
 
 ---
@@ -158,8 +159,14 @@ flowchart TD
 
 1. **Project Instructions (`AGENTS.md`)**: Automatically discovered in your project directory or repository root. Checked into version control so the entire team shares identical agent instructions.
 2. **Personal Global Instructions (`~/.ollama-agent/AGENTS.md`)**: User-level rules loaded across every session, regardless of the active project.
-3. **Cross-Session Memory (`~/.ollama-agent/MEMORY.md`)**: A persistent markdown knowledge base where the agent stores key facts, user preferences, and project-specific notes that persist across restarts.
-4. **Episodic Memory Search**: Built-in semantic and keyword search across past session transcripts (`/session search <query>`), allowing the agent to recall how previous problems were solved.
+3. **Cross-Session Memory (`~/.ollama-agent/MEMORY.md`)**: A persistent markdown knowledge base where the agent stores key facts, user preferences, and project-specific notes that persist across restarts (consolidated via natural language and the bundled `memory-consolidator` skill).
+4. **Episodic Memory Engine**: Searches past conversations in `history.db` (`/session search <query>` or the `search_past_conversations` tool) across user/assistant dialogue text, `tool_calls`, and `ToolMessage` outputs, and supports full session transcript retrieval via `search_past_conversations(session_id=...)` (matching exact IDs or unique prefixes).
+
+#### Live Reloading, Virtual Mounts & Declarative Permissions
+
+* **`LiveMemoryMiddleware`**: Reloads `MEMORY.md` and `AGENTS.md` from disk at the start of every turn (`before_agent` / `abefore_agent`) across both the main agent and all subagents (`general-purpose` and custom subagents). This prevents stale memory in checkpointed SQLite threads while keeping the system prompt prefix stable within a turn for KV cache efficiency.
+* **Declarative `FilesystemPermission` (Read-Only vs. Read-Write)**: `CompositeBackend` mounts virtual routes (`/agent/`, `/system_skills/`, `/skills/`, `/tasks/`, and `/project/` when `AGENTS.md` resides in an ancestor directory) alongside a declarative `FilesystemPermission(operations=["write"], mode="deny")` rule. This protects `/system_skills/**`, `/agent/AGENTS.md`, and `/project/**` against write operations (`write_file`, `edit_file`, `delete`), while keeping `/agent/MEMORY.md`, `/skills/**`, and `/tasks/**` writable.
+* **Artifact Offloading Route (`artifacts_root="/agent/artifacts"`)**: Offloaded conversation history (`/agent/artifacts/conversation_history/`) from `SummarizationMiddleware` and oversized tool outputs (`/agent/artifacts/large_tool_results/`) from `FilesystemMiddleware` are transparently routed through `/agent/` to `~/.ollama-agent/artifacts/`.
 
 Learn more about managing agent memory in the [Memory Guide](memory.md).
 
@@ -186,7 +193,7 @@ Ollama Agent is engineered with security and operational safety at its core:
 | Security Pillar | Mechanism | User Benefit |
 | :--- | :--- | :--- |
 | **Local-First Privacy** | Native HTTP communication with local Ollama daemon (`localhost:11434`). | Zero prompts, code files, or environment secrets leave your workstation. |
-| **Filesystem Sandboxing** | Path validation restricts agent file operations to the current working directory. | Prevents unauthorized traversal (`../../`) outside the designated project root. |
+| **Filesystem Sandboxing & Permissions** | Path validation restricts workspace operations to the current working directory, while declarative `FilesystemPermission` rules protect `/system_skills/**`, `/agent/AGENTS.md`, and `/project/**`. | Prevents unauthorized traversal (`../../`) outside the project root and blocks writes to read-only skills and instruction files while keeping `/agent/MEMORY.md`, `/skills/**`, and `/tasks/**` writable. |
 | **Tool Execution Timeouts** | All shell invocations and tool calls execute under strict configurable timeouts. | Runaway scripts, infinite loops, or hung network requests are automatically killed. |
 | **Subprocess Stderr Isolation** | Background tool processes (e.g., MCP server stderr) redirect to `~/.ollama-agent/mcp.log`. | Stderr noise and crash dumps never corrupt your active terminal workspace. |
 | **Stealth Mode** | Volatile in-memory checkpointer bypasses SQLite writes. | Run sensitive queries without leaving traces in local session databases. |
@@ -200,7 +207,7 @@ Ollama Agent is engineered with security and operational safety at its core:
 | **User Interface** | Terminal workspace (REPL) & one-shot execution (CLI). | `ollama-agent [flags]`, keyboard shortcuts, slash commands. |
 | **Runtime & Graph** | Stateful turn execution, prompt queue, and lifecycle reload. | `/reload`, `/clear`, `/session new`, `/queue`. |
 | **Control & Safety** | HITL approval modal, context tracking, 85% compaction. | `/yolo [on\|off]`, `/context set <size>`, auto-compaction. |
-| **Memory & Knowledge** | Multi-tier rules (`AGENTS.md`, `MEMORY.md`), episodic search, local RAG. | `/memory show`, `/session search`, `/rag load <name>`. |
+| **Memory & Knowledge** | Multi-tier rules (`AGENTS.md`, `MEMORY.md`), `LiveMemoryMiddleware`, episodic search, local RAG. | Natural-language consolidation via `memory-consolidator` skill, `/session search`, `/rag load <name>`. |
 | **Tool Ecosystem** | Shell execution, file editing, and external MCP servers. | `~/.ollama-agent/mcp.json`, `/mcp reload`, `/skill list`. |
 | **LLM Backend** | Native Ollama inference, context auto-detection, API-driven reasoning controls. | `/model set <name>`, `/effort [<level>]`, `/params set <k> <v>`. |
 | **Storage Layer** | SQLite session persistence (`history.db`) and Qdrant vector storage. | `~/.ollama-agent/history.db`, `~/.ollama-agent/rag/`. |

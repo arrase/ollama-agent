@@ -146,7 +146,7 @@ The test suite thoroughly verifies every layer of the application:
 | **Queue & Dispatch** | `test_prompt_queue.py`, `test_prompt_processor.py`, `test_dispatch_cli.py` | FIFO asynchronous prompt queue, multimodal @-mention resolution, CLI argument dispatch |
 | **Terminal UI (TUI)** | `test_tui.py`, `test_repl.py`, `test_clipboard.py` | Textual REPL widgets, header/footer state, autocomplete, prompt approvals, OS clipboard |
 | **Knowledge & RAG** | `test_rag_manager.py`, `test_rag_commands.py` | Local Qdrant vector database lifecycle, document chunking, batch Ollama embeddings |
-| **Memory Systems** | `test_episodic_memory.py`, `test_agents_md.py` | SQLite episodic conversation search, recursive `AGENTS.md` project context discovery |
+| **Memory Systems** | `test_episodic_memory.py`, `test_agents_md.py` | SQLite episodic conversation search (`tool_calls`, `ToolMessage` outputs, and full transcript retrieval via `get_past_conversation_transcript`), `LiveMemoryMiddleware` turn-boundary reloading, declarative `FilesystemPermission` enforcement, and recursive `AGENTS.md` project context discovery |
 | **Skills & Tasks** | `test_skills.py`, `test_skills_commands.py`, `test_tasks.py`, `test_tasks_commands.py`, `test_resource_manager.py` | `SKILL.md` frontmatter validation, YAML task persistence, CRUD file storage managers |
 | **Subagents** | `test_subagents.py` | Subagent graph compilation, tool inheritance, isolated prompt boundaries |
 | **Internationalization** | `test_i18n.py` | AST static analysis verifying all `_()` strings are present in all 15 translated locale catalogs |
@@ -205,7 +205,7 @@ flowchart TD
 
     subgraph Agent ["agent/ & streaming/"]
         Runtime["AgentRuntime & Graph Construction (agent.py)"]
-        Middleware["Tool Streaming & Timeout Middleware (middleware.py)"]
+        Middleware["Tool Streaming, Timeout & LiveMemoryMiddleware (middleware.py)"]
         Episodic["Episodic Memory Engine (episodic_memory.py)"]
         Subagents["Subagent Graph Compiler (subagents.py)"]
         Streaming["Streaming Parsers & Renderers (streaming/)"]
@@ -226,11 +226,11 @@ flowchart TD
 ### Annotated Directory Map
 
 - **`ollama_agent/agent/`**: The orchestration core.
-  - `agent.py`: `AgentRuntime` lifecycle, checkpointer initialization, virtual filesystem mounting, and graph construction.
-  - `builtin_tools.py`: Native agent tools (`rag_search`, `search_past_conversations`) and runtime context injection.
-  - `middleware.py`: Real-time tool event streaming and execution timeout guards.
+  - `agent.py`: `AgentRuntime` lifecycle, checkpointer initialization, `_build_backends_and_memory` (`CompositeBackend(artifacts_root="/agent/artifacts")` virtual filesystem mounting and declarative `FilesystemPermission` rules), subagent `LiveMemoryMiddleware` injection, and graph construction.
+  - `builtin_tools.py`: Native agent tools (`rag_search`, `search_past_conversations` with keyword search and `session_id` transcript retrieval) and runtime context injection.
+  - `middleware.py`: Real-time tool event streaming and execution timeout guards (`stream_tool_events_mw`), plus turn-boundary memory reloading (`LiveMemoryMiddleware`).
   - `subagents.py`: Isolated subagent state graphs with delegated toolsets.
-  - `episodic_memory.py`: Semantic search engine over stored conversation checkpoints.
+  - `episodic_memory.py`: Episodic search engine over stored SQLite conversation checkpoints (indexing user/assistant messages, `tool_calls`, and `ToolMessage` outputs, plus full transcript retrieval via `get_past_conversation_transcript` and prefix resolution via `resolve_session_id`).
 - **`ollama_agent/core/`**: Shared foundational primitives.
   - `common.py`: Shared dataclasses, payload text extraction, and identifier validation.
   - `models.py`: ChatOllama initialization, model context window resolution, and dynamic API-driven reasoning controls.
@@ -248,7 +248,7 @@ flowchart TD
   - `commands.py`: CLI and REPL commands for indexing, clearing, and querying RAG databases.
 - **`ollama_agent/skills/`**: Extensible agent capabilities following the Agent Skills specification.
   - `manager.py`: Frontmatter parsing and dynamic skill loading from `.agent/skills/` and `~/.ollama-agent/skills/`.
-  - `builtin/`: Bundled core skills (`mcp-configurator`, `skill-creator`, `task-creator`).
+  - `builtin/`: Bundled core skills (`mcp-configurator`, `memory-consolidator`, `skill-creator`, `task-creator`).
   - `commands.py`: Skill management and execution commands.
 - **`ollama_agent/tasks/`**: Reusable task automation.
   - `manager.py`: YAML serialization and lifecycle management for automated prompt sequences.

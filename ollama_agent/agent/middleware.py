@@ -10,10 +10,13 @@ compatible with DeepAgents' ``middleware=`` parameter.
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Any, cast
 
+from deepagents.middleware.memory import MemoryMiddleware, MemoryState, MemoryStateUpdate
 from langchain.agents.middleware import wrap_tool_call
 from langchain_core.messages import ToolMessage
+from langchain_core.runnables import RunnableConfig
+from langgraph.runtime import Runtime
 from langgraph.types import Command
 
 from ..i18n import _
@@ -81,3 +84,27 @@ async def _stream_tool_events(request: Any, handler: Any) -> Any:  # noqa: ANN40
 
 #: Ready-to-use DeepAgents middleware that wraps :func:`_stream_tool_events`.
 stream_tool_events_mw: Any = wrap_tool_call(_stream_tool_events)
+
+
+class LiveMemoryMiddleware(MemoryMiddleware):
+    """Reload memory files from disk on every turn instead of freezing them in checkpoints."""
+
+    @property
+    def name(self) -> str:
+        return "MemoryMiddleware"
+
+    def before_agent(  # type: ignore[override]
+        self,
+        state: MemoryState,  # noqa: ARG002
+        runtime: Runtime[Any],
+        config: RunnableConfig,
+    ) -> MemoryStateUpdate | None:
+        return super().before_agent(cast("MemoryState", {}), runtime, config)
+
+    async def abefore_agent(  # type: ignore[override]
+        self,
+        state: MemoryState,  # noqa: ARG002
+        runtime: Runtime[Any],
+        config: RunnableConfig,
+    ) -> MemoryStateUpdate | None:
+        return await super().abefore_agent(cast("MemoryState", {}), runtime, config)

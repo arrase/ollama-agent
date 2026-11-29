@@ -191,15 +191,16 @@ The agent scans its lightweight index, identifies that the **REST API Design Rev
    - Built directly into `ollama-agent` and always available out-of-the-box.
    - Core administrative utilities:
      - `mcp-configurator`: Guides connecting, configuring, and testing [Model Context Protocol (MCP)](mcp.md) servers.
+     - `memory-consolidator`: Reviews recent conversation history via `search_past_conversations` (including full session transcripts via `session_id`), extracts durable preferences and architectural decisions, merges duplicates, and prunes outdated entries in `/agent/MEMORY.md` while strictly excluding secrets or credentials.
      - `skill-creator`: Conversational assistant that interviews you and writes new skills interactively.
      - `task-creator`: Guides authoring and parameterizing reusable [Saved Tasks](tasks.md).
-   - System skills are protected and cannot be deleted.
-2. **User Skills (`~/.ollama-agent/skills/`)**:
+   - Protected as **Read-Only** at the tool level via `FilesystemPermission` (`/system_skills/**`) and cannot be modified or deleted.
+2. **User Skills (`~/.ollama-agent/skills/`, mounted at `/skills/`)**:
    - Custom skills created by you or your team.
-   - Fully editable, shareable, and removable at any time.
+   - Configured as **Read-Write** (`/skills/**`) via `FilesystemPermission`, making them fully editable, shareable, and removable at any time.
 
 !!! note "Shadowing & Overrides"
-    If you create a user skill with the same folder name as a system skill (e.g., `skill-creator`), your custom user version safely overrides (shadows) the system skill. If you later delete your custom version, the built-in system skill automatically reactivates.
+    While `/system_skills/**` is protected as **Read-Only** via `FilesystemPermission` and `/skills/**` is **Read-Write**, user skills with the same ID still override (shadow) built-in system skills. If you create a user skill in `~/.ollama-agent/skills/` (`/skills/`) with the same folder name as a system skill (e.g., `skill-creator` or `memory-consolidator`), your custom user version takes precedence. If you later delete your custom version, the built-in system skill automatically reactivates.
 
 ### Command Reference
 

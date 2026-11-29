@@ -18,6 +18,7 @@ from ...agent.episodic_memory import (
     HistoryError,
     _read_session_timestamps,
     connect_history,
+    resolve_session_id,
     search_past_conversations_in_db,
 )
 from ...core.common import extract_text
@@ -106,24 +107,10 @@ def _resolve_or_report_session(
     sessions: list[dict[str, Any]],
 ) -> str | None:
     """Resolve *target_id* against *sessions* or print an error for missing/ambiguous IDs."""
-    clean_id = target_id.strip()
-    matches: list[str] = [str(s["thread_id"]) for s in sessions if clean_id and s["thread_id"].startswith(clean_id)]
-    if not matches:
-        not_found_msg = _("Session '{target_id}' not found.", target_id=target_id)
-        console.print(f"[red]{escape(not_found_msg)}[/red]")
-        return None
-    if clean_id in matches:
-        return clean_id
-    if len(matches) == 1:
-        return matches[0]
-    matches_str = ", ".join(matches[:5])
-    ambiguous_msg = _(
-        "Ambiguous session ID '{target_id}'. Matches: {matches}",
-        target_id=target_id,
-        matches=matches_str,
-    )
-    console.print(f"[red]{escape(ambiguous_msg)}[/red]")
-    return None
+    resolved, err = resolve_session_id(target_id, (str(s["thread_id"]) for s in sessions))
+    if resolved is None:
+        console.print(f"[red]{escape(err)}[/red]")
+    return resolved
 
 
 def resume_session(

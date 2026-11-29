@@ -162,9 +162,10 @@ Reference local files or folders directly in your prompts with autocompletion:
 - **Multimodal Assets**: Automatically base64-encodes images (`.png`, `.jpg`, `.webp`), audio, video, and documents (`.pdf`, `.pptx`) for vision-enabled models.
 
 ### 🧠 Project Guidelines & Persistent Memory
-- **Repository Guidelines (`AGENTS.md`)**: Automatically discovered in the working directory up to the git root and mounted into agent memory.
-- **Cross-Session Memory (`MEMORY.md`)**: Preserves user preferences and architectural decisions across sessions.
-- **Episodic Memory**: Autonomous past conversation search via the `search_past_conversations` tool and user search via `/session search <query>`.
+- **Repository & Global Guidelines (`AGENTS.md`)**: Automatically discovered from the working directory up to the git root alongside `~/.ollama-agent/AGENTS.md`, protected as read-only (`FilesystemPermission`), live-reloaded on every turn (`LiveMemoryMiddleware`), and automatically inherited by all subagents (`general-purpose` and custom subagents).
+- **Cross-Session Memory (`MEMORY.md`)**: Preserves user preferences and architectural decisions across sessions, live-reloaded on every turn (`LiveMemoryMiddleware`) and automatically inherited by all subagents.
+- **Conversational Memory Consolidation (`memory-consolidator`)**: Built-in skill for synthesizing recent sessions into `MEMORY.md`, merging duplicates, and pruning stale notes via natural language requests.
+- **Episodic Memory**: Autonomous past conversation search via the `search_past_conversations` tool (indexing dialogue, tool calls, and tool outputs, with full session transcript inspection via `session_id`) and user search via `/session search <query>`.
 
 ### 🧩 Tasks, Skills & Local RAG
 - **Saved Tasks**: Reusable YAML prompt templates with Jinja2 expressions (`~/.ollama-agent/tasks/`), input type validation, and CLI execution (`ollama-agent task run <id>`).
