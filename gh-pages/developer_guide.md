@@ -1,6 +1,6 @@
 # Developer Guide & Contribution Standards
 
-Welcome to the **Ollama Agent** developer guide! Ollama Agent is built on a clear mission: to deliver a clean, robust, local AI assistant powered by stateful agent graphs, native tool calling, extensible skills, and multi-server MCP integrations—grounded strictly in **KISS (Keep It Simple, Stupid)** and **zero defensive bloat**.
+Welcome to the **Ollama Agent** developer guide! Ollama Agent is built on a clear mission: to deliver a clean, robust, local AI assistant powered by stateful agent graphs, native tool calling, extensible skills, and multi-server MCP integrations.
 
 Whether you are fixing a bug, contributing a new feature, optimizing test coverage, or expanding internationalization catalogs, this guide provides everything you need to set up your environment, navigate the codebase, and uphold project standards.
 
@@ -226,9 +226,9 @@ flowchart TD
 ### Annotated Directory Map
 
 - **`ollama_agent/agent/`**: The orchestration core.
-  - `agent.py`: `AgentRuntime` lifecycle, checkpointer initialization, `_build_backends_and_memory` (`CompositeBackend(artifacts_root="/agent/artifacts")` virtual filesystem mounting and declarative `FilesystemPermission` rules), subagent `LiveMemoryMiddleware` injection, and graph construction.
+  - `agent.py`: `AgentRuntime` lifecycle, checkpointer initialization, `_build_backends_and_memory` (`CompositeBackend(artifacts_root="/agent/artifacts")` virtual filesystem mounting and declarative `FilesystemPermission` rules), subagent `LiveMemoryMiddleware` injection, graph construction, and subgraph-aware streaming (`subgraphs=True` in `run_streamed` and `_handle_stream_event`, propagating `custom` tool events from all namespaces while restricting `messages` token streaming to the root namespace `not ns`).
   - `builtin_tools.py`: Native agent tools (`rag_search`, `search_past_conversations` with keyword search and `session_id` transcript retrieval) and runtime context injection.
-  - `middleware.py`: Real-time tool event streaming and execution timeout guards (`stream_tool_events_mw`), plus turn-boundary memory reloading (`LiveMemoryMiddleware`).
+  - `middleware.py`: Real-time tool event streaming and execution timeout guards (`stream_tool_events_mw`, attributing `agent_name` via `subagent_type` on `task` delegation or `lc_agent_name` when `lc_subagent_tool_call_id` is present in runtime config metadata), plus turn-boundary memory reloading (`LiveMemoryMiddleware`).
   - `subagents.py`: Isolated subagent state graphs with delegated toolsets.
   - `episodic_memory.py`: Episodic search engine over stored SQLite conversation checkpoints (indexing user/assistant messages, `tool_calls`, and `ToolMessage` outputs, plus full transcript retrieval via `get_past_conversation_transcript` and prefix resolution via `resolve_session_id`).
 - **`ollama_agent/core/`**: Shared foundational primitives.
