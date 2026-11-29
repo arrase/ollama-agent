@@ -92,15 +92,13 @@ def _validate_optional_fields(meta: dict[str, Any], skill_file: Path) -> None:
 
 
 def _extract_required_frontmatter(meta: dict[str, Any], skill_file: Path) -> tuple[str, str]:
-    if "name" not in meta or "description" not in meta:
-        raise ValueError(_("Skill frontmatter must define non-empty 'name' and 'description': {path}", path=skill_file))
-    raw_name, raw_desc = meta["name"], meta["description"]
-    if isinstance(raw_name, bool) or not isinstance(raw_name, (str, int)) or not isinstance(raw_desc, str):
-        raise ValueError(_("Skill frontmatter must define non-empty 'name' and 'description': {path}", path=skill_file))
-    name_str, desc_str = str(raw_name).strip(), raw_desc.strip()
-    if not name_str or not desc_str:
-        raise ValueError(_("Skill frontmatter must define non-empty 'name' and 'description': {path}", path=skill_file))
-    return name_str, desc_str
+    if "name" in meta and "description" in meta:
+        raw_name, raw_desc = meta["name"], meta["description"]
+        if not isinstance(raw_name, bool) and isinstance(raw_name, (str, int)) and isinstance(raw_desc, str):
+            name_str, desc_str = str(raw_name).strip(), raw_desc.strip()
+            if name_str and desc_str:
+                return name_str, desc_str
+    raise ValueError(_("Skill frontmatter must define non-empty 'name' and 'description': {path}", path=skill_file))
 
 
 def _validate_frontmatter_fields(

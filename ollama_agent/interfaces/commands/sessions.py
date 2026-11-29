@@ -154,6 +154,18 @@ def delete_session(
         return True
 
 
+def _format_assistant_message(msg: Any, content: str, asst_label: str) -> list[str]:  # noqa: ANN401
+    lines: list[str] = [f"## 🤖 {asst_label}", ""]
+    if content:
+        lines.extend([content, ""])
+    for tc in msg.tool_calls:
+        tool_call_hdr = _("Tool: {name}", name=tc["name"])
+        tc_args = tc["args"]
+        args_str = json.dumps(tc_args, indent=2, ensure_ascii=False) if isinstance(tc_args, dict) else str(tc_args)
+        lines.extend([f"### ⚙ {tool_call_hdr}", "```json", args_str, "```", ""])
+    return lines
+
+
 def _format_exported_messages(messages: list[Any], export_title: str) -> list[str]:
     user_label = _("User")
     asst_label = _("Assistant")
@@ -172,17 +184,7 @@ def _format_exported_messages(messages: list[Any], export_title: str) -> list[st
         if role in ("human", "user"):
             lines.extend([f"## 👤 {user_label}", "", content, ""])
         elif role in ("ai", "assistant"):
-            lines.extend([f"## 🤖 {asst_label}", ""])
-            if content:
-                lines.extend([content, ""])
-            for tc in msg.tool_calls:
-                tc_name = tc["name"]
-                tc_args = tc["args"]
-                tool_call_hdr = _("Tool: {name}", name=tc_name)
-                args_str = (
-                    json.dumps(tc_args, indent=2, ensure_ascii=False) if isinstance(tc_args, dict) else str(tc_args)
-                )
-                lines.extend([f"### ⚙ {tool_call_hdr}", "```json", args_str, "```", ""])
+            lines.extend(_format_assistant_message(msg, content, asst_label))
         elif role == "tool":
             name = msg.name
             tool_hdr = _("Tool: {name}", name=name)
