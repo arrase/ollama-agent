@@ -21,6 +21,7 @@ from ollama_agent.agent.episodic_memory import (
     HistoryError,
     format_iso_timestamp,
     format_past_conversations_context,
+    get_past_conversation_transcript,
     load_past_conversations,
     load_past_user_prompts,
     search_past_conversations_in_db,
@@ -365,6 +366,74 @@ class TestEpisodicMemory(unittest.IsolatedAsyncioTestCase):
         assert "After overwrite" in prompts
         convs = load_past_conversations(self.db_path)
         assert [m.content for m in convs["thread-ow"]["messages"]] == ["After overwrite"]
+
+    def test_search_matches_tool_calls_and_tool_messages(self) -> None:
+        self._seed_db()
+        conn = sqlite3.connect(str(self.db_path))
+        cur = conn.cursor()
+        chk_typ, chk_val = self.serializer.dumps_typed({"ts": "2026-08-24T09:00:00+00:00"})
+        cur.execute(
+            "INSERT INTO checkpoints (thread_id, checkpoint_id, type, checkpoint) VALUES (?, ?, ?, ?)",
+            ("thread-400", "cp-4", chk_typ, chk_val),
+        )
+        t4_msgs = [
+            HumanMessage(content="Run the test suite"),
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "execute", "args": {"command": "pytest -k auth"}, "id": "tc-1"}],
+            ),
+            ToolMessage(content="1 passed in 0.12s", tool_call_id="tc-1"),
+        ]
+        typ4, val4 = self.serializer.dumps_typed(t4_msgs)
+        cur.execute(
+            "INSERT INTO writes (thread_id, checkpoint_id, task_id, idx, channel, type, value) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("thread-400", "cp-4", "task-4", 0, "messages", typ4, val4),
+        )
+        conn.commit()
+        conn.close()
+
+        # Match AIMessage tool_calls
+        tc_results = search_past_conversations_in_db("pytest auth", db_path=self.db_path)
+        assert len(tc_results) == 1
+        assert tc_results[0]["thread_id"] == "thread-400"
+        assert any("[Tool]: execute(" in s and "pytest -k auth" in s for s in tc_results[0]["snippets"])
+
+        # Match ToolMessage content from thread-300
+        tm_results = search_past_conversations_in_db("Migration output: success", db_path=self.db_path)
+        assert len(tm_results) >= 1
+        assert tm_results[0]["thread_id"] == "thread-300"
+        assert any("[Tool]: Migration output: success" in s for s in tm_results[0]["snippets"])
+
+    async def test_get_past_conversation_transcript_and_tool_session_id(self) -> None:
+        self._seed_db()
+
+        # Empty session_id
+        assert "not found" in get_past_conversation_transcript("   ", db_path=self.db_path)
+
+        # Missing session_id
+        missing = get_past_conversation_transcript("thread-999", db_path=self.db_path)
+        assert "Session 'thread-999' not found." in missing
+
+        # Ambiguous prefix
+        ambiguous = get_past_conversation_transcript("thread-", db_path=self.db_path)
+        assert "Ambiguous session ID 'thread-'." in ambiguous
+        assert "thread-100" in ambiguous
+
+        # Prefix match
+        prefix_transcript = get_past_conversation_transcript("thread-3", db_path=self.db_path)
+        assert "### Session (thread-3)" in prefix_transcript
+        assert "[User]: How to handle PostgreSQL migrations with Alembic?" in prefix_transcript
+        assert "[Assistant]: Run alembic revision --autogenerate and alembic upgrade head." in prefix_transcript
+        assert "[Tool]: Migration output: success" in prefix_transcript
+
+        # Exact match and tool invocation with session_id
+        exact_transcript = get_past_conversation_transcript("thread-300", db_path=self.db_path)
+        assert exact_transcript == prefix_transcript
+
+        with patch("ollama_agent.agent.builtin_tools.HISTORY_DB_PATH", self.db_path):
+            tool_output = await search_past_conversations.ainvoke({"session_id": "thread-300"})
+            assert tool_output == exact_transcript
 
 
 if __name__ == "__main__":

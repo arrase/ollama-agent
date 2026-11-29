@@ -130,6 +130,7 @@ class TestSkillsManager(unittest.TestCase):
         assert (BUILTIN_SKILLS_DIR / "skill-creator" / "SKILL.md").is_file()
         assert (BUILTIN_SKILLS_DIR / "task-creator" / "SKILL.md").is_file()
         assert (BUILTIN_SKILLS_DIR / "mcp-configurator" / "SKILL.md").is_file()
+        assert (BUILTIN_SKILLS_DIR / "memory-consolidator" / "SKILL.md").is_file()
 
         sc = _read_skill(BUILTIN_SKILLS_DIR / "skill-creator")
         assert sc is not None
@@ -149,6 +150,12 @@ class TestSkillsManager(unittest.TestCase):
         assert len(mc.description) > 0
         assert "mcp.json" in mc.content
 
+        memc = _read_skill(BUILTIN_SKILLS_DIR / "memory-consolidator")
+        assert memc is not None
+        assert memc.name == "memory-consolidator"
+        assert len(memc.description) > 0
+        assert "MEMORY.md" in memc.content
+
     def test_broken_skill_does_not_break_listing(self) -> None:
         (self.skills_dir / "broken").mkdir(parents=True)
         (self.skills_dir / "broken" / "SKILL.md").write_text("no frontmatter here", encoding="utf-8")
@@ -163,7 +170,7 @@ class TestSkillsManager(unittest.TestCase):
     def test_builtin_skills_loading_and_override(self) -> None:
         mgr_with_builtin = SkillManager(self.skills_dir, builtin_skills_dir=BUILTIN_SKILLS_DIR)
         all_skills = mgr_with_builtin.list_all()
-        assert len(all_skills) == 3
+        assert len(all_skills) == 4
         assert mgr_with_builtin.get("skill-creator").name == "skill-creator"
 
         # User skill overrides builtin skill with same ID
@@ -174,7 +181,7 @@ class TestSkillsManager(unittest.TestCase):
             instructions="Custom instructions",
         )
         assert mgr_with_builtin.get("skill-creator").name == "Overridden Skill Creator"
-        assert len(mgr_with_builtin.list_all()) == 3
+        assert len(mgr_with_builtin.list_all()) == 4
 
         # Deleting the user override restores the built-in skill
         mgr_with_builtin.delete("skill-creator")

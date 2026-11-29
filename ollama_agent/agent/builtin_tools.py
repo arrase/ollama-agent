@@ -74,13 +74,20 @@ async def rag_search(query: str, top_k: int | None = None) -> RAGToolResult:
 
 
 @tool
-async def search_past_conversations(query: str, limit: int = 3) -> str:
+async def search_past_conversations(query: str = "", limit: int = 3, session_id: str = "") -> str:
     """Search past conversation sessions and episodic memory by keywords, topics, or dates
-    (e.g. 'yesterday', 'auth', 'database'). Returns timestamped excerpts of previous sessions.
+    (e.g. 'yesterday', 'auth', 'database'), or pass session_id to read the full transcript of a specific session.
     """
     if limit <= 0:
         raise ValueError(_("Limit must be greater than 0, got {limit}", limit=limit))
     try:
+        if session_id.strip():
+            return await asyncio.to_thread(
+                episodic_memory.get_past_conversation_transcript,
+                session_id=session_id,
+                db_path=HISTORY_DB_PATH,
+                exclude_thread_id=get_active_thread_id(),
+            )
         results = await asyncio.to_thread(
             episodic_memory.search_past_conversations_in_db,
             query=query,

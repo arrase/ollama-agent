@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Self
 
-from deepagents import create_deep_agent
+from deepagents import FilesystemPermission, create_deep_agent
 from deepagents.backends import CompositeBackend, FilesystemBackend, LocalShellBackend
 from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT
 from deepagents.middleware.summarization import create_summarization_tool_middleware
@@ -53,7 +53,7 @@ from .builtin_tools import (
     set_active_thread_id,
 )
 from .environment import SKILL_ROOTS, environment_block
-from .middleware import stream_tool_events_mw
+from .middleware import LiveMemoryMiddleware, stream_tool_events_mw
 from .subagents import build_interrupt_config, build_subagents
 
 _log = logging.getLogger(__name__)
@@ -69,6 +69,47 @@ def _ensure_agent_dirs() -> None:
 def _locate_agents_files() -> tuple[bool, Path | None]:
     """Return (global AGENTS.md exists, nearest project AGENTS.md) (blocking I/O)."""
     return AGENTS_PATH.is_file(), find_agents_file(Path.cwd())
+
+
+def _build_backends_and_memory(
+    *,
+    allow_traversal: bool,
+    inherit_env: bool,
+    has_global_agents: bool,
+    project_agents: Path | None,
+) -> tuple[CompositeBackend, list[str], list[FilesystemPermission], LiveMemoryMiddleware]:
+    """Assemble the agent CompositeBackend, memory sources, write permissions, and LiveMemoryMiddleware."""
+    cwd = Path.cwd().resolve()
+    default_backend = LocalShellBackend(
+        root_dir=cwd,
+        timeout=get_tool_timeout(),
+        virtual_mode=not allow_traversal,
+        inherit_env=inherit_env,
+    )
+    routes: dict[str, Any] = {
+        "/agent/": FilesystemBackend(root_dir=MEMORY_PATH.parent, virtual_mode=True),
+        "/system_skills/": FilesystemBackend(root_dir=BUILTIN_SKILLS_DIR, virtual_mode=True),
+        "/skills/": FilesystemBackend(root_dir=SKILLS_DIR, virtual_mode=True),
+        "/tasks/": FilesystemBackend(root_dir=TASKS_DIR, virtual_mode=True),
+    }
+
+    memory_sources: list[str] = ["/agent/MEMORY.md"]
+    read_only_paths: list[str] = ["/system_skills/**", "/agent/AGENTS.md"]
+    if has_global_agents:
+        memory_sources.append("/agent/AGENTS.md")
+
+    if project_agents is not None:
+        if project_agents.parent == cwd:
+            memory_sources.append(project_agents.as_posix() if allow_traversal else f"/{project_agents.name}")
+        else:
+            routes["/project/"] = FilesystemBackend(root_dir=project_agents.parent, virtual_mode=True)
+            memory_sources.append(f"/project/{project_agents.name}")
+            read_only_paths.append("/project/**")
+
+    backend = CompositeBackend(default=default_backend, routes=routes, artifacts_root="/agent/artifacts")
+    permissions = [FilesystemPermission(operations=["write"], paths=read_only_paths, mode="deny")]
+    memory_mw = LiveMemoryMiddleware(backend=backend, sources=memory_sources, add_cache_control=True)
+    return backend, memory_sources, permissions, memory_mw
 
 
 def _prepare_instructions(settings: Settings) -> str:
@@ -173,59 +214,14 @@ class AgentRuntime:
         self.effective_context_window = model.num_ctx
         self.effective_model_params = model.effective_params
 
-        # Backend: CWD for shell + APP_DIR for agent files (memory, etc.)
-        timeout = get_tool_timeout()
-        default_backend = LocalShellBackend(
-            root_dir=Path.cwd().resolve(),
-            timeout=timeout,
-            virtual_mode=not self.settings.runtime.allow_traversal,
-            inherit_env=self.settings.runtime.inherit_env,
-        )
-
-        agent_backend = FilesystemBackend(
-            root_dir=MEMORY_PATH.parent,
-            virtual_mode=True,
-        )
-        system_skills_backend = FilesystemBackend(
-            root_dir=BUILTIN_SKILLS_DIR,
-            virtual_mode=True,
-        )
-        skills_backend = FilesystemBackend(
-            root_dir=SKILLS_DIR,
-            virtual_mode=True,
-        )
-        tasks_backend = FilesystemBackend(
-            root_dir=TASKS_DIR,
-            virtual_mode=True,
-        )
-        routes: dict[str, Any] = {
-            "/agent/": agent_backend,
-            "/system_skills/": system_skills_backend,
-            "/skills/": skills_backend,
-            "/tasks/": tasks_backend,
-        }
-
-        # Memory sources: global user memory and AGENTS.md (project / global)
         # The filesystem probes run off the event loop: _build_graph re-runs on every
         # reload (/model, /effort, /ctx, /rag load) and a cold FS would visibly stall the UI.
-        memory_sources: list[str] = ["/agent/MEMORY.md"]
         has_global_agents, project_agents = await asyncio.to_thread(_locate_agents_files)
-        if has_global_agents:
-            memory_sources.append("/agent/AGENTS.md")
-
-        if project_agents is not None:
-            if project_agents.parent == Path.cwd().resolve():
-                memory_sources.append(f"/{project_agents.name}")
-            else:
-                routes["/project/"] = FilesystemBackend(
-                    root_dir=project_agents.parent,
-                    virtual_mode=True,
-                )
-                memory_sources.append(f"/project/{project_agents.name}")
-
-        backend = CompositeBackend(
-            default=default_backend,
-            routes=routes,
+        backend, memory_sources, permissions, memory_mw = _build_backends_and_memory(
+            allow_traversal=self.settings.runtime.allow_traversal,
+            inherit_env=self.settings.runtime.inherit_env,
+            has_global_agents=has_global_agents,
+            project_agents=project_agents,
         )
 
         interrupt_on = build_interrupt_config(mcp_tools, should_interrupt_tool)
@@ -233,11 +229,13 @@ class AgentRuntime:
         rag_mgr = get_rag_manager()
         rag_tools = [rag_search] if rag_mgr and rag_mgr.current_database else []
         tools: list[Any] = [*BUILTIN_TOOLS, *rag_tools, *mcp_tools]
-        if not any(sa_spec.get("name") == "general-purpose" for sa_spec in subagents):
+        for sa_spec in subagents:
+            sa_spec["middleware"].append(memory_mw)
+        if not any(sa_spec["name"] == "general-purpose" for sa_spec in subagents):
             subagents.append(
                 {
                     **GENERAL_PURPOSE_SUBAGENT,
-                    "middleware": [stream_tool_events_mw],
+                    "middleware": [stream_tool_events_mw, memory_mw],
                     "skills": SKILL_ROOTS,
                 }
             )
@@ -251,10 +249,12 @@ class AgentRuntime:
             "backend": backend,
             "memory": memory_sources,
             "skills": SKILL_ROOTS,
+            "permissions": permissions,
             "checkpointer": checkpointer,
             "middleware": [
                 summarization_tool_mw,
                 stream_tool_events_mw,
+                memory_mw,
             ],
             "name": "ollama-agent",
             "interrupt_on": interrupt_on,

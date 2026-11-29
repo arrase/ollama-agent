@@ -29,12 +29,17 @@ flowchart TD
     Agent <--> L4
 ```
 
-| Memory Layer | Storage Location | Scope | How It's Updated | Ideal For |
-| :--- | :--- | :--- | :--- | :--- |
-| **1. Repository Guidelines** | `AGENTS.md` in repo | Project / Team | Checked into git by developers | Build commands, test runners, project architecture, formatting rules |
-| **2. Global Guidelines** | `~/.ollama-agent/AGENTS.md` | All projects on your machine | Edited manually in your home directory | Personal coding habits, safety constraints, preferred tools |
-| **3. Persistent Memory** | `~/.ollama-agent/MEMORY.md` | All projects on your machine | Updated autonomously when you say *"Remember that..."* | Tech stack quirks, staging URLs, environment ports, personal preferences |
-| **4. Session History** | `~/.ollama-agent/history.db` | Per conversation session | Saved automatically after every turn | Multi-turn chat resumption, session switching, past solution recall |
+| Memory Layer | Storage Location | Virtual Path & Access | Scope | How It's Updated | Ideal For |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **1. Repository Guidelines** | `AGENTS.md` in repo | `/project/AGENTS.md` *(Read-Only)* | Project / Team | Checked into git by developers | Build commands, test runners, project architecture, formatting rules |
+| **2. Global Guidelines** | `~/.ollama-agent/AGENTS.md` | `/agent/AGENTS.md` *(Read-Only)* | All projects on your machine | Edited manually in your home directory | Personal coding habits, safety constraints, preferred tools |
+| **3. Persistent Memory** | `~/.ollama-agent/MEMORY.md` | `/agent/MEMORY.md` *(Read-Write)* | All projects on your machine | Updated autonomously when you say *"Remember that..."* or consolidated via `memory-consolidator` | Tech stack quirks, staging URLs, environment ports, personal preferences |
+| **4. Session History** | `~/.ollama-agent/history.db` | SQLite & `search_past_conversations` | Per conversation session | Saved automatically after every turn | Multi-turn chat resumption, session switching, past solution & full-transcript recall |
+
+!!! info "Live Reloading, Subagent Inheritance & Access Permissions"
+    - **Live-Reloaded on Every Turn (`LiveMemoryMiddleware`)**: Memory files (`AGENTS.md` and `MEMORY.md`) are re-read from disk on every turn rather than cached strictly inside session checkpoints. External edits or in-session updates take effect immediately—even when resuming older sessions.
+    - **Shared with All Subagents**: Active guidelines and persistent memory are automatically inherited by all subagents (both the built-in `general-purpose` subagent and custom subagents).
+    - **Read-Only vs. Read-Write Permissions (`FilesystemPermission`)**: Global `~/.ollama-agent/AGENTS.md` (`/agent/AGENTS.md`) and ancestor `/project/AGENTS.md` are strictly enforced as **Read-Only** via `FilesystemPermission` to prevent accidental overwrites, while `~/.ollama-agent/MEMORY.md` (`/agent/MEMORY.md`) is mounted **Read-Write**.
 
 ---
 
@@ -69,6 +74,8 @@ my-project/
     ├── AGENTS.md        <-- Subproject rules override or complement root rules
     └── api/
 ```
+
+Discovered `AGENTS.md` files (including ancestor `/project/AGENTS.md` when running inside a subdirectory) are **live-reloaded on every turn** (`LiveMemoryMiddleware`), **shared with all subagents**, and enforced as **Read-Only** via `FilesystemPermission` so the agent cannot accidentally overwrite your project's guidelines.
 
 ### Practical `AGENTS.md` Template
 
@@ -132,7 +139,7 @@ Stored at `~/.ollama-agent/AGENTS.md`, this file applies across every repository
 - Never run destructive commands (`rm -rf`, `git clean -fd`, `git reset --hard`) without clear notice.
 ```
 
-Ollama Agent automatically checks for `~/.ollama-agent/AGENTS.md` on startup. If present, it merges these preferences with project-level guidelines seamlessly.
+Ollama Agent automatically checks for `~/.ollama-agent/AGENTS.md` (mounted at `/agent/AGENTS.md`) on every turn. Like repository guidelines, it is **live-reloaded on every turn** (so external edits take effect immediately, even when resuming older sessions), **shared with all subagents**, and strictly enforced as **Read-Only** via `FilesystemPermission` to prevent accidental overwrites.
 
 ---
 
@@ -164,7 +171,7 @@ sequenceDiagram
     Agent-->>User: "I've saved that to your long-term memory."
 ```
 
-In every future session—regardless of which project you open or which model you switch to—the agent will remember your staging database port.
+In every future session—regardless of which project you open or which model you switch to—the agent will remember your staging database port. Unlike `AGENTS.md`, `~/.ollama-agent/MEMORY.md` (mounted at `/agent/MEMORY.md`) is **Read-Write** so the agent can update it autonomously. Because it is **live-reloaded on every turn** and **shared with all subagents**, both in-session updates and external edits take effect immediately across the main agent and every subagent—even when resuming older sessions.
 
 ### Automatic Scaffolding
 
@@ -185,8 +192,23 @@ You do not need to create `MEMORY.md` manually. When you start `ollama-agent`, i
 
 Because `MEMORY.md` is a clean, human-readable Markdown file, you are always in complete control of what the agent remembers:
 
-- **Edit in your favorite editor**: Open `~/.ollama-agent/MEMORY.md` in VS Code, Neovim, or nano to edit, reorganize, or prune outdated notes.
+- **Edit in your favorite editor**: Open `~/.ollama-agent/MEMORY.md` in VS Code, Neovim, or nano to edit, reorganize, or prune outdated notes. Because `MEMORY.md` is live-reloaded on every turn, your changes are picked up immediately without restarting the session.
 - **Ask the agent to review memory**: In the REPL, ask *"What do you have saved in your long-term memory?"* or *"Delete the note about the old staging server."*
+
+### Conversational Memory Consolidation (`memory-consolidator` Skill)
+
+In addition to manual editing or one-off `"Remember that..."` instructions, you can ask the agent in natural language to synthesize recent sessions and clean up your long-term memory:
+
+```text
+>>> Consolidate my memory from recent sessions.
+>>> Audit and clean up my long-term memory.
+```
+
+When prompted, the agent activates its built-in **`memory-consolidator` skill** to:
+
+1. **Search Recent Conversations**: Queries recent sessions via `search_past_conversations` and inspects **full transcripts** (`session_id`) for high-signal context.
+2. **Extract Durable Facts & Preferences**: Identifies recurring user preferences, project conventions, and environment details while strictly excluding secrets, API keys, tokens, or ephemeral one-off debugging noise.
+3. **Deduplicate & Prune**: Merges duplicate notes, resolves contradictions in favor of the most recent facts, and removes outdated entries in `/agent/MEMORY.md` (`~/.ollama-agent/MEMORY.md`).
 
 ---
 
@@ -251,13 +273,16 @@ Have you ever solved a complex error with an agent, only to encounter a similar 
 
 #### 1. Ask the Agent Naturally (Autonomous Episodic Search)
 
-The agent has built-in episodic search capabilities. When you ask a question referencing past work, the agent automatically searches previous chat threads in `history.db` and extracts the relevant solution:
+The agent has built-in episodic search capabilities powered by the `search_past_conversations` tool. When you ask a question referencing past work, the agent automatically searches previous chat threads in `history.db` and extracts the relevant solution:
 
 ```text
 >>> What was that Docker DNS error we encountered yesterday, and how did we fix it?
 ```
 
-The agent searches past sessions, locates the exact command or configuration snippet you used, and brings it right into your current discussion—without you having to dig through terminal logs.
+`search_past_conversations` provides deep visibility across your session archive:
+
+- **Dialogue, Tool Calls & Tool Outputs Indexed**: It searches not only user and assistant messages, but also **tool calls (`tool_calls`) and tool outputs (`ToolMessage`)**—allowing it to match exact shell commands, edited file paths, and raw error tracebacks.
+- **Full Dialogue Transcript Inspection (`session_id`)**: After locating matching snippets, the agent can retrieve the **full dialogue transcript** of any session by passing its `session_id` (supporting short prefix IDs like `4e9d` or `4e9d7a12`) to `search_past_conversations`, bringing the complete historical context directly into your current discussion without requiring you to dig through terminal logs.
 
 #### 2. Manual Keyword Search
 
@@ -334,9 +359,9 @@ In **Stealth Mode**, conversation state is held entirely in volatile RAM. As soo
 - For deep domain knowledge (e.g. 50 pages of API docs), use [RAG (Knowledge Bases)](rag.md) or [Agent Skills](skills.md) rather than stuffing it all into `AGENTS.md`.
 
 ### 2. Curate `MEMORY.md` Periodically
-Because `~/.ollama-agent/MEMORY.md` is persistent, it can accumulate outdated facts over time (e.g. old port numbers or discarded tool preferences).
-- Check `~/.ollama-agent/MEMORY.md` once a month.
-- Delete obsolete rules and group related notes under clear markdown headings (`## Database`, `## Formatting`).
+Because `~/.ollama-agent/MEMORY.md` (`/agent/MEMORY.md`) is persistent, it can accumulate outdated facts over time (e.g. old port numbers or discarded tool preferences).
+- **Use Conversational Consolidation (`memory-consolidator` skill)**: Ask the agent in natural language—for example, *"Consolidate my memory from recent sessions"* or *"Audit and clean up my long-term memory"*. The agent will use its built-in `memory-consolidator` skill to search recent conversations, inspect full transcripts, extract durable facts and preferences (strictly excluding secrets or credentials), merge duplicates, and prune outdated entries in `/agent/MEMORY.md`.
+- **Or Edit Manually**: Check `~/.ollama-agent/MEMORY.md` periodically in your editor, delete obsolete rules, and group related notes under clear markdown headings (`## Database`, `## Formatting`).
 
 ### 3. Choose the Right Memory Tool
 

@@ -6,7 +6,7 @@ import contextlib
 import re
 import sqlite3
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -169,24 +169,36 @@ _MAX_SNIPPET_LEN = 300
 _MAX_SNIPPETS_PER_SESSION = 4
 
 
+def _role_label(role: str) -> str:
+    if role in ("human", "user"):
+        return _("User")
+    if role == "tool":
+        return _("Tool:").rstrip(":\uff1a ")
+    return _("Assistant")
+
+
 def _format_snippet(role: str, text: str) -> str:
     truncated = text if len(text) <= _MAX_SNIPPET_LEN else f"{text[: _MAX_SNIPPET_LEN - 3]}..."
-    role_label = _("User") if role in ("human", "user") else _("Assistant")
-    return f"[{role_label}]: {truncated}"
+    return f"[{_role_label(role)}]: {truncated}"
+
+
+def _extract_dialogue(msgs: list[Any]) -> list[tuple[str, str]]:
+    dialogue: list[tuple[str, str]] = []
+    for msg in msgs:
+        if msg.type in ("human", "ai", "user", "assistant", "tool"):
+            text = extract_text(msg.content).strip()
+            if text:
+                dialogue.append((msg.type, text))
+        if msg.type in ("ai", "assistant"):
+            dialogue.extend(("tool", f"{tc['name']}({tc['args']})") for tc in msg.tool_calls)
+    return dialogue
 
 
 _DATE_TERM_RE = re.compile(r"^[\d:/\-.]+$")
 
 
 def _score_conversation(data: dict[str, Any], terms: list[str]) -> tuple[int, list[str]]:
-    msgs = data["messages"]
-
-    dialogue: list[tuple[str, str]] = []
-    for msg in msgs:
-        if msg.type in ("human", "ai", "user", "assistant"):
-            text = extract_text(msg.content).strip()
-            if text:
-                dialogue.append((msg.type, text))
+    dialogue = _extract_dialogue(data["messages"])
 
     snippets: list[str] = []
     # Date search is a supported feature, so the formatted date still counts -- but only
@@ -239,6 +251,43 @@ def search_past_conversations_in_db(
 
     scored_results.sort(key=lambda item: (item["score"], item["timestamp"]), reverse=True)
     return scored_results[:limit]
+
+
+def resolve_session_id(target_id: str, thread_ids: Iterable[str]) -> tuple[str | None, str]:
+    """Resolve *target_id* by exact or unique prefix match, returning ``(resolved_id, error_msg)``."""
+    clean_id = target_id.strip()
+    matches = [tid for tid in thread_ids if clean_id and tid.startswith(clean_id)]
+    if not matches:
+        return None, _("Session '{target_id}' not found.", target_id=clean_id or target_id)
+    if clean_id in matches:
+        return clean_id, ""
+    if len(matches) == 1:
+        return matches[0], ""
+    return None, _(
+        "Ambiguous session ID '{target_id}'. Matches: {matches}",
+        target_id=clean_id,
+        matches=", ".join(matches[:5]),
+    )
+
+
+def get_past_conversation_transcript(
+    session_id: str,
+    db_path: Path = HISTORY_DB_PATH,
+    exclude_thread_id: str = "",
+) -> str:
+    """Return the full dialogue transcript for a past conversation session by ID or prefix."""
+    conversations = load_past_conversations(db_path, exclude_thread_id=exclude_thread_id)
+    resolved, err = resolve_session_id(session_id, conversations)
+    if resolved is None:
+        return err
+
+    data = conversations[resolved]
+    lines = [
+        f"### {_('Session')} ({resolved[:8]}) - [{_('Date:')} {data['formatted_date']}]"
+        f" - [{_('Total messages:')} {len(data['messages'])}]"
+    ]
+    lines.extend(f"[{_role_label(role)}]: {text}" for role, text in _extract_dialogue(data["messages"]))
+    return "\n".join(lines)
 
 
 def format_past_conversations_context(results: list[dict[str, Any]]) -> str:

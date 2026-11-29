@@ -10,7 +10,8 @@ flowchart TD
         SubModel["Specialized Model\n(e.g., qwen2.5-coder:32b)"]
         SubPrompt["Role-Specific System Instructions"]
         SubTools["Dedicated MCP Servers & Built-in File Tools"]
-        SubSkills["Inherited Skills (/skills/)"]
+        SubSkills["Inherited Skills (/system_skills/ & /skills/)"]
+        SubMemory["Inherited Memory & Guidelines (LiveMemoryMiddleware)"]
     end
     
     SubagentGraph -->|"Synthesized Result Only"| MainAgent
@@ -107,12 +108,14 @@ You can explicitly instruct the agent to use a specific subagent:
 >>> Ask the web-researcher subagent to find the latest migration guide for Pydantic v2.
 ```
 
-### 3. Built-in Tool Access
+### 3. Built-in Tool Access & Inherited Context
 
-Every subagent is fully autonomous and comes equipped with:
+All subagents—both the built-in `general-purpose` subagent and custom subagents declared in `settings.yaml`—are fully autonomous and automatically inherit the parent agent's core environment, memory, and capabilities:
 
-* **Filesystem & Terminal Tools**: Read files, write files, apply targeted diff edits, list directory trees, search via grep/glob, and run bash commands.
-* **Agent Skills**: Subagents automatically inherit access to all installed [Agent Skills](skills.md) located in `~/.ollama-agent/skills/` and your workspace `.skills/`.
+* **Long-Term Memory & Guidelines (`LiveMemoryMiddleware`)**: Subagents automatically inherit the parent agent's **Long-Term Memory and Guidelines** via `LiveMemoryMiddleware` (`MEMORY.md` mounted at `/agent/MEMORY.md`, global `~/.ollama-agent/AGENTS.md`, and project `AGENTS.md`). Any memory updates or project conventions are immediately reflected inside delegated subagent turns.
+* **Agent Skills (`SKILL_ROOTS`)**: Subagents automatically inherit access to all built-in and custom [Agent Skills](skills.md) across `SKILL_ROOTS` (`/system_skills/` and `/skills/`, mapped to `~/.ollama-agent/skills/`).
+* **Conversation History Search (`search_past_conversations`)**: Subagents have built-in access to `search_past_conversations` to search past conversations by keyword or inspect full session transcripts via `session_id`.
+* **Filesystem & Terminal Tools (`FilesystemPermission`)**: Read files, write files, apply targeted diff edits, list directory trees, search via grep/glob, and run bash commands, governed by the same `FilesystemPermission` rules as the parent agent (enforcing read-only protection on `/system_skills/**` and read-write access on `/skills/**` and `/agent/**`).
 * **Dedicated vs. Inherited MCP Tools**:
     * If `mcp_servers` is specified for a subagent, the subagent gets exclusive access to those dedicated servers.
     * If `mcp_servers` is omitted, the subagent inherits the primary agent's global tools configured in [mcp.json](mcp.md).
