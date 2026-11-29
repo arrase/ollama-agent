@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from conftest import make_mock_repl, make_mock_runtime
+from langchain_core.messages import AIMessage, HumanMessage
 from rich.console import Console
 from textual import events
 from textual.app import App, ComposeResult
@@ -559,7 +560,8 @@ class TestOllamaAgentApp(unittest.IsolatedAsyncioTestCase):
         repl_mock._task_ctx.task_manager.list_all.return_value = [("test-task", mock_task)]
 
         mock_skill = MagicMock()
-        mock_skill.name = "My Test Skill"
+        mock_skill.name = "test-skill"
+        mock_skill.description = "My test skill description"
         repl_mock._skills_ctx.skill_manager.list_all.return_value = [("test-skill", mock_skill)]
 
         mock_rag_mgr = MagicMock()
@@ -754,6 +756,7 @@ class TestOllamaAgentApp(unittest.IsolatedAsyncioTestCase):
                 prompt_arg = mock_stream.call_args[0][0]
                 assert "task-creator" in prompt_arg
                 assert "my-new-task" in prompt_arg
+                assert mock_stream.call_args.kwargs["pinned_skills"] == ("task-creator",)
 
             # 7. /skill create conversational dispatch
             with patch.object(app, "_run_stream", new_callable=AsyncMock) as mock_stream:
@@ -762,6 +765,41 @@ class TestOllamaAgentApp(unittest.IsolatedAsyncioTestCase):
                 prompt_arg = mock_stream.call_args[0][0]
                 assert "skill-creator" in prompt_arg
                 assert "git-commit-helper" in prompt_arg
+                assert mock_stream.call_args.kwargs["pinned_skills"] == ("skill-creator",)
+
+    async def test_session_resume_skips_pinned_skill_messages(self) -> None:
+        repl_mock = make_mock_repl()
+        repl_mock.console = Console(file=io.StringIO())
+        repl_mock.runtime.settings.model.name = "gemma4:26b"
+        repl_mock.runtime.settings.model.reasoning_effort = "medium"
+        repl_mock._rag_ctx = None
+        repl_mock.runtime.yolo_mode = False
+
+        app = OllamaAgentApp(repl_mock)
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll")
+            pinned_msg = HumanMessage(
+                content='<skill name="skill-creator" path="/system_skills/skill-creator/SKILL.md">\nBody\n</skill>',
+                additional_kwargs={
+                    "lc_source": "pinned_skill",
+                    "skill": {"name": "skill-creator", "path": "/system_skills/skill-creator/SKILL.md"},
+                },
+            )
+            human_msg = HumanMessage(content="Real user question")
+            ai_msg = AIMessage(content="Real assistant reply")
+            repl_mock.runtime.get_thread_messages = AsyncMock(return_value=[human_msg, pinned_msg, ai_msg])
+            repl_mock.runtime.count_effective_tokens = AsyncMock(return_value=42)
+
+            with patch("ollama_agent.interfaces.tui.commands.resume_session", return_value="sess12345678"):
+                await run_slash_command(app, "/session resume sess12345678")
+                await pilot.pause()
+
+            user_widgets = list(chat_scroll.query(UserMessage))
+            ai_widgets = list(chat_scroll.query(AgentResponse))
+            assert len(user_widgets) == 1
+            assert user_widgets[0].text == "Real user question"
+            assert len(ai_widgets) == 1
+            assert ai_widgets[0].initial_text == "Real assistant reply"
 
     async def test_task_run_restores_runtime_settings(self) -> None:
         repl_mock = make_mock_repl()

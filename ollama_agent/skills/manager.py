@@ -11,17 +11,20 @@ from typing import Any
 
 import yaml
 
-from ..core import BaseFileStoreManager, require_text, validate_identifier
+from ..core import WINDOWS_RESERVED_NAMES, BaseFileStoreManager, atomic_write_text, require_text
 from ..i18n import _
 from ..settings.paths import BUILTIN_SKILLS_DIR, SKILLS_DIR
 
 logger = logging.getLogger(__name__)
 
-# Maximum SKILL.md size (10 MB) as per spec.
+# Agent Skills specification limits.
 _MAX_SKILL_SIZE = 10 * 1024 * 1024
+_MAX_SKILL_NAME_LEN = 64
+_MAX_SKILL_DESC_LEN = 1024
+_MAX_SKILL_COMPAT_LEN = 500
 _SKILL_FILENAME = "SKILL.md"
 
-_FRONTMATTER_CLOSE = re.compile(r"^---\s*$", re.MULTILINE)
+_FRONTMATTER_CLOSE = re.compile(r"^---[ \t]*\r?\n", re.MULTILINE)
 
 
 @dataclass(slots=True)
@@ -33,29 +36,43 @@ class SkillInfo:
     content: str
 
 
-def _find_skill_file(skill_dir: Path) -> Path:
-    """Find SKILL.md (or skill.md) inside skill_dir."""
-    upper = skill_dir / _SKILL_FILENAME
-    if upper.is_file():
-        return upper
-    lower = skill_dir / "skill.md"
-    if lower.is_file():
-        return lower
-    raise ValueError(_("Missing SKILL.md: {path}", path=skill_dir))
+def _has_valid_skill_chars(value: str) -> bool:
+    return all(c == "-" or c.isdigit() or (c.isalpha() and c.islower()) for c in value)
+
+
+def _is_valid_skill_prefix(prefix: str) -> bool:
+    return (
+        0 < len(prefix) <= _MAX_SKILL_NAME_LEN
+        and not prefix.startswith("-")
+        and "--" not in prefix
+        and _has_valid_skill_chars(prefix)
+    )
+
+
+def validate_skill_name(name: str) -> str:
+    """Validate *name* per the Agent Skills specification (1-64 lowercase alphanumeric and single hyphens)."""
+    cleaned = name.strip()
+    if not _is_valid_skill_prefix(cleaned) or cleaned.endswith("-") or cleaned.upper() in WINDOWS_RESERVED_NAMES:
+        raise ValueError(
+            _(
+                "Invalid skill name '{name}'. Use 1-64 lowercase letters, digits, and single hyphens.",
+                name=cleaned or name,
+            )
+        )
+    return cleaned
 
 
 def _parse_frontmatter(text: str) -> dict[str, Any]:
     """Extract the YAML frontmatter dict from a SKILL.md file."""
-    stripped = text.lstrip()
-    if not stripped.startswith("---"):
+    if not text.startswith("---"):
         return {}
-    first_line_end = stripped.find("\n")
-    if first_line_end == -1 or stripped[:first_line_end].strip() != "---":
+    first_line_end = text.find("\n")
+    if first_line_end == -1 or text[:first_line_end].strip() != "---":
         return {}
-    match = _FRONTMATTER_CLOSE.search(stripped, first_line_end + 1)
+    match = _FRONTMATTER_CLOSE.search(text, first_line_end + 1)
     if not match:
         raise ValueError(_("Unclosed YAML frontmatter"))
-    yaml_str = stripped[first_line_end + 1 : match.start()]
+    yaml_str = text[first_line_end + 1 : match.start()]
     try:
         meta = yaml.safe_load(yaml_str)
     except yaml.YAMLError as exc:
@@ -65,27 +82,62 @@ def _parse_frontmatter(text: str) -> dict[str, Any]:
     return meta
 
 
+def _validate_optional_fields(meta: dict[str, Any], skill_file: Path) -> None:
+    if "compatibility" in meta and meta["compatibility"] is not None:
+        raw_compat = meta["compatibility"]
+        if not isinstance(raw_compat, str):
+            raise ValueError(_("Skill frontmatter 'compatibility' must be a string: {path}", path=skill_file))
+        if len(raw_compat.strip()) > _MAX_SKILL_COMPAT_LEN:
+            raise ValueError(_("Skill compatibility exceeds 500 characters: {path}", path=skill_file))
+
+
+def _extract_required_frontmatter(meta: dict[str, Any], skill_file: Path) -> tuple[str, str]:
+    if "name" in meta and "description" in meta:
+        raw_name, raw_desc = meta["name"], meta["description"]
+        if not isinstance(raw_name, bool) and isinstance(raw_name, (str, int)) and isinstance(raw_desc, str):
+            name_str, desc_str = str(raw_name).strip(), raw_desc.strip()
+            if name_str and desc_str:
+                return name_str, desc_str
+    raise ValueError(_("Skill frontmatter must define non-empty 'name' and 'description': {path}", path=skill_file))
+
+
+def _validate_frontmatter_fields(
+    meta: dict[str, Any],
+    skill_dir_name: str,
+    skill_file: Path,
+) -> tuple[str, str]:
+    raw_name, description = _extract_required_frontmatter(meta, skill_file)
+    name = validate_skill_name(raw_name)
+    if name != skill_dir_name:
+        raise ValueError(
+            _(
+                "Skill frontmatter 'name' ({name}) must match directory name ({dir_name}): {path}",
+                name=name,
+                dir_name=skill_dir_name,
+                path=skill_file,
+            )
+        )
+    if len(description) > _MAX_SKILL_DESC_LEN:
+        raise ValueError(_("Skill description exceeds 1024 characters: {path}", path=skill_file))
+    _validate_optional_fields(meta, skill_file)
+    return name, description
+
+
 def _read_skill(skill_dir: Path) -> SkillInfo:
     """Read and parse the SKILL.md inside *skill_dir*."""
-    skill_file = _find_skill_file(skill_dir)
+    skill_file = skill_dir / _SKILL_FILENAME
+    if not skill_file.is_file():
+        raise ValueError(_("Missing SKILL.md: {path}", path=skill_dir))
     if skill_file.stat().st_size > _MAX_SKILL_SIZE:
         raise ValueError(_("SKILL.md exceeds 10 MB: {path}", path=skill_file))
     raw = skill_file.read_text(encoding="utf-8")
     meta = _parse_frontmatter(raw)
-    if "name" not in meta or "description" not in meta:
-        raise ValueError(_("Skill frontmatter must define non-empty 'name' and 'description': {path}", path=skill_file))
-    name = str(meta["name"]).strip()
-    description = str(meta["description"]).strip()
-    if not name or not description:
-        raise ValueError(_("Skill frontmatter must define non-empty 'name' and 'description': {path}", path=skill_file))
+    name, description = _validate_frontmatter_fields(meta, skill_dir.name, skill_file)
     return SkillInfo(name=name, description=description, content=raw)
 
 
 class SkillManager(BaseFileStoreManager[SkillInfo]):
     """Manages skills persisted as subdirectories with SKILL.md files."""
-
-    _ext: str = ""
-    not_found_label: str = "skill_id"
 
     def __init__(
         self,
@@ -94,6 +146,10 @@ class SkillManager(BaseFileStoreManager[SkillInfo]):
     ) -> None:
         super().__init__(skills_dir)
         self.builtin_dir = builtin_skills_dir.resolve()
+
+    def _path(self, item_id: str) -> Path:
+        valid_name = validate_skill_name(item_id)
+        return (self.base_dir / valid_name).resolve()
 
     def _collect_skills(self, prefix: str = "") -> dict[str, SkillInfo]:
         """Collect all skills matching *prefix*, allowing user skills to override built-ins.
@@ -107,16 +163,17 @@ class SkillManager(BaseFileStoreManager[SkillInfo]):
             for d in directory.iterdir():
                 if not d.is_dir() or not d.name.startswith(prefix):
                     continue
-                if not ((d / _SKILL_FILENAME).is_file() or (d / "skill.md").is_file()):
+                if not (d / _SKILL_FILENAME).is_file():
                     continue
                 try:
-                    skills[d.name] = _read_skill(d)
+                    info = _read_skill(d)
+                    skills[info.name] = info
                 except (ValueError, OSError) as exc:
                     logger.warning("Skipping invalid skill %s: %s", d.name, exc)
         return skills
 
     def get(self, item_id: str) -> SkillInfo:
-        """Load a single skill by ID. Raise FileNotFoundError if missing."""
+        """Load a single skill by name. Raise FileNotFoundError if missing."""
         user_dir = self._path(item_id)
         if user_dir.is_dir():
             return _read_skill(user_dir)
@@ -126,42 +183,53 @@ class SkillManager(BaseFileStoreManager[SkillInfo]):
         raise FileNotFoundError(str(user_dir))
 
     def find_matches(self, prefix: str) -> list[tuple[str, SkillInfo]]:
-        """Return all skills whose id starts with *prefix*."""
-        prefix = validate_identifier(prefix, self.not_found_label)
-        return sorted(self._collect_skills(prefix).items(), key=lambda x: x[1].name.lower())
+        """Return all skills whose name starts with *prefix*."""
+        cleaned = prefix.strip()
+        if not _is_valid_skill_prefix(cleaned):
+            raise ValueError(
+                _(
+                    "Invalid skill name '{name}'. Use 1-64 lowercase letters, digits, and single hyphens.",
+                    name=cleaned or prefix,
+                )
+            )
+        return sorted(self._collect_skills(cleaned).items(), key=lambda x: x[0])
 
     def list_all(self) -> list[tuple[str, SkillInfo]]:
         """List all skills sorted by name."""
-        return sorted(self._collect_skills().items(), key=lambda x: x[1].name.lower())
+        return sorted(self._collect_skills().items(), key=lambda x: x[0])
 
     def create(
         self,
-        skill_id: str,
-        *,
         name: str,
+        *,
         description: str,
         instructions: str,
         overwrite: bool = False,
     ) -> str:
-        """Create a skill directory with a SKILL.md and return the skill ID."""
-        skill_dir = self._path(skill_id)
-        clean_name = require_text(name, _("Name"), ValueError)
+        """Create a skill directory with a SKILL.md and return the skill name."""
+        skill_dir = self._path(name)
+        clean_name = skill_dir.name
+        skill_file = skill_dir / _SKILL_FILENAME
         clean_desc = require_text(description, _("Description"), ValueError)
+        if len(clean_desc) > _MAX_SKILL_DESC_LEN:
+            raise ValueError(_("Skill description exceeds 1024 characters: {path}", path=skill_file))
         clean_inst = require_text(instructions, _("Instructions"), ValueError)
 
         if skill_dir.exists() and not overwrite:
-            raise FileExistsError(_("Skill already exists: {skill_id}", skill_id=skill_dir.name))
-        skill_dir.mkdir(parents=True, exist_ok=True)
+            raise FileExistsError(_("Skill already exists: {skill_id}", skill_id=clean_name))
 
         frontmatter = yaml.safe_dump(
             {"name": clean_name, "description": clean_desc},
             allow_unicode=True,
             default_flow_style=False,
+            sort_keys=False,
         ).strip()
 
         content = f"---\n{frontmatter}\n---\n\n# {clean_name}\n\n{clean_inst}\n"
-        (skill_dir / _SKILL_FILENAME).write_text(content, encoding="utf-8")
-        return skill_dir.name
+        if len(content.encode("utf-8")) > _MAX_SKILL_SIZE:
+            raise ValueError(_("SKILL.md exceeds 10 MB: {path}", path=skill_file))
+        atomic_write_text(skill_file, content)
+        return clean_name
 
     def delete(self, item_id: str) -> None:
         """Delete a skill directory entirely. Raise FileNotFoundError if missing."""

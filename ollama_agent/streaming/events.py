@@ -6,6 +6,7 @@ Renderers consume those payloads.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from langgraph.types import Command
@@ -20,14 +21,17 @@ async def stream_agent_events(
     runtime: AgentRuntime,
     prompt: str | Command[Any],
     renderer: StreamingRenderer,
+    *,
+    pinned_skills: Sequence[str] = (),
 ) -> bool:
     """Stream agent events, returning whether the run completed without aborting."""
     current_prompt = prompt
+    current_pinned: Sequence[str] = pinned_skills
     completed = True
     try:
         while True:
             interrupt_event: dict[str, Any] | None = None
-            async for event in runtime.run_streamed(current_prompt):
+            async for event in runtime.run_streamed(current_prompt, pinned_skills=current_pinned):
                 etype = event["type"]
                 if etype == "interrupt":
                     interrupt_event = event
@@ -40,6 +44,7 @@ async def stream_agent_events(
                 decisions = await renderer.handle_interrupt(interrupt_event, runtime)
                 if decisions is not None:
                     current_prompt = Command(resume={"decisions": decisions})
+                    current_pinned = ()
                     continue
                 completed = False
 

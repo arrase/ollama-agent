@@ -34,40 +34,60 @@ class TestSkillsCommands(unittest.TestCase):
 
     def test_require_validation(self) -> None:
         with pytest.raises(SkillError):
-            create_skill(self.ctx, "s1", name="   ", description="d", instructions="i")
+            create_skill(self.ctx, "   ", description="d", instructions="i")
         with pytest.raises(SkillError):
-            create_skill(self.ctx, "s1", name="n", description="   ", instructions="i")
+            create_skill(self.ctx, "s1", description="   ", instructions="i")
         with pytest.raises(SkillError):
-            create_skill(self.ctx, "s1", name="n", description="d", instructions="   ")
+            create_skill(self.ctx, "s1", description="d", instructions="   ")
+
+    def test_create_skill_invalid_name_and_long_description(self) -> None:
+        with pytest.raises(SkillError):
+            create_skill(self.ctx, "Invalid_Name", description="Valid", instructions="Run it")
+        with pytest.raises(SkillError):
+            create_skill(self.ctx, "s1", description="x" * 1025, instructions="Run it")
+
+    def test_create_skill_force_overwrite(self) -> None:
+        create_skill(self.ctx, "git-helper", description="Original desc", instructions="Original inst")
+        with pytest.raises(SkillError, match="--force"):
+            create_skill(self.ctx, "git-helper", description="Updated desc", instructions="Updated inst")
+
+        create_skill(self.ctx, "git-helper", description="Updated desc", instructions="Updated inst", force=True)
+        updated = self.mgr.get("git-helper")
+        assert updated.description == "Updated desc"
+        assert "Updated inst" in updated.content
 
     def test_create_and_show_skill(self) -> None:
         create_skill(
             self.ctx,
             "git-helper",
-            name="Git Helper",
             description="Assists with git",
             instructions="Run git status",
         )
         skill = self.mgr.get("git-helper")
         assert skill is not None
-        assert skill.name == "Git Helper"
+        assert skill.name == "git-helper"
+        assert skill.description == "Assists with git"
 
         show_skill(self.ctx, "git-helper")
         out = self.console.export_text()
-        assert "Git Helper" in out
+        assert "git-helper" in out
         assert "Run git status" in out
 
     def test_list_and_delete_skill(self) -> None:
         create_skill(
             self.ctx,
             "skill-a",
-            name="Skill A",
             description="Desc A",
             instructions="Inst A",
         )
+        self.console.export_text(clear=True)
         list_skills(self.ctx)
         out = self.console.export_text()
-        assert "Skill A" in out
+        assert "Name" in out
+        assert "Description" in out
+        assert "ID" not in out
+        assert "skill-a" in out
+        assert "Desc A" in out
 
         delete_skill(self.ctx, "skill-a")
         with pytest.raises(FileNotFoundError):
@@ -78,7 +98,6 @@ class TestSkillsCommands(unittest.TestCase):
         create_skill(
             self.ctx,
             "skill-long",
-            name="Skill Long",
             description=long_desc,
             instructions="Inst Long",
         )
@@ -93,8 +112,8 @@ class TestSkillsCommands(unittest.TestCase):
         with pytest.raises(SkillError):
             self.ctx.resolve_skill("invalid/name")
 
-        create_skill(self.ctx, "test-1", name="T1", description="D1", instructions="I1")
-        create_skill(self.ctx, "test-2", name="T2", description="D2", instructions="I2")
+        create_skill(self.ctx, "test-1", description="D1", instructions="I1")
+        create_skill(self.ctx, "test-2", description="D2", instructions="I2")
 
         with pytest.raises(SkillError):
             self.ctx.resolve_skill("test")

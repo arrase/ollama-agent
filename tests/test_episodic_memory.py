@@ -435,6 +435,52 @@ class TestEpisodicMemory(unittest.IsolatedAsyncioTestCase):
             tool_output = await search_past_conversations.ainvoke({"session_id": "thread-300"})
             assert tool_output == exact_transcript
 
+    def test_pinned_skill_messages_skipped_across_episodic_memory(self) -> None:
+        self._seed_db()
+        conn = sqlite3.connect(str(self.db_path))
+        cur = conn.cursor()
+        chk_typ, chk_val = self.serializer.dumps_typed({"ts": "2026-08-25T11:00:00+00:00"})
+        cur.execute(
+            "INSERT INTO checkpoints (thread_id, checkpoint_id, type, checkpoint) VALUES (?, ?, ?, ?)",
+            ("thread-pinned", "cp-pinned", chk_typ, chk_val),
+        )
+        pinned_msgs = [
+            HumanMessage(content="Create a custom linter skill"),
+            HumanMessage(
+                content=(
+                    '<skill name="skill-creator" path="/system_skills/skill-creator/SKILL.md">\n'
+                    "UniquePinnedMarkerXYZ\n</skill>"
+                ),
+                additional_kwargs={"lc_source": "pinned_skill"},
+            ),
+            AIMessage(content="I will help you create the linter skill."),
+        ]
+        typ, val = self.serializer.dumps_typed(pinned_msgs)
+        cur.execute(
+            "INSERT INTO writes (thread_id, checkpoint_id, task_id, idx, channel, type, value) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("thread-pinned", "cp-pinned", "task-pinned", 0, "messages", typ, val),
+        )
+        conn.commit()
+        conn.close()
+
+        prompts = load_past_user_prompts(self.db_path)
+        assert "Create a custom linter skill" in prompts
+        assert not any("UniquePinnedMarkerXYZ" in p or "<skill" in p for p in prompts)
+
+        assert search_past_conversations_in_db("UniquePinnedMarkerXYZ", db_path=self.db_path) == []
+        linter_results = search_past_conversations_in_db("linter", db_path=self.db_path)
+        assert len(linter_results) == 1
+        assert linter_results[0]["thread_id"] == "thread-pinned"
+        assert any("Create a custom linter skill" in s for s in linter_results[0]["snippets"])
+        assert not any("UniquePinnedMarkerXYZ" in s or "<skill" in s for s in linter_results[0]["snippets"])
+
+        transcript = get_past_conversation_transcript("thread-pinned", db_path=self.db_path)
+        assert "[User]: Create a custom linter skill" in transcript
+        assert "[Assistant]: I will help you create the linter skill." in transcript
+        assert "UniquePinnedMarkerXYZ" not in transcript
+        assert "<skill" not in transcript
+
 
 if __name__ == "__main__":
     unittest.main()

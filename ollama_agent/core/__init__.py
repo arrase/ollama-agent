@@ -2,8 +2,10 @@
 
 from .common import (
     DEFAULT_REASONING_EFFORT,
+    WINDOWS_RESERVED_NAMES,
     ReasoningEffortValue,
     atomic_write_text,
+    is_pinned_skill_message,
     render_prompt_template,
     shorten,
     validate_identifier,
@@ -39,6 +41,7 @@ from .resource_manager import (
 __all__ = [
     "DEFAULT_REASONING_EFFORT",
     "REASONING_HIDE_VALUES",
+    "WINDOWS_RESERVED_NAMES",
     "BaseFileStoreManager",
     "ModelCapabilityError",
     "ModelContextWindowError",
@@ -52,6 +55,7 @@ __all__ = [
     "create_ollama_chat_model",
     "ensure_model_supports_tools",
     "get_model_thinking_config",
+    "is_pinned_skill_message",
     "model_supports_tools",
     "parse_context_window_input",
     "process_prompt_mentions",

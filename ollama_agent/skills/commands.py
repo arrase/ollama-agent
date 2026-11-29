@@ -26,9 +26,9 @@ class SkillsContext:
     console: Console = field(default_factory=Console)
     skill_manager: SkillManager = field(default_factory=SkillManager)
 
-    def resolve_skill(self, skill_id: str) -> tuple[str, SkillInfo]:
+    def resolve_skill(self, name: str) -> tuple[str, SkillInfo]:
         return self.skill_manager.resolve(
-            skill_id,
+            name,
             label=_("Skill"),
             error=SkillError,
         )
@@ -40,55 +40,49 @@ def list_skills(ctx: SkillsContext) -> None:
         ctx.console.print(f"[yellow]{_('No skills found.')}[/yellow]")
         return
     table = Table(title=_("Skills"), show_header=True, header_style="bold magenta", expand=True)
-    table.add_column(_("ID"), style="cyan", no_wrap=True)
-    table.add_column(_("Name"), style="green", no_wrap=True)
+    table.add_column(_("Name"), style="cyan", no_wrap=True)
     table.add_column(_("Description"), style="blue", ratio=1)
-    for sid, s in skills:
-        table.add_row(escape(sid), escape(s.name), escape(s.description))
+    for _sid, s in skills:
+        table.add_row(escape(s.name), escape(s.description))
     ctx.console.print(table)
 
 
-def show_skill(ctx: SkillsContext, skill_id: str) -> None:
+def show_skill(ctx: SkillsContext, name: str) -> None:
     """Display the full contents of a skill's SKILL.md."""
-    sid, info = ctx.resolve_skill(skill_id)
+    sid, info = ctx.resolve_skill(name)
     ctx.console.print(Panel(Markdown(info.content), title=_("Skill: {sid}", sid=sid), border_style="cyan"))
 
 
 def create_skill(
     ctx: SkillsContext,
-    skill_id: str,
-    *,
     name: str,
+    *,
     description: str,
     instructions: str,
     force: bool = False,
 ) -> None:
     """Create a new skill."""
-    name = require_text(name, _("Name"), SkillError)
     description = require_text(description, _("Description"), SkillError)
     instructions = require_text(instructions, _("Instructions"), SkillError)
     try:
         created = ctx.skill_manager.create(
-            skill_id,
-            name=name,
+            name,
             description=description,
             instructions=instructions,
             overwrite=force,
         )
     except FileExistsError as exc:
-        raise SkillError(_("Skill already exists: {skill_id} (use --force to overwrite)", skill_id=skill_id)) from exc
+        raise SkillError(_("Skill already exists: {skill_id} (use --force to overwrite)", skill_id=name)) from exc
     except ValueError as exc:
         raise SkillError(str(exc)) from exc
-    ctx.console.print(
-        f"[green]✓ {_('Skill created: {name} ({created})', name=escape(name), created=escape(created))}[/green]"
-    )
+    ctx.console.print(f"[green]✓ {_('Skill created: {name}', name=escape(created))}[/green]")
 
 
-def delete_skill(ctx: SkillsContext, skill_id: str) -> None:
+def delete_skill(ctx: SkillsContext, name: str) -> None:
     """Delete an existing skill."""
-    sid, info = ctx.resolve_skill(skill_id)
+    sid, _info = ctx.resolve_skill(name)
     try:
         ctx.skill_manager.delete(sid)
     except (FileNotFoundError, ValueError) as exc:
         raise SkillError(str(exc)) from exc
-    ctx.console.print(f"[green]✓ {_('Skill deleted: {name} ({sid})', name=escape(info.name), sid=escape(sid))}[/green]")
+    ctx.console.print(f"[green]✓ {_('Skill deleted: {name}', name=escape(sid))}[/green]")

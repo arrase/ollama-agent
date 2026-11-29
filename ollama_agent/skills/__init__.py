@@ -8,7 +8,7 @@ from .commands import (
     list_skills,
     show_skill,
 )
-from .manager import SkillManager
+from .manager import SkillManager, validate_skill_name
 
 __all__ = [
     "SkillError",
@@ -18,4 +18,5 @@ __all__ = [
     "delete_skill",
     "list_skills",
     "show_skill",
+    "validate_skill_name",
 ]

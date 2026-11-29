@@ -869,10 +869,13 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
         assert "Usage: /task delete" in console.export_text()
 
         handlers["/skill"](["show"])
-        assert "Usage: /skill show" in console.export_text()
+        assert "Usage: /skill show <name>" in console.export_text()
 
         handlers["/skill"](["delete"])
-        assert "Usage: /skill delete" in console.export_text()
+        assert "Usage: /skill delete <name>" in console.export_text()
+
+        handlers["/skill"](["unknown_sub"])
+        assert "Usage: /skill [list | show <name> | delete <name>]" in " ".join(console.export_text().split())
 
         handlers["/session"](["search"])
         assert "Usage: /session search" in console.export_text()

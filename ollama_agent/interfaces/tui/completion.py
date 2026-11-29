@@ -15,6 +15,7 @@ from rich.markup import escape
 from rich.text import Text
 
 from ...agent.episodic_memory import HistoryError
+from ...core import shorten
 from ...core.models import OllamaChatModel, format_thinking_value, get_model_thinking_config
 from ...i18n import _
 from ...rag import RAGError
@@ -286,7 +287,8 @@ def _complete_skill_args(root_cmd: str, sub_cmd: str, arg_token: str, repl: Any)
         (
             f"{root_cmd} {sub_cmd} {sid}",
             Text.from_markup(
-                f"[bold #e6edf3]{escape(sid):<20}[/bold #e6edf3] [dim #8b949e]{escape(s.name)}[/dim #8b949e]"
+                f"[bold #e6edf3]{escape(sid):<20}[/bold #e6edf3] "
+                f"[dim #8b949e]{escape(shorten(s.description))}[/dim #8b949e]"
             ),
         )
         for sid, s in skills

@@ -12,7 +12,7 @@ from rich.text import Text
 from textual.containers import ScrollableContainer
 
 from ...agent.episodic_memory import HistoryError
-from ...core.common import extract_text
+from ...core.common import extract_text, is_pinned_skill_message
 from ...i18n import _
 from ...tasks import (
     TaskError,
@@ -103,6 +103,8 @@ def _is_immediate_command(val: str) -> bool:
 
 def _mount_history_messages(scroll: ScrollableContainer, messages: list[Any]) -> None:
     for msg in messages:
+        if is_pinned_skill_message(msg):
+            continue
         content = extract_text(msg.content)
         if not content:
             continue
@@ -187,6 +189,7 @@ async def _run_creator_skill(
     sub_args: list[str],
     scroll: ScrollableContainer,
     *,
+    skill_name: str,
     cmd_prefix: str,
     with_args_instructions: str,
     without_args_instructions: str,
@@ -197,7 +200,7 @@ async def _run_creator_skill(
     else:
         prompt_text = f"[System Instruction: The user executed '{cmd_prefix}'. {without_args_instructions}]"
     scroll, agent_msg = app.mount_turn_widgets(cmd_line, scroll)
-    await app._run_stream(prompt_text, scroll, agent_msg)
+    await app._run_stream(prompt_text, scroll, agent_msg, pinned_skills=(skill_name,))
 
 
 async def _handle_task_create(app: Any, cmd_line: str, sub_args: list[str], scroll: ScrollableContainer) -> None:
@@ -206,6 +209,7 @@ async def _handle_task_create(app: Any, cmd_line: str, sub_args: list[str], scro
         cmd_line,
         sub_args,
         scroll,
+        skill_name="task-creator",
         cmd_prefix="/task create",
         with_args_instructions=(
             "Use your 'task-creator' instructions to guide the user or draft the task, "
@@ -301,16 +305,17 @@ async def _handle_slash_skill(app: Any, cmd_line: str, args: list[str], scroll: 
         cmd_line,
         args[1:],
         scroll,
+        skill_name="skill-creator",
         cmd_prefix="/skill create",
         with_args_instructions=(
             "Use your 'skill-creator' instructions to guide the user, gather requirements, "
             "evaluate whether helper scripts in scripts/ are needed, write the SKILL.md and any scripts "
-            "to /skills/<skill_id>/, and confirm when created."
+            "to /skills/<skill-name>/, and confirm when created."
         ),
         without_args_instructions=(
             "Use your 'skill-creator' instructions to ask what capability or workflow they want to teach "
             "the agent, evaluate whether helper scripts are needed, and guide them step-by-step through "
-            "creating the skill in /skills/<skill_id>/."
+            "creating the skill in /skills/<skill-name>/."
         ),
     )
     return True

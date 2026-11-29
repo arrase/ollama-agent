@@ -191,7 +191,7 @@ Reference local files or folders directly in your prompts with autocompletion:
 | `/queue` | `/queue [list \| clear \| rm <pos>]` | Inspect and manage pending prompts in the FIFO execution queue. |
 | `/session` | `/session [list \| resume <id> \| new]` | Manage chat threads, resume past conversations, or start fresh. |
 | `/task` | `/task [list \| run <id> \| create]` | List, run with variables (`key=val`), or create saved YAML tasks. |
-| `/skill` | `/skill [list \| show <id> \| create]` | Inspect, create, or manage modular Agent Skills. |
+| `/skill` | `/skill [list \| show <name> \| create]` | Inspect, create, or manage modular Agent Skills. |
 | `/rag` | `/rag [status \| list \| load <db>]` | Inspect status, list vector databases, or attach knowledge bases. |
 | `/agents` | `/agents [list]` | List specialized subagents and their assigned models/tools. |
 | `/mcp` | `/mcp [list \| reload]` | Check MCP server connection health or reload tool definitions live. |

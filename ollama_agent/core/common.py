@@ -36,7 +36,13 @@ def extract_text(content: object) -> str:
     raise TypeError(f"Unsupported content shape for extract_text: {type(content).__name__}")
 
 
-_WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
+def is_pinned_skill_message(msg: object) -> bool:
+    """Return True when *msg* is a synthetic HumanMessage injected by SkillsMiddleware."""
+    kwargs = getattr(msg, "additional_kwargs", None)
+    return isinstance(kwargs, dict) and "lc_source" in kwargs and kwargs["lc_source"] == "pinned_skill"
+
+
+WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
     {
         "CON",
         "PRN",
@@ -51,7 +57,7 @@ _WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
 def validate_identifier(name: str, label: str) -> str:
     """Validate that *name* contains only [A-Za-z0-9_-] and is not a reserved system name."""
     name = name.strip()
-    if not name or not re.fullmatch(r"[A-Za-z0-9_-]+", name) or name.upper() in _WINDOWS_RESERVED_NAMES:
+    if not name or not re.fullmatch(r"[A-Za-z0-9_-]+", name) or name.upper() in WINDOWS_RESERVED_NAMES:
         raise ValueError(
             _(
                 "Invalid {label}. Use only letters, numbers, '_' and '-' (reserved device names not allowed).",

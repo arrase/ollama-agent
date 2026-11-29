@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import io
 import unittest
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from langgraph.types import Command
 from rich.console import Console
 
 from ollama_agent.streaming import build_approval_decisions, extract_action_requests
@@ -141,7 +142,10 @@ class TestStreamingSystem(unittest.IsolatedAsyncioTestCase):
     async def test_stream_agent_events_pipeline(self) -> None:
         mock_runtime = MagicMock()
 
-        async def fake_stream(_prompt: str) -> AsyncGenerator[dict[str, Any], None]:
+        async def fake_stream(
+            _prompt: str, *, pinned_skills: Sequence[str] = ()
+        ) -> AsyncGenerator[dict[str, Any], None]:
+            _ = pinned_skills
             yield {"type": "text_delta", "content": "Hello"}
             yield {"type": "tool_call", "name": "search"}
             yield {"type": "text_delta", "content": "World"}
@@ -158,7 +162,10 @@ class TestStreamingSystem(unittest.IsolatedAsyncioTestCase):
     async def test_stream_agent_events_returns_completed_true(self) -> None:
         mock_runtime = MagicMock()
 
-        async def fake_stream(_prompt: str) -> AsyncGenerator[dict[str, Any], None]:
+        async def fake_stream(
+            _prompt: str, *, pinned_skills: Sequence[str] = ()
+        ) -> AsyncGenerator[dict[str, Any], None]:
+            _ = pinned_skills
             yield {"type": "text_delta", "content": "Hi"}
 
         mock_runtime.run_streamed = fake_stream
@@ -253,7 +260,10 @@ class TestInterruptHandling(unittest.IsolatedAsyncioTestCase):
     async def test_stream_agent_events_propagates_keyboard_interrupt(self) -> None:
         mock_runtime = MagicMock()
 
-        async def fake_stream(_prompt: str) -> AsyncGenerator[dict[str, Any], None]:
+        async def fake_stream(
+            _prompt: str, *, pinned_skills: Sequence[str] = ()
+        ) -> AsyncGenerator[dict[str, Any], None]:
+            _ = pinned_skills
             for _ in ():
                 yield {}
             raise KeyboardInterrupt
@@ -267,7 +277,10 @@ class TestInterruptHandling(unittest.IsolatedAsyncioTestCase):
     async def test_stream_agent_events_aborted_interrupt_returns_false(self) -> None:
         mock_runtime = MagicMock()
 
-        async def fake_stream(_prompt: str) -> AsyncGenerator[dict[str, Any], None]:
+        async def fake_stream(
+            _prompt: str, *, pinned_skills: Sequence[str] = ()
+        ) -> AsyncGenerator[dict[str, Any], None]:
+            _ = pinned_skills
             yield {"type": "interrupt", "interrupts": [SimpleNamespace(value={"action_requests": []})]}
 
         mock_runtime.run_streamed = fake_stream
@@ -279,7 +292,10 @@ class TestInterruptHandling(unittest.IsolatedAsyncioTestCase):
     async def test_stream_agent_events_propagates_renderer_exceptions(self) -> None:
         mock_runtime = MagicMock()
 
-        async def fake_stream(_prompt: str) -> AsyncGenerator[dict[str, Any], None]:
+        async def fake_stream(
+            _prompt: str, *, pinned_skills: Sequence[str] = ()
+        ) -> AsyncGenerator[dict[str, Any], None]:
+            _ = pinned_skills
             yield {"type": "interrupt", "interrupts": [SimpleNamespace(value={"action_requests": []})]}
 
         mock_runtime.run_streamed = fake_stream
@@ -292,6 +308,35 @@ class TestInterruptHandling(unittest.IsolatedAsyncioTestCase):
         with pytest.raises(ValueError):
             await stream_agent_events(mock_runtime, "p", renderer)
         assert renderer.closed
+
+    async def test_stream_agent_events_forwards_pinned_skills_only_on_initial_run(self) -> None:
+        mock_runtime = MagicMock()
+        calls: list[tuple[object, dict[str, Any]]] = []
+
+        async def fake_stream(prompt: object, **kwargs: Any) -> AsyncGenerator[dict[str, Any], None]:
+            calls.append((prompt, dict(kwargs)))
+            if len(calls) == 1:
+                yield self._interrupt_event()
+            else:
+                yield {"type": "text_delta", "content": "Resumed output"}
+
+        mock_runtime.run_streamed = fake_stream
+        renderer = DummyRenderer()
+        with patch.object(renderer, "handle_interrupt", return_value=[{"type": "approve"}]):
+            completed = await stream_agent_events(
+                mock_runtime,
+                "Create a skill",
+                renderer,
+                pinned_skills=("skill-creator",),
+            )
+
+        assert completed
+        assert renderer.closed
+        assert len(calls) == 2
+        assert calls[0] == ("Create a skill", {"pinned_skills": ("skill-creator",)})
+        assert isinstance(calls[1][0], Command)
+        assert calls[1][0].resume == {"decisions": [{"type": "approve"}]}
+        assert calls[1][1] == {"pinned_skills": ()}
 
 
 class TestExtractActionRequests(unittest.TestCase):
