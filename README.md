@@ -174,7 +174,7 @@ Reference local files or folders directly in your prompts with autocompletion:
 
 ### 🔌 Model Context Protocol (MCP) & Subagents
 - **MCP Extensibility**: Connect external tools over `stdio`, `http`, and `sse` transports declared in `~/.ollama-agent/mcp.json`.
-- **Specialized Subagents**: Configure isolated subagents in `settings.yaml` with their own model, system prompt, context window, and dedicated MCP tool servers.
+- **Specialized Subagents**: Configure isolated subagents in `settings.yaml` with their own model, system prompt, context window, and dedicated MCP tool servers, with real-time subagent tool streaming.
 
 ---
 

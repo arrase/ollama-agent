@@ -97,6 +97,38 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
         assert out_event["agent_name"] == "analyst"
         assert out_event["output_len"] == len("simple string result")
 
+    async def test_stream_tool_events_inside_subagent_uses_lc_agent_name(self) -> None:
+        mock_runtime = MagicMock()
+        mock_runtime.config = {
+            "metadata": {
+                "lc_agent_name": "code-reviewer",
+                "lc_subagent_tool_call_id": "call-task-1",
+            }
+        }
+
+        async def dummy_handler(_req: object) -> str:
+            return "file content"
+
+        req = ToolCallRequest(
+            tool_call={
+                "name": "read_file",
+                "args": {"file_path": "main.py"},
+                "id": "sub-call-1",
+            },
+            tool=None,
+            state={},
+            runtime=mock_runtime,
+        )
+
+        with patch("ollama_agent.agent.middleware.get_tool_timeout", return_value=5):
+            res = await _stream_tool_events(req, dummy_handler)
+
+        assert res == "file content"
+        call_event = mock_runtime.stream_writer.call_args_list[0][0][0]
+        assert call_event == {"type": "tool_call", "name": "read_file", "agent_name": "code-reviewer"}
+        out_event = mock_runtime.stream_writer.call_args_list[1][0][0]
+        assert out_event == {"type": "tool_output", "output_len": len("file content"), "agent_name": "code-reviewer"}
+
     async def test_stream_tool_events_task_command_output_len_and_no_timeout(self) -> None:
         mock_runtime = MagicMock()
 
@@ -332,10 +364,10 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
         settings = Settings()
         runtime = AgentRuntime(settings=settings)
 
-        async def mock_astream(*_args: object, **_kwargs: object) -> AsyncIterator[tuple[str, object]]:
-            yield "custom", {"type": "tool_call", "name": "test_tool"}
+        async def mock_astream(*_args: object, **_kwargs: object) -> AsyncIterator[tuple[tuple[str, ...], str, object]]:
+            yield (), "custom", {"type": "tool_call", "name": "test_tool"}
             ai_chunk = MagicMock(type="ai", content="Hello response", additional_kwargs={}, response_metadata={})
-            yield "messages", (ai_chunk, {})
+            yield (), "messages", (ai_chunk, {})
 
         mock_graph = MagicMock()
         mock_graph.astream = mock_astream
@@ -353,19 +385,26 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
         settings = Settings()
         runtime = AgentRuntime(settings=settings)
 
-        async def mock_astream(*_args: object, **_kwargs: object) -> AsyncIterator[tuple[str, object]]:
+        async def mock_astream(*_args: object, **kwargs: object) -> AsyncIterator[tuple[tuple[str, ...], str, object]]:
+            assert kwargs.get("subgraphs") is True
             # Partial tag "<th" stays buffered in ThinkTagParser until flushed before tool_call
             c1 = MagicMock(type="ai", content="Before <th", additional_kwargs={}, response_metadata={})
-            yield "messages", (c1, {"langgraph_node": "agent"})
-            yield "custom", {"type": "tool_call", "name": "task"}
-            # Subagent LLM chunk running inside parent's "tools" node must be ignored
+            yield (), "messages", (c1, {"langgraph_node": "model"})
+            yield (), "custom", {"type": "tool_call", "name": "task", "agent_name": "worker"}
+            # Subagent LLM chunk from subgraph namespace must be ignored even with langgraph_node="model"
             sub_chunk = MagicMock(
                 type="ai",
                 content="Subagent internal token",
                 additional_kwargs={},
                 response_metadata={"prompt_eval_count": 999, "eval_count": 1},
             )
-            yield "messages", (sub_chunk, {"langgraph_node": "tools"})
+            yield ("tools:sub-1",), "messages", (sub_chunk, {"langgraph_node": "model"})
+            # Subagent custom tool events from subgraph namespace must be surfaced
+            yield ("tools:sub-1",), "custom", {"type": "tool_call", "name": "read_file", "agent_name": "worker"}
+            yield ("tools:sub-1",), "custom", {"type": "tool_output", "output_len": 42, "agent_name": "worker"}
+            # Main agent tools node ToolMessage must also be ignored
+            tool_msg = MagicMock(type="tool", content="done", additional_kwargs={}, response_metadata={})
+            yield (), "messages", (tool_msg, {"langgraph_node": "tools"})
 
         mock_graph = MagicMock()
         mock_graph.astream = mock_astream
@@ -376,7 +415,9 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
         assert events == [
             {"type": "text_delta", "content": "Before "},
             {"type": "text_delta", "content": "<th"},
-            {"type": "tool_call", "name": "task"},
+            {"type": "tool_call", "name": "task", "agent_name": "worker"},
+            {"type": "tool_call", "name": "read_file", "agent_name": "worker"},
+            {"type": "tool_output", "output_len": 42, "agent_name": "worker"},
         ]
         assert runtime.last_context_tokens == 0
 
@@ -384,9 +425,9 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
         settings = Settings()
         runtime = AgentRuntime(settings=settings)
 
-        async def mock_astream(*_args: object, **_kwargs: object) -> AsyncIterator[tuple[str, object]]:
+        async def mock_astream(*_args: object, **_kwargs: object) -> AsyncIterator[tuple[tuple[str, ...], str, object]]:
             for _ in ():
-                yield "messages", (MagicMock(), {})
+                yield (), "messages", (MagicMock(), {})
 
         mock_graph = MagicMock()
         mock_graph.astream = mock_astream
@@ -432,8 +473,10 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
 
             mock_graph = MagicMock()
 
-            async def mock_astream(*_args: object, **_kwargs: object) -> AsyncIterator[tuple[str, object]]:
-                yield "messages", (MagicMock(type="ai", response_metadata={}), {})
+            async def mock_astream(
+                *_args: object, **_kwargs: object
+            ) -> AsyncIterator[tuple[tuple[str, ...], str, object]]:
+                yield (), "messages", (MagicMock(type="ai", response_metadata={}), {})
 
             mock_graph.astream = mock_astream
             mock_graph.aget_state = AsyncMock(return_value=MagicMock(interrupts=[]))
@@ -449,9 +492,9 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
         settings = Settings()
         runtime = AgentRuntime(settings=settings)
 
-        async def mock_astream(*_args: object, **_kwargs: object) -> AsyncIterator[tuple[str, object]]:
+        async def mock_astream(*_args: object, **_kwargs: object) -> AsyncIterator[tuple[tuple[str, ...], str, object]]:
             ai_chunk = MagicMock(type="ai", content="Checking...", additional_kwargs={}, response_metadata={})
-            yield "messages", (ai_chunk, {})
+            yield (), "messages", (ai_chunk, {})
 
         mock_graph = MagicMock()
         mock_graph.astream = mock_astream
@@ -471,10 +514,12 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
         settings = Settings()
         runtime = AgentRuntime(settings=settings)
 
-        async def mock_astream(inputs: object, *_args: object, **_kwargs: object) -> AsyncIterator[tuple[str, object]]:
+        async def mock_astream(
+            inputs: object, *_args: object, **_kwargs: object
+        ) -> AsyncIterator[tuple[tuple[str, ...], str, object]]:
             assert isinstance(inputs, Command)
             ai_chunk = MagicMock(type="ai", content="Resumed", additional_kwargs={}, response_metadata={})
-            yield "messages", (ai_chunk, {})
+            yield (), "messages", (ai_chunk, {})
 
         mock_graph = MagicMock()
         mock_graph.astream = mock_astream
@@ -526,9 +571,11 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
         settings.runtime.allow_traversal = True
         runtime = AgentRuntime(settings=settings)
 
-        async def mock_astream(_inputs: object, *_args: object, **_kwargs: object) -> AsyncIterator[tuple[str, object]]:
+        async def mock_astream(
+            _inputs: object, *_args: object, **_kwargs: object
+        ) -> AsyncIterator[tuple[tuple[str, ...], str, object]]:
             ai_chunk = MagicMock(type="ai", content="Done", additional_kwargs={}, response_metadata={})
-            yield "messages", (ai_chunk, {})
+            yield (), "messages", (ai_chunk, {})
 
         mock_graph = MagicMock()
         mock_graph.astream = mock_astream

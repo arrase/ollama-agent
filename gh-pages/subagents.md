@@ -122,16 +122,31 @@ All subagents—both the built-in `general-purpose` subagent and custom subagent
 
 ### 4. Real-Time UI Attribution
 
-When a delegated subagent runs a tool, the interactive interface tags the output with the subagent's name in real time:
+Even though a subagent's internal token stream and intermediate reasoning remain isolated from your main conversation (`subgraphs=True` filters `messages` events to the root namespace), custom tool events (`tool_call` and `tool_output`) stream live across subgraph boundaries. `stream_tool_events_mw` tags both the parent `task` delegation call (via `subagent_type`) and every tool executed inside the subagent (via `lc_agent_name` in runtime metadata when `lc_subagent_tool_call_id` is present) with `[<agent_name>]`:
 
-```text
-  ⚙ [code-reviewer] read_file: src/auth/jwt.py
-  ✓ [code-reviewer] read 142 lines
-  ⚙ [code-reviewer] grep: "hmac.compare_digest"
-  ✓ [code-reviewer] found 0 matches
-```
+=== "Interactive REPL (TUI)"
+    ```text
+      ⚙ [code-reviewer] task
+      ⚙ [code-reviewer] read_file
+      ✓ [code-reviewer] output received (4120 chars)
+      ⚙ [code-reviewer] grep
+      ✓ [code-reviewer] output received (185 chars)
+      ✓ [code-reviewer] output received (1540 chars)
+    ```
 
-You can always see exactly which specialist is working and what actions it is taking.
+=== "Command Line (CLI)"
+    ```text
+      ✦ [code-reviewer] Calling tool: task
+      ✦ [code-reviewer] Calling tool: read_file
+      ✓ [code-reviewer] Tool output received (4120 chars)
+
+      ✦ [code-reviewer] Calling tool: grep
+      ✓ [code-reviewer] Tool output received (185 chars)
+
+      ✓ [code-reviewer] Tool output received (1540 chars)
+    ```
+
+You can always see which specialist is working and which tools it is invoking in real time while keeping your primary chat free of intermediate reasoning noise.
 
 ---
 

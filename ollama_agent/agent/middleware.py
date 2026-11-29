@@ -66,7 +66,11 @@ async def _stream_tool_events(request: Any, handler: Any) -> Any:  # noqa: ANN40
     tool_name = tool_call["name"]
     tool_call_id = tool_call["id"]
     args = tool_call["args"]
-    agent_name = args.get("subagent_type")
+    if "subagent_type" in args:
+        agent_name = args["subagent_type"]
+    else:
+        metadata = request.runtime.config["metadata"]
+        agent_name = metadata["lc_agent_name"] if "lc_subagent_tool_call_id" in metadata else None
 
     event: dict[str, Any] = {"type": "tool_call", "name": tool_name}
     if agent_name:
