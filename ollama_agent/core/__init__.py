@@ -8,6 +8,7 @@ from .common import (
     is_pinned_skill_message,
     render_prompt_template,
     shorten,
+    summarize_tool_args,
     validate_identifier,
 )
 from .models import (
@@ -63,6 +64,7 @@ __all__ = [
     "require_text",
     "resolve_unique_match",
     "shorten",
+    "summarize_tool_args",
     "validate_and_normalize_effort",
     "validate_identifier",
     "validate_reasoning_effort",

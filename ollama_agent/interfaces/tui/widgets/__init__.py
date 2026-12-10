@@ -8,6 +8,7 @@ from .header import AgentHeader
 from .input import ReplInput
 from .messages import AgentResponse, UserMessage
 from .system import PromptQueueWidget, SystemOutputWidget
+from .welcome import WelcomeBanner
 
 __all__ = [
     "AgentFooter",
@@ -18,4 +19,5 @@ __all__ = [
     "ReplInput",
     "SystemOutputWidget",
     "UserMessage",
+    "WelcomeBanner",
 ]

@@ -180,7 +180,7 @@ Most agentic frameworks treat Ollama as a generic OpenAI-compatible proxy. This 
 | Interactive Terminal REPL | Non-Interactive Single-Shot CLI |
 | :---: | :---: |
 | ![Interactive REPL UI](assets/img/agent_repl_main.png) | ![Non-Interactive CLI](assets/img/agent_noninteractive_main.png) |
-| *Full-featured TUI with live streaming markdown, status header, and tool approvals* | *Streamlined one-shot execution directly in your shell for scripts and CI* |
+| *Redesigned TUI with right-aligned user turns, live tool timeline, collapsible thinking traces, and centered header/footer* | *Streamlined one-shot execution directly in your shell for scripts and CI* |
 
 ---
 

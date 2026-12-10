@@ -12,6 +12,7 @@ from textual.widgets import Static
 
 from ....core import shorten
 from ....i18n import _
+from ..theme import ACCENT_SKY
 
 _MAX_VISIBLE_QUEUED = 3
 
@@ -38,7 +39,7 @@ class PromptQueueWidget(Static):
 
         self.display = True
         count = len(queue)
-        header = f"[bold #38bdf8]⏳ {_('Queued ({count})', count=count)}[/bold #38bdf8]"
+        header = f"[bold {ACCENT_SKY}]⏳ {_('Queued ({count})', count=count)}[/bold {ACCENT_SKY}]"
         lines = [header]
 
         for i, item in enumerate(islice(queue, _MAX_VISIBLE_QUEUED), 1):
@@ -63,7 +64,7 @@ class SystemOutputWidget(Static):
     def show_output(self, content: str | Text, title: str | None = None) -> None:
         self.display = True
         display_title = title or _("System Output")
-        header = f"[bold #38bdf8]⚙ {escape(display_title)}[/bold #38bdf8]  [dim]({_('esc to dismiss')})[/dim]"
+        header = f"[bold {ACCENT_SKY}]⚙ {escape(display_title)}[/bold {ACCENT_SKY}]  [dim]({_('esc to dismiss')})[/dim]"
         if isinstance(content, Text):
             header_text = Text.from_markup(header + "\n")
             self.update(Text.assemble(header_text, content))

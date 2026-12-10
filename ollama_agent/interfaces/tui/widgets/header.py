@@ -8,6 +8,17 @@ from rich.markup import escape
 from textual.widgets import Static
 
 from ....i18n import _
+from ..theme import (
+    ACCENT_AMBER,
+    ACCENT_CORAL,
+    ACCENT_SKY,
+    ACCENT_STEALTH,
+    ACCENT_VIOLET,
+    BG_CANVAS,
+    BORDER_DEFAULT,
+    FG_PRIMARY,
+    FG_SECONDARY,
+)
 
 _CTX_PCT_CRITICAL = 90
 _CTX_PCT_WARNING = 75
@@ -28,19 +39,16 @@ def _format_context_info(tokens: int, eff_ctx: int, ms_context_window: int | str
 
     pct = int((tokens / num_ctx) * 100)
     if pct > _CTX_PCT_CRITICAL:
-        color = "#f87171"
+        color = ACCENT_CORAL
     elif pct > _CTX_PCT_WARNING:
-        color = "#fbbf24"
+        color = ACCENT_AMBER
     else:
-        color = "#38bdf8"
+        color = ACCENT_SKY
 
     tok_str = f"{tokens / _KILO_TOKENS:.1f}k" if tokens >= _KILO_TOKENS else str(tokens)
     ctx_str = f"{num_ctx / _KILO_TOKENS:.1f}k" if num_ctx >= _KILO_TOKENS else str(num_ctx)
     ctx_label = _("Context:")
-    return (
-        f"  [#30363d]│[/]  [bold #8b949e]{ctx_label}[/bold #8b949e] "
-        f"[bold {color}]{tok_str}/{ctx_str} ({pct}%)[/bold {color}]"
-    )
+    return f"[{FG_SECONDARY}]{ctx_label}[/{FG_SECONDARY}] [bold {color}]{tok_str}/{ctx_str} ({pct}%)[/bold {color}]"
 
 
 class AgentHeader(Static):
@@ -61,30 +69,28 @@ class AgentHeader(Static):
 
         rag_ctx = self.repl._rag_ctx
         rag_db = rag_ctx.rag_manager.current_database if rag_ctx else None
-        rag_label = _("RAG:")
-        rag_info = (
-            f"  [#30363d]│[/]  [bold #8b949e]{rag_label}[/bold #8b949e] [bold #a78bfa]{escape(rag_db)}[/bold #a78bfa]"
-            if rag_db
-            else ""
-        )
-        yolo = self.repl.runtime.yolo_mode
-        stealth = self.repl.runtime.stealth_mode
 
-        yolo_status = (
-            f"[bold #0d1117 on #f87171] {_('YOLO: ON')} [/bold #0d1117 on #f87171]"
-            if yolo
-            else f"[#7d8590]{_('YOLO: OFF')}[/#7d8590]"
+        parts = [
+            f"[bold {ACCENT_SKY}]◆ ollama-agent[/bold {ACCENT_SKY}]",
+            f"[{FG_SECONDARY}]{_('Model:')}[/{FG_SECONDARY}] [bold {FG_PRIMARY}]{escape(ms.name)}[/bold {FG_PRIMARY}]",
+        ]
+        if ctx_info:
+            parts.append(ctx_info)
+        parts.append(
+            f"[{FG_SECONDARY}]{_('Effort:')}[/{FG_SECONDARY}] "
+            f"[{FG_PRIMARY}]{escape(ms.reasoning_effort)}[/{FG_PRIMARY}]"
         )
-        stealth_status = (
-            f"[bold #0d1117 on #c084fc] {_('STEALTH: ON')} [/bold #0d1117 on #c084fc]"
-            if stealth
-            else f"[#7d8590]{_('STEALTH: OFF')}[/#7d8590]"
-        )
-        self.update(
-            f"[bold #38bdf8]● ollama-agent[/bold #38bdf8]  [#30363d]│[/]  "
-            f"[bold #8b949e]{_('Model:')}[/bold #8b949e] "
-            f"[bold #e6edf3]{escape(ms.name)}[/bold #e6edf3]{ctx_info}  [#30363d]│[/]  "
-            f"[bold #8b949e]{_('Effort:')}[/bold #8b949e] "
-            f"[#e6edf3]{escape(ms.reasoning_effort)}[/#e6edf3]{rag_info}  [#30363d]│[/]  "
-            f"{yolo_status}  [#30363d]│[/]  {stealth_status}"
-        )
+        if rag_db:
+            parts.append(
+                f"[{FG_SECONDARY}]{_('RAG:')}[/{FG_SECONDARY}] "
+                f"[bold {ACCENT_VIOLET}]{escape(rag_db)}[/bold {ACCENT_VIOLET}]"
+            )
+        if self.repl.runtime.yolo_mode:
+            parts.append(f"[bold {BG_CANVAS} on {ACCENT_CORAL}] {_('YOLO: ON')} [/bold {BG_CANVAS} on {ACCENT_CORAL}]")
+        if self.repl.runtime.stealth_mode:
+            parts.append(
+                f"[bold {BG_CANVAS} on {ACCENT_STEALTH}] {_('STEALTH: ON')} [/bold {BG_CANVAS} on {ACCENT_STEALTH}]"
+            )
+
+        sep = f"  [{BORDER_DEFAULT}]│[/]  "
+        self.update(sep.join(parts))
