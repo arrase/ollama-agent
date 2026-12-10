@@ -34,7 +34,7 @@ flowchart TD
     end
 
     subgraph Safety ["Control & Safety Layer"]
-        HITL["Human-in-the-Loop (HITL)\n(Approval Modal & YOLO Bypass)"]
+        HITL["Human-in-the-Loop (HITL)\n(Docked Approval Panel, Policies & YOLO)"]
         Compaction["Context Management\n(85% Threshold Compaction)"]
         StreamBus["Event Streaming & Parsers\n(Token Stream & <think> Tags)"]
     end
@@ -83,7 +83,7 @@ flowchart TD
 At the center of Ollama Agent is a stateful execution graph that tracks every conversation turn, tool invocation, and intermediate result.
 
 * **Durable Session Store**: All turns are recorded in an embedded SQLite database (`~/.ollama-agent/history.db`) tied to a unique session ID (`thread_id`).
-* **Crash Resilience & Instant Resume**: If a process is interrupted, you can resume your exact conversation state anytime with `ollama-agent session resume <id>` or `/session resume <id>` in the REPL.
+* **Crash Resilience & Interrupt Restoration**: If a process is interrupted—or paused awaiting a tool approval or `ask_user` reply (including inside a subagent)—you can resume the exact conversation state with `/session resume <id>` in the REPL. Resuming restores any pending HITL interrupts directly into the docked approval panel while resetting session-scoped auto-approvals so permissions never leak across threads. Starting a fresh session (`/new`, `/clear`, `/session new`) likewise clears session auto-approvals.
 * **Live Reconfiguration**: You can switch models (`/model set <name>`), change reasoning levels (`/effort [<level>]`), or adjust context windows (`/context set <size>`) mid-session without losing your conversational history.
 * **Stealth Mode**: For sensitive one-off sessions where you want zero traces saved to disk, running with `--stealth` (or `/stealth on`) executes the entire graph purely in volatile memory.
 
@@ -116,16 +116,25 @@ flowchart LR
 
 ### 3. Safety & Human-in-the-Loop (HITL)
 
-Ollama Agent protects your system by enforcing an explicit permission boundary between the LLM and your environment:
+Ollama Agent protects your system by enforcing a configurable permission boundary between the LLM (and its subagents) and your environment:
 
-* **Interactive Approval Modal**: Non-destructive operations (such as reading files or searching directories) execute immediately. Actions that modify state (shell execution, writing files, editing code) trigger an interactive approval dialog:
+* **Docked Approval Panel & Unified CLI Controls**: Non-destructive operations (such as reading files or searching directories) execute immediately unless guarded by path rules. Sensitive built-in tools—**`execute`**, **`write_file`**, **`edit_file`**, and **`delete`**—plus attached **MCP tools** pause execution and present a vertical numbered menu in a **docked bottom `ApprovalPanel`** in the TUI (staying visible while you scroll through chat history and logging a compact 1-line outcome summary in the transcript) or an equivalent prompt in interactive CLI mode:
   * **Approve (`y`)**: Executes the pending action once.
-  * **Approve for Session (`a`)**: Permits this specific tool to run without further prompts for the rest of the session.
-  * **Reject (`n`)**: Blocks execution and feeds your denial rationale back to the model so it can propose an alternative.
-  * **Cancel (`c`)**: Aborts the active turn immediately.
-* **Autonomous YOLO Mode (`-y`, `--yolo`)**: For automated build pipelines, batch scripting, or trusted environments, YOLO mode bypasses interactive confirmations while keeping filesystem sandboxing and execution timeouts intact.
+  * **Edit arguments (`e`)**: Modifies the shell command (`execute`) or edits the JSON argument object before execution.
+  * **Reject (`n`)**: Immediately blocks execution with no follow-up prompt.
+  * **Reject with reason (`r`)**: Blocks execution and sends your rationale back to the model so it can propose an alternative.
+  * **Respond directly (`d`)**: Available when a tool's configured `allowed_decisions` mixes `respond` with other decisions; sends a direct text response back to the model instead of running the tool.
+  * **Allow for Session (`a`)**: Auto-approves this specific tool for the rest of the active session (automatically cleared on `/new`, `/clear`, `/session new`, and `/session resume`).
+  * **Cancel (`c` / `Esc`)**: Aborts the active approval batch immediately.
+* **Batched Calls & Parallel Subagent Interrupts**: Multiple sensitive tool calls in a single turn—or concurrent interrupts from parallel subagents—are unpacked by LangGraph interrupt ID and reviewed one action at a time with `(step/total)` progress and `[<agent_name>]` attribution badges before resuming together.
+* **Declarative HITL Policies (`settings.yaml`)**:
+  * **`hitl.tools` & `subagents[].interrupt_on`**: Override approval requirements per tool globally or per subagent (`false` to skip, `true` for default decisions, or an explicit decision subset from `approve`, `edit`, `reject`, `respond`).
+  * **`hitl.safe_commands`**: Shell-tokenized prefix allowlist for `execute` that auto-runs safe single commands while still interrupting commands containing shell chaining, substitution, or redirection metacharacters.
+  * **`hitl.interrupt_read_paths` & `hitl.interrupt_write_paths`**: Add `FilesystemPermission(..., mode="interrupt")` rules on mounted virtual routes (`/agent/`, `/skills/`, `/tasks/`, `/system_skills/`, `/project/`). Writes to read-only `deny` paths (`/system_skills/**`, `/agent/AGENTS.md`, `/project/**`) are blocked directly without prompting for approval.
+* **Interactive Clarifying Questions (`ask_user`)**: Built-in tool using the `respond` decision so agents and subagents can ask brief clarifying questions in TUI/CLI. In YOLO mode, `ask_user` executes an autonomous fallback without pausing; in non-interactive (non-TTY) runs, `ask_user` is omitted from both the toolset and system prompt.
+* **Autonomous YOLO Mode (`-y`, `--yolo`)**: For automated build pipelines, batch scripting, or trusted environments, YOLO mode bypasses interactive tool approvals, configured path interrupts, and `ask_user` pauses while keeping filesystem sandboxing, read-only `deny` permissions, and execution timeouts intact. In non-TTY CLI sessions without YOLO, sensitive tool interrupts abort cleanly with a non-zero exit code.
 
-For full safety configuration options, see the [Configuration Guide](configuration.md#configuration-reference-table).
+For full safety configuration options, see [HITL Approval Policies](configuration.md#human-in-the-loop-hitl-approval-policies).
 
 ---
 
@@ -177,7 +186,7 @@ Learn more about managing agent memory in the [Memory Guide](memory.md).
 The terminal user interface is engineered for real-time responsiveness and high-throughput streaming:
 
 * **Token-by-Token Streaming**: Responses render instantly as tokens are generated by Ollama, providing immediate visual feedback.
-* **Subgraph Tool Streaming & Attribution**: The runtime streams graph execution with `stream_mode=["messages", "custom"]` and `subgraphs=True`. Message chunks (`mode == "messages"`) are filtered strictly to the root namespace (`not ns`) so subagent reasoning stays context-isolated, while custom tool events (`tool_call` and `tool_output` emitted by `stream_tool_events_mw`) propagate across all namespaces—attributing both the delegated `task` call (`subagent_type`) and inner subagent tool executions (`lc_agent_name` when `lc_subagent_tool_call_id` is present in runtime metadata) with `[<agent_name>]` in the TUI and CLI.
+* **Subgraph Tool Streaming & Attribution**: The runtime streams graph execution with `stream_mode=["messages", "custom", "updates"]` and `subgraphs=True`. Message chunks (`mode == "messages"`) are filtered strictly to the root namespace (`not ns`) so subagent reasoning stays context-isolated, while custom tool events (`tool_call` and `tool_output` emitted by `stream_tool_events_mw`) propagate across all namespaces—attributing both the delegated `task` call (`subagent_type`) and inner subagent tool executions (`lc_agent_name` when `lc_subagent_tool_call_id` is present in runtime metadata) with `[<agent_name>]` in the TUI and CLI.
 * **Collapsible Reasoning Traces**: For reasoning models (such as DeepSeek R1, Qwen 2.5/3, or GPT-OSS), raw `<think>` blocks are automatically parsed into collapsible thinking cards featuring a live duration timer, keeping conversation output tidy.
 * **Non-Blocking Prompt Queue**: You can type subsequent instructions while the agent is still running. Pending prompts are placed in a FIFO queue and processed sequentially once the current turn completes.
 * **Immediate Command Fast-Path**: Diagnostic and management commands (`/model`, `/context`, `/params`, `/session`, `/queue`, `/yolo`) execute immediately without waiting for or interrupting ongoing model generation.
@@ -194,7 +203,7 @@ Ollama Agent is engineered with security and operational safety at its core:
 | Security Pillar | Mechanism | User Benefit |
 | :--- | :--- | :--- |
 | **Local-First Privacy** | Native HTTP communication with local Ollama daemon (`localhost:11434`). | Zero prompts, code files, or environment secrets leave your workstation. |
-| **Filesystem Sandboxing & Permissions** | Path validation restricts workspace operations to the current working directory, while declarative `FilesystemPermission` rules protect `/system_skills/**`, `/agent/AGENTS.md`, and `/project/**`. | Prevents unauthorized traversal (`../../`) outside the project root and blocks writes to read-only skills and instruction files while keeping `/agent/MEMORY.md`, `/skills/**`, and `/tasks/**` writable. |
+| **Filesystem Sandboxing & Permissions** | Path validation restricts workspace operations to the current working directory, while declarative `FilesystemPermission` rules deny writes on `/system_skills/**`, `/agent/AGENTS.md`, and `/project/**` and optionally interrupt reads/writes on mounted virtual routes. | Prevents unauthorized traversal (`../../`) outside the project root, blocks writes to read-only skills and instruction files, and supports targeted HITL approval prompts on mounted agent routes. |
 | **Tool Execution Timeouts** | All shell invocations and tool calls execute under strict configurable timeouts. | Runaway scripts, infinite loops, or hung network requests are automatically killed. |
 | **Subprocess Stderr Isolation** | Background tool processes (e.g., MCP server stderr) redirect to `~/.ollama-agent/mcp.log`. | Stderr noise and crash dumps never corrupt your active terminal workspace. |
 | **Stealth Mode** | Volatile in-memory checkpointer bypasses SQLite writes. | Run sensitive queries without leaving traces in local session databases. |
@@ -207,7 +216,7 @@ Ollama Agent is engineered with security and operational safety at its core:
 | :--- | :--- | :--- |
 | **User Interface** | Terminal workspace (REPL) & one-shot execution (CLI). | `ollama-agent [flags]`, keyboard shortcuts, slash commands. |
 | **Runtime & Graph** | Stateful turn execution, prompt queue, and lifecycle reload. | `/reload`, `/clear`, `/session new`, `/queue`. |
-| **Control & Safety** | HITL approval modal, context tracking, 85% compaction. | `/yolo [on\|off]`, `/context set <size>`, auto-compaction. |
+| **Control & Safety** | Docked HITL approval panel, declarative `hitl` policies, `ask_user`, context tracking, 85% compaction. | `settings.yaml` (`hitl.*`), `subagents[].interrupt_on`, `/yolo [on\|off]`, `/context set <size>`. |
 | **Memory & Knowledge** | Multi-tier rules (`AGENTS.md`, `MEMORY.md`), `LiveMemoryMiddleware`, episodic search, local RAG. | Natural-language consolidation via `memory-consolidator` skill, `/session search`, `/rag load <name>`. |
 | **Tool Ecosystem** | Shell execution, file editing, and external MCP servers. | `~/.ollama-agent/mcp.json`, `/mcp reload`, `/skill list`. |
 | **LLM Backend** | Native Ollama inference, context auto-detection, API-driven reasoning controls. | `/model set <name>`, `/effort [<level>]`, `/params set <k> <v>`. |

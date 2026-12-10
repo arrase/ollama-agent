@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .approval import ToolApprovalWidget
+from .approval import ApprovalPanel
 from .footer import AgentFooter
 from .header import AgentHeader
 from .input import ReplInput
@@ -13,9 +13,9 @@ __all__ = [
     "AgentFooter",
     "AgentHeader",
     "AgentResponse",
+    "ApprovalPanel",
     "PromptQueueWidget",
     "ReplInput",
     "SystemOutputWidget",
-    "ToolApprovalWidget",
     "UserMessage",
 ]

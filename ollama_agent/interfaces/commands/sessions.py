@@ -44,6 +44,7 @@ def new_session(runtime: AgentRuntime) -> str:
     new_id = str(uuid.uuid4())[:8]
     runtime.thread_id = new_id
     runtime.last_context_tokens = 0
+    runtime.reset_session_approvals()
     return new_id
 
 

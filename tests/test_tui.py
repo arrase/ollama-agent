@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import io
+import json
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -13,7 +15,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from rich.console import Console
 from textual import events
 from textual.app import App, ComposeResult
-from textual.widgets import OptionList
+from textual.widgets import Button, Input, OptionList, Static, TextArea
 
 from ollama_agent.agent.episodic_memory import HistoryError
 from ollama_agent.interfaces.tui import OllamaREPL
@@ -32,14 +34,19 @@ from ollama_agent.interfaces.tui.widgets import (
     AgentFooter,
     AgentHeader,
     AgentResponse,
+    ApprovalPanel,
     PromptQueueWidget,
     ReplInput,
     SystemOutputWidget,
-    ToolApprovalWidget,
     UserMessage,
 )
-from ollama_agent.interfaces.tui.widgets.messages import ToolCallMessage, ToolOutputMessage
-from ollama_agent.settings.config import Settings
+from ollama_agent.interfaces.tui.widgets.messages import (
+    ApprovalOutcomeMessage,
+    ToolCallMessage,
+    ToolOutputMessage,
+)
+from ollama_agent.settings.config import HITLSettings, Settings
+from ollama_agent.streaming import InterruptGroup, PendingAction
 from ollama_agent.tasks.commands import apply_task_settings
 from ollama_agent.tasks.manager import Task
 
@@ -108,7 +115,39 @@ class TestTUIComponents(unittest.IsolatedAsyncioTestCase):
         appr_text = str(footer.render())
         assert "Approval required" in appr_text
         assert "approve" in appr_text
+        assert "edit" in appr_text
         assert "reject" in appr_text
+        assert "reason" in appr_text
+        assert "respond" not in appr_text
+
+        footer.set_approval(True, mode="menu", allowed=("approve", "reject"))
+        restricted_text = str(footer.render())
+        assert "approve" in restricted_text
+        assert "reject" in restricted_text
+        assert "edit" not in restricted_text
+
+        footer.set_approval(True, mode="menu", allowed=("approve", "reject", "respond"))
+        mixed_text = str(footer.render())
+        assert "respond" in mixed_text
+
+        footer.set_approval(True, mode="input")
+        input_text = str(footer.render())
+        assert "Input required" in input_text
+        assert "confirm" in input_text
+        assert "back" in input_text
+
+        footer.set_approval(True, mode="editor")
+        editor_text = str(footer.render())
+        assert "Edit arguments" in editor_text
+        assert "^s" in editor_text
+        assert "save" in editor_text
+        assert "back" in editor_text
+
+        footer.set_approval(True, mode="question")
+        q_text = str(footer.render())
+        assert "Input required" in q_text
+        assert "send" in q_text
+        assert "cancel" in q_text
 
         footer.set_approval(False)
         footer.set_generating(False)
@@ -284,143 +323,670 @@ class TestTUIComponents(unittest.IsolatedAsyncioTestCase):
                 assert inp._handle_history_key(events.Key("up", "up"))
                 assert inp.text == "prev command"
 
-    async def test_tool_approval_widget_keyboard_and_decisions(self) -> None:
-        app_ref_mock = MagicMock()
-        app_ref_mock.repl.runtime.auto_approved_tools = set()
-        scroll_mock = MagicMock()
-        agent_msg = AgentResponse()
+    @staticmethod
+    def _make_approval_app() -> tuple[OllamaAgentApp, MagicMock]:
+        repl_mock = make_mock_repl()
+        app = OllamaAgentApp(repl_mock)
+        return app, repl_mock
 
-        reqs = [{"name": "write_file", "args": {"path": "src/main.py"}}]
-        widget = ToolApprovalWidget(
-            action_requests=reqs,
-            app_ref=app_ref_mock,
-            scroll=scroll_mock,
-            agent_msg=agent_msg,
-        )
-
-        class ApprovalApp(App):
-            def compose(self) -> ComposeResult:
-                yield widget
-
-        app = ApprovalApp()
-        async with app.run_test():
-            # Auto-focused on approve-btn
-            assert app.focused is not None
-            assert app.focused.id == "approve-btn"
-
-            # Test keypress 'y' for Approve
-            key_event = events.Key("y", "y")
-            widget.on_key(key_event)
-            assert widget.buttons_container is None
-            app_ref_mock._handle_approval_decision.assert_called_once()
-            decisions = app_ref_mock._handle_approval_decision.call_args[0][0]
-            assert decisions == [{"type": "approve"}]
-
-    async def test_tool_approval_widget_shortcuts(self) -> None:
-        # Test single direct shortcuts (y, n, a)
-        for shortcut, expected_type in [
-            ("y", "approve"),
-            ("n", "reject"),
-            ("a", "approve"),
-        ]:
-            app_ref_mock = MagicMock()
-            app_ref_mock.repl.runtime.auto_approved_tools = set()
-            widget = ToolApprovalWidget(
-                action_requests=[{"name": "execute", "args": {"cmd": "ls"}}],
-                app_ref=app_ref_mock,
-                scroll=MagicMock(),
-                agent_msg=AgentResponse(),
+    @staticmethod
+    def _single_group(
+        *,
+        interrupt_id: str = "intr-1",
+        name: str = "execute",
+        args: dict[str, object] | None = None,
+        allowed: tuple[str, ...] = ("approve", "edit", "reject"),
+        agent_name: str | None = None,
+    ) -> list[InterruptGroup]:
+        return [
+            InterruptGroup(
+                interrupt_id=interrupt_id,
+                actions=(
+                    PendingAction(
+                        name=name,
+                        args=dict(args) if args is not None else {"command": "ls"},
+                        allowed_decisions=allowed,
+                        agent_name=agent_name,
+                    ),
+                ),
             )
+        ]
 
-            class ShortcutApp(App):
-                approval_widget = widget
+    async def test_approval_panel_option_list_navigation_and_enter(self) -> None:
+        app, _repl = self._make_approval_app()
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll")
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            panel = app.query_one(ApprovalPanel)
 
-                def compose(self) -> ComposeResult:
-                    yield self.approval_widget
+            with patch.object(app, "_handle_approval_decision", new_callable=AsyncMock) as mock_handle:
+                panel.start(self._single_group(), scroll=chat_scroll, agent_msg=agent_msg)
+                await pilot.pause()
 
-            app = ShortcutApp()
-            async with app.run_test():
-                widget.on_key(events.Key(shortcut, shortcut))
-                app_ref_mock._handle_approval_decision.assert_called_once()
-                decisions = app_ref_mock._handle_approval_decision.call_args[0][0]
-                assert decisions[0]["type"] == expected_type
-                if shortcut == "a":
-                    assert "execute" in app_ref_mock.repl.runtime.auto_approved_tools
+                opts = panel.query_one("#approval-options", OptionList)
+                assert panel.display
+                assert app.focused is opts
+                assert opts.highlighted == 0
 
-        # Test shortcut 'c' (cancel) calls cancel_approval directly without a reject decision
-        app_ref_mock = MagicMock()
-        widget = ToolApprovalWidget(
-            action_requests=[{"name": "execute", "args": {"cmd": "ls"}}],
-            app_ref=app_ref_mock,
-            scroll=MagicMock(),
-            agent_msg=AgentResponse(),
-        )
+                # Move down with arrow key and 'j', then up with 'k' -> index 2 ('reject')
+                await pilot.press("down")
+                assert opts.highlighted == 1
+                await pilot.press("j")
+                assert opts.highlighted == 2
+                await pilot.press("j")
+                assert opts.highlighted == 3
+                await pilot.press("k")
+                assert opts.highlighted == 2
+                await pilot.press("enter")
+                await pilot.pause()
 
-        class CancelShortcutApp(App):
-            def compose(self) -> ComposeResult:
-                yield widget
+                mock_handle.assert_awaited_once()
+                resume_map = mock_handle.call_args.args[0]
+                assert resume_map == {"intr-1": {"decisions": [{"type": "reject"}]}}
+                assert not panel.display
+                outcomes = list(agent_msg.query(ApprovalOutcomeMessage))
+                assert len(outcomes) == 1
+                assert "Rejected" in str(outcomes[0].render())
 
-        cancel_app = CancelShortcutApp()
-        async with cancel_app.run_test():
-            widget.on_key(events.Key("c", "c"))
-            app_ref_mock._handle_approval_decision.assert_not_called()
-            app_ref_mock.cancel_approval.assert_called_once()
-            app_ref_mock.run_worker.assert_called_once()
+    async def test_approval_panel_direct_shortcuts_letters_and_digits(self) -> None:
+        cases: list[tuple[str, dict[str, object], bool]] = [
+            ("y", {"intr-1": {"decisions": [{"type": "approve"}]}}, False),
+            ("1", {"intr-1": {"decisions": [{"type": "approve"}]}}, False),
+            ("n", {"intr-1": {"decisions": [{"type": "reject"}]}}, False),
+            ("3", {"intr-1": {"decisions": [{"type": "reject"}]}}, False),
+            ("a", {"intr-1": {"decisions": [{"type": "approve"}]}}, True),
+            ("5", {"intr-1": {"decisions": [{"type": "approve"}]}}, True),
+        ]
+        for key, expected_resume, expected_auto in cases:
+            with self.subTest(key=key):
+                app, repl = self._make_approval_app()
+                async with app.run_test() as pilot:
+                    chat_scroll = app.query_one("#chat-scroll")
+                    agent_msg = AgentResponse()
+                    await chat_scroll.mount(agent_msg)
+                    panel = app.query_one(ApprovalPanel)
 
-    async def test_tool_approval_widget_navigation(self) -> None:
-        # Test arrow key navigation between buttons
-        app_ref_mock = MagicMock()
-        widget = ToolApprovalWidget(
-            action_requests=[{"name": "execute", "args": {"cmd": "ls"}}],
-            app_ref=app_ref_mock,
-            scroll=MagicMock(),
-            agent_msg=AgentResponse(),
-        )
+                    with patch.object(app, "_handle_approval_decision", new_callable=AsyncMock) as mock_handle:
+                        panel.start(self._single_group(), scroll=chat_scroll, agent_msg=agent_msg)
+                        await pilot.pause()
+                        await pilot.press(key)
+                        await pilot.pause()
 
-        class NavApp(App):
-            def compose(self) -> ComposeResult:
-                yield widget
+                        mock_handle.assert_awaited_once()
+                        assert mock_handle.call_args.args[0] == expected_resume
+                        assert ("execute" in repl.runtime.auto_approved_tools) == expected_auto
 
-        nav_app = NavApp()
-        async with nav_app.run_test() as pilot:
-            assert nav_app.focused is not None
-            assert nav_app.focused.id == "approve-btn"
+        # Cancel shortcuts 'c' and '6'
+        for cancel_key in ("c", "6"):
+            with self.subTest(cancel_key=cancel_key):
+                app, _repl = self._make_approval_app()
+                async with app.run_test() as pilot:
+                    chat_scroll = app.query_one("#chat-scroll")
+                    agent_msg = AgentResponse()
+                    await chat_scroll.mount(agent_msg)
+                    panel = app.query_one(ApprovalPanel)
 
-            # Press Right arrow -> reject-btn
-            widget.on_key(events.Key("right", "right"))
+                    with (
+                        patch.object(app, "_handle_approval_decision", new_callable=AsyncMock) as mock_handle,
+                        patch.object(app, "cancel_approval", new_callable=AsyncMock) as mock_cancel,
+                    ):
+                        panel.start(self._single_group(), scroll=chat_scroll, agent_msg=agent_msg)
+                        await pilot.pause()
+                        await pilot.press(cancel_key)
+                        await pilot.pause()
+
+                        mock_handle.assert_not_awaited()
+                        mock_cancel.assert_awaited_once()
+                        assert not panel.display
+
+    async def test_approval_panel_reject_with_reason_and_back_escape(self) -> None:
+        app, _repl = self._make_approval_app()
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll")
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            panel = app.query_one(ApprovalPanel)
+            footer = app.query_one(AgentFooter)
+
+            with patch.object(app, "_handle_approval_decision", new_callable=AsyncMock) as mock_handle:
+                panel.start(self._single_group(), scroll=chat_scroll, agent_msg=agent_msg)
+                await pilot.pause()
+
+                # Press 'r' -> opens reject reason input; Esc goes back to menu
+                await pilot.press("r")
+                await pilot.pause()
+                assert panel._view == "reject_reason"
+                assert "Input required" in str(footer.render())
+
+                await pilot.press("escape")
+                await pilot.pause()
+                assert panel._view == "menu"
+                assert panel.display
+
+                # Press '4' -> opens reject reason input again and submits custom reason
+                await pilot.press("4")
+                await pilot.pause()
+                inp = panel.query_one("#approval-input", Input)
+                assert app.focused is inp
+                inp.value = "use /tmp instead"
+                await pilot.press("enter")
+                await pilot.pause()
+
+                mock_handle.assert_awaited_once()
+                assert mock_handle.call_args.args[0] == {
+                    "intr-1": {"decisions": [{"type": "reject", "message": "use /tmp instead"}]}
+                }
+                outcomes = list(agent_msg.query(ApprovalOutcomeMessage))
+                assert len(outcomes) == 1
+                assert "use /tmp instead" in str(outcomes[0].render())
+
+    async def test_approval_panel_edit_execute_command(self) -> None:
+        app, _repl = self._make_approval_app()
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll")
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            panel = app.query_one(ApprovalPanel)
+
+            with patch.object(app, "_handle_approval_decision", new_callable=AsyncMock) as mock_handle:
+                panel.start(
+                    self._single_group(name="execute", args={"command": "rm -rf ./build"}),
+                    scroll=chat_scroll,
+                    agent_msg=agent_msg,
+                )
+                await pilot.pause()
+                await pilot.press("e")
+                await pilot.pause()
+
+                assert panel._view == "edit_command"
+                inp = panel.query_one("#approval-input", Input)
+                assert inp.value == "rm -rf ./build"
+
+                # Empty command shows inline error and keeps panel open
+                inp.value = "   "
+                await pilot.press("enter")
+                await pilot.pause()
+                err = panel.query_one("#approval-error", Static)
+                assert err.display
+                assert "empty" in str(err.render()).lower()
+                mock_handle.assert_not_awaited()
+
+                # Valid edited command submits edit decision
+                inp.value = "ls -la ./build"
+                await pilot.press("enter")
+                await pilot.pause()
+
+                mock_handle.assert_awaited_once()
+                assert mock_handle.call_args.args[0] == {
+                    "intr-1": {
+                        "decisions": [
+                            {
+                                "type": "edit",
+                                "edited_action": {"name": "execute", "args": {"command": "ls -la ./build"}},
+                            }
+                        ]
+                    }
+                }
+                outcomes = list(agent_msg.query(ApprovalOutcomeMessage))
+                assert len(outcomes) == 1
+                assert "Edited" in str(outcomes[0].render())
+
+    async def test_approval_panel_edit_json_validation_back_and_save(self) -> None:
+        app, _repl = self._make_approval_app()
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll")
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            panel = app.query_one(ApprovalPanel)
+
+            with patch.object(app, "_handle_approval_decision", new_callable=AsyncMock) as mock_handle:
+                panel.start(
+                    self._single_group(name="write_file", args={"file_path": "/a.txt", "content": "old"}),
+                    scroll=chat_scroll,
+                    agent_msg=agent_msg,
+                )
+                await pilot.pause()
+                await pilot.press("2")
+                await pilot.pause()
+
+                assert panel._view == "edit_json"
+                editor = panel.query_one("#approval-editor", TextArea)
+                assert json.loads(editor.text) == {"file_path": "/a.txt", "content": "old"}
+
+                # Invalid JSON displays inline error
+                editor.text = "{broken"
+                await pilot.press("ctrl+s")
+                await pilot.pause()
+                err = panel.query_one("#approval-error", Static)
+                assert err.display
+                assert "Invalid JSON" in str(err.render())
+
+                # Non-object JSON displays inline error
+                editor.text = '["not", "dict"]'
+                panel.on_button_pressed(Button.Pressed(panel.query_one("#approval-save-btn", Button)))
+                await pilot.pause()
+                assert err.display
+                assert "JSON object" in str(err.render())
+
+                # Back button returns to menu
+                panel.on_button_pressed(Button.Pressed(panel.query_one("#approval-back-btn", Button)))
+                await pilot.pause()
+                assert panel._view == "menu"
+
+                # Re-open and save valid JSON via Ctrl+S
+                await pilot.press("e")
+                await pilot.pause()
+                editor.text = json.dumps({"file_path": "/b.txt", "content": "updated"})
+                await pilot.press("ctrl+s")
+                await pilot.pause()
+
+                mock_handle.assert_awaited_once()
+                assert mock_handle.call_args.args[0] == {
+                    "intr-1": {
+                        "decisions": [
+                            {
+                                "type": "edit",
+                                "edited_action": {
+                                    "name": "write_file",
+                                    "args": {"file_path": "/b.txt", "content": "updated"},
+                                },
+                            }
+                        ]
+                    }
+                }
+
+    async def test_approval_panel_respond_mode_for_ask_user(self) -> None:
+        app, _repl = self._make_approval_app()
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll")
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            panel = app.query_one(ApprovalPanel)
+            footer = app.query_one(AgentFooter)
+
+            with patch.object(app, "_handle_approval_decision", new_callable=AsyncMock) as mock_handle:
+                panel.start(
+                    self._single_group(
+                        name="ask_user",
+                        args={"question": "Deploy to staging?"},
+                        allowed=("respond",),
+                        agent_name="deployer",
+                    ),
+                    scroll=chat_scroll,
+                    agent_msg=agent_msg,
+                )
+                await pilot.pause()
+
+                assert panel._view == "respond"
+                assert panel.has_class("question-mode")
+                assert "Input required" in str(footer.render())
+                assert "[deployer]" in str(panel.query_one("#approval-header", Static).render())
+                assert "Deploy to staging?" in str(panel.query_one("#approval-details", Static).render())
+
+                # Empty submission shows error
+                inp = panel.query_one("#approval-input", Input)
+                inp.value = "   "
+                await pilot.press("enter")
+                await pilot.pause()
+                assert panel.query_one("#approval-error", Static).display
+                mock_handle.assert_not_awaited()
+
+                # Valid answer submits respond decision
+                inp.value = "staging"
+                await pilot.press("enter")
+                await pilot.pause()
+
+                mock_handle.assert_awaited_once()
+                assert mock_handle.call_args.args[0] == {
+                    "intr-1": {"decisions": [{"type": "respond", "message": "staging"}]}
+                }
+                assert not panel.has_class("question-mode")
+                outcomes = list(agent_msg.query(ApprovalOutcomeMessage))
+                assert len(outcomes) == 1
+                assert "[deployer]" in str(outcomes[0].render())
+                assert "staging" in str(outcomes[0].render())
+
+    async def test_approval_panel_custom_payload_none_and_escape_cancel(self) -> None:
+        app, _repl = self._make_approval_app()
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll")
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            panel = app.query_one(ApprovalPanel)
+
+            groups = [InterruptGroup(interrupt_id="custom-9", custom_payload={"confirm": "migrate"}, is_custom=True)]
+            with patch.object(app, "_handle_approval_decision", new_callable=AsyncMock) as mock_handle:
+                panel.start(groups, scroll=chat_scroll, agent_msg=agent_msg)
+                await pilot.pause()
+
+                assert panel._view == "custom"
+                assert panel.has_class("question-mode")
+                assert "migrate" in str(panel.query_one("#approval-details", Static).render())
+
+                inp = panel.query_one("#approval-input", Input)
+                inp.value = '{"ok": true}'
+                await pilot.press("enter")
+                await pilot.pause()
+
+                mock_handle.assert_awaited_once()
+                assert mock_handle.call_args.args[0] == {"custom-9": {"ok": True}}
+
+            # interrupt(None) with is_custom=True still prompts in ApprovalPanel
+            none_groups = [InterruptGroup(interrupt_id="custom-none", custom_payload=None, is_custom=True)]
+            with patch.object(app, "_handle_approval_decision", new_callable=AsyncMock) as mock_handle:
+                panel.start(none_groups, scroll=chat_scroll, agent_msg=agent_msg)
+                await pilot.pause()
+                assert panel.display
+                assert panel._view == "custom"
+                inp = panel.query_one("#approval-input", Input)
+                inp.value = "acknowledged"
+                await pilot.press("enter")
+                await pilot.pause()
+                mock_handle.assert_awaited_once()
+                assert mock_handle.call_args.args[0] == {"custom-none": "acknowledged"}
+
+            # Pressing Escape in custom view cancels directly
+            with patch.object(app, "cancel_approval", new_callable=AsyncMock) as mock_cancel:
+                panel.start(groups, scroll=chat_scroll, agent_msg=agent_msg)
+                await pilot.pause()
+                await pilot.press("escape")
+                await pilot.pause()
+                mock_cancel.assert_awaited_once()
+                assert not panel.display
+
+    async def test_approval_panel_sequential_multi_action_and_subagent_badge(self) -> None:
+        app, _repl = self._make_approval_app()
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll")
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            panel = app.query_one(ApprovalPanel)
+
+            groups = [
+                InterruptGroup(
+                    interrupt_id="intr-a",
+                    actions=(
+                        PendingAction(
+                            name="execute",
+                            args={"command": "echo hi"},
+                            allowed_decisions=("approve", "edit", "reject"),
+                            agent_name="worker",
+                        ),
+                    ),
+                ),
+                InterruptGroup(
+                    interrupt_id="intr-b",
+                    actions=(
+                        PendingAction(
+                            name="delete",
+                            args={"file_path": "/old.log"},
+                            allowed_decisions=("approve", "reject"),
+                        ),
+                    ),
+                ),
+            ]
+            with patch.object(app, "_handle_approval_decision", new_callable=AsyncMock) as mock_handle:
+                panel.start(groups, scroll=chat_scroll, agent_msg=agent_msg)
+                await pilot.pause()
+
+                header = panel.query_one("#approval-header", Static)
+                assert "(1/2)" in str(header.render())
+                assert "[worker]" in str(header.render())
+
+                # Step 1: approve
+                await pilot.press("y")
+                await pilot.pause()
+                mock_handle.assert_not_awaited()
+                assert panel.display
+                assert "(2/2)" in str(header.render())
+                assert "delete" in str(header.render())
+
+                # Step 2: reject
+                await pilot.press("n")
+                await pilot.pause()
+                mock_handle.assert_awaited_once()
+                assert mock_handle.call_args.args[0] == {
+                    "intr-a": {"decisions": [{"type": "approve"}]},
+                    "intr-b": {"decisions": [{"type": "reject"}]},
+                }
+                assert not panel.display
+
+                outcomes = list(agent_msg.query(ApprovalOutcomeMessage))
+                assert len(outcomes) == 2
+                assert "[worker] execute" in str(outcomes[0].render())
+                assert "delete" in str(outcomes[1].render())
+
+    async def test_approval_panel_ignores_shortcuts_while_typing_in_input(self) -> None:
+        app, _repl = self._make_approval_app()
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll")
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            panel = app.query_one(ApprovalPanel)
+            repl_input = app.query_one(ReplInput)
+
+            with patch.object(app, "_handle_approval_decision", new_callable=AsyncMock) as mock_handle:
+                panel.start(self._single_group(), scroll=chat_scroll, agent_msg=agent_msg)
+                await pilot.pause()
+
+                # Focus the REPL TextArea and type shortcut characters through Textual's event loop
+                repl_input.focus()
+                await pilot.pause()
+                assert isinstance(app.focused, TextArea)
+                await pilot.press("y", "n", "1", "c")
+                await pilot.pause()
+
+                assert repl_input.text == "yn1c"
+                assert panel.display
+                assert panel._active
+                mock_handle.assert_not_awaited()
+
+                # Inside ApprovalPanel's own reject_reason Input, typing 'y'/'n' must not trigger menu shortcuts
+                panel.query_one("#approval-options", OptionList).focus()
+                await pilot.press("r")
+                await pilot.pause()
+                await pilot.press("y", "n")
+                await pilot.pause()
+                assert panel._view == "reject_reason"
+                assert panel.query_one("#approval-input", Input).value == "yn"
+                mock_handle.assert_not_awaited()
+
+    async def test_approval_panel_cancel_step_two_does_not_leak_auto_approved_tools(self) -> None:
+        app, repl = self._make_approval_app()
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll")
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            panel = app.query_one(ApprovalPanel)
+
+            groups = [
+                InterruptGroup(
+                    interrupt_id="intr-batch",
+                    actions=(
+                        PendingAction(
+                            name="execute", args={"command": "echo 1"}, allowed_decisions=("approve", "reject")
+                        ),
+                        PendingAction(
+                            name="delete", args={"file_path": "/a.txt"}, allowed_decisions=("approve", "reject")
+                        ),
+                    ),
+                )
+            ]
+            with (
+                patch.object(app, "_handle_approval_decision", new_callable=AsyncMock) as mock_handle,
+                patch.object(app, "cancel_approval", new_callable=AsyncMock) as mock_cancel,
+            ):
+                panel.start(groups, scroll=chat_scroll, agent_msg=agent_msg)
+                await pilot.pause()
+
+                # Step 1: allow for session ('a'), then Step 2: cancel ('c')
+                await pilot.press("a")
+                await pilot.pause()
+                assert repl.runtime.auto_approved_tools == set()
+                await pilot.press("c")
+                await pilot.pause()
+
+                mock_handle.assert_not_awaited()
+                mock_cancel.assert_awaited_once()
+                assert repl.runtime.auto_approved_tools == set()
+
+    async def test_approval_panel_mixed_respond_and_non_ask_user_respond(self) -> None:
+        app, _repl = self._make_approval_app()
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll")
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            panel = app.query_one(ApprovalPanel)
+            footer = app.query_one(AgentFooter)
+
+            # 1. Mixed allowed_decisions=("approve", "reject", "respond"): 'd' opens respond sub-view, Esc goes back
+            mixed_group = self._single_group(
+                name="lookup_user",
+                args={"user_id": 7},
+                allowed=("approve", "reject", "respond"),
+            )
+            with patch.object(app, "_handle_approval_decision", new_callable=AsyncMock) as mock_handle:
+                panel.start(mixed_group, scroll=chat_scroll, agent_msg=agent_msg)
+                await pilot.pause()
+                assert "respond" in str(footer.render())
+
+                await pilot.press("d")
+                await pilot.pause()
+                assert panel._view == "respond"
+                assert panel.in_subview
+                assert "back" in str(footer.render())
+
+                # Esc returns to menu instead of cancelling
+                await pilot.press("escape")
+                await pilot.pause()
+                assert panel._view == "menu"
+                assert panel.display
+
+                # Re-enter 'd' and submit a response
+                await pilot.press("d")
+                await pilot.pause()
+                panel.query_one("#approval-input", Input).value = "override result"
+                await pilot.press("enter")
+                await pilot.pause()
+                mock_handle.assert_awaited_once()
+                assert mock_handle.call_args.args[0] == {
+                    "intr-1": {"decisions": [{"type": "respond", "message": "override result"}]}
+                }
+                outcomes = list(agent_msg.query(ApprovalOutcomeMessage))
+                assert "lookup_user" in str(outcomes[-1].render())
+                assert "override result" in str(outcomes[-1].render())
+
+            # 2. Direct respond-only non-ask_user tool displays tool name + args and Esc cancels directly
+            direct_group = self._single_group(
+                name="fetch_secret",
+                args={"key": "api_token"},
+                allowed=("respond",),
+            )
+            with patch.object(app, "cancel_approval", new_callable=AsyncMock) as mock_cancel:
+                panel.start(direct_group, scroll=chat_scroll, agent_msg=agent_msg)
+                await pilot.pause()
+                assert panel._view == "respond"
+                assert not panel.in_subview
+                assert "fetch_secret" in str(panel.query_one("#approval-header", Static).render())
+                assert "api_token" in str(panel.query_one("#approval-details", Static).render())
+                assert "cancel" in str(footer.render())
+
+                await pilot.press("escape")
+                await pilot.pause()
+                mock_cancel.assert_awaited_once()
+                assert not panel.display
+
+    async def test_escape_and_ctrl_c_in_subview_preserve_queue_while_menu_escape_clears_queue(self) -> None:
+        app, _repl = self._make_approval_app()
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll")
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            panel = app.query_one(ApprovalPanel)
+
+            app._prompt_queue.append("queued followup")
+            app._update_queue_ui()
+
+            # Subviews: reject_reason (Esc), edit_command (Ctrl+C), edit_json (Ctrl+C)
+            panel.start(
+                self._single_group(name="execute", args={"command": "ls"}),
+                scroll=chat_scroll,
+                agent_msg=agent_msg,
+            )
             await pilot.pause()
-            assert nav_app.focused is not None
-            assert nav_app.focused.id == "reject-btn"
 
-            # Press Right arrow -> allow-btn
-            widget.on_key(events.Key("right", "right"))
+            await pilot.press("r")
             await pilot.pause()
-            assert nav_app.focused is not None
-            assert nav_app.focused.id == "allow-btn"
-
-            # Press Right arrow -> cancel-btn
-            widget.on_key(events.Key("right", "right"))
+            assert panel.in_subview
+            app.action_cancel_generation()
             await pilot.pause()
-            assert nav_app.focused is not None
-            assert nav_app.focused.id == "cancel-btn"
+            assert panel._view == "menu"
+            assert panel.display
+            assert list(app._prompt_queue) == ["queued followup"]
 
-            # Press Right arrow (wrap around) -> approve-btn
-            widget.on_key(events.Key("right", "right"))
+            await pilot.press("e")
             await pilot.pause()
-            assert nav_app.focused is not None
-            assert nav_app.focused.id == "approve-btn"
-
-            # Press Left arrow (wrap around) -> cancel-btn
-            widget.on_key(events.Key("left", "left"))
+            assert panel._view == "edit_command"
+            app.action_cancel_or_quit()
             await pilot.pause()
-            assert nav_app.focused is not None
-            assert nav_app.focused.id == "cancel-btn"
+            assert panel._view == "menu"
+            assert panel.display
+            assert list(app._prompt_queue) == ["queued followup"]
 
-            # Press Enter on focused button (cancel-btn)
-            widget.on_key(events.Key("enter", "\r"))
-            app_ref_mock._handle_approval_decision.assert_not_called()
-            app_ref_mock.cancel_approval.assert_called_once()
-            app_ref_mock.run_worker.assert_called_once()
+            # Escape from menu cancels panel AND clears _prompt_queue consistently
+            with patch.object(app, "cancel_approval", new_callable=AsyncMock) as mock_cancel:
+                await pilot.press("escape")
+                await pilot.pause()
+                mock_cancel.assert_awaited_once()
+                assert not panel.display
+                assert list(app._prompt_queue) == []
+
+            # Also verify edit_json + Ctrl+C returns to menu without clearing queue
+            app._prompt_queue.append("second queued")
+            app._update_queue_ui()
+            panel.start(
+                self._single_group(name="write_file", args={"file_path": "/a.txt", "content": "hi"}),
+                scroll=chat_scroll,
+                agent_msg=agent_msg,
+            )
+            await pilot.pause()
+            await pilot.press("e")
+            await pilot.pause()
+            assert panel._view == "edit_json"
+            app.action_cancel_or_quit()
+            await pilot.pause()
+            assert panel._view == "menu"
+            assert list(app._prompt_queue) == ["second queued"]
+
+    async def test_approval_panel_edit_json_geometry_at_80x24(self) -> None:
+        app, _repl = self._make_approval_app()
+        async with app.run_test(size=(80, 24)) as pilot:
+            chat_scroll = app.query_one("#chat-scroll")
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            panel = app.query_one(ApprovalPanel)
+
+            big_content = "\n".join(f"line {i}" for i in range(40))
+            panel.start(
+                self._single_group(name="write_file", args={"file_path": "/big.txt", "content": big_content}),
+                scroll=chat_scroll,
+                agent_msg=agent_msg,
+            )
+            await pilot.pause()
+            await pilot.press("e")
+            await pilot.pause()
+
+            details_scroll = panel.query_one("#approval-details-scroll")
+            editor = panel.query_one("#approval-editor", TextArea)
+            editor_bar = panel.query_one("#approval-editor-bar")
+
+            assert not details_scroll.display
+            assert editor.display
+            assert editor.region.height >= 3
+            assert editor_bar.display
+            assert editor_bar.region.height >= 1
+            assert editor_bar.region.bottom <= 24
 
 
 class TestOllamaAgentApp(unittest.IsolatedAsyncioTestCase):
@@ -440,7 +1006,8 @@ class TestOllamaAgentApp(unittest.IsolatedAsyncioTestCase):
             assert app.query_one(AgentHeader) is not None
             assert app.query_one(AgentFooter) is not None
             assert app.query_one(ReplInput) is not None
-            assert app.query_one(OptionList) is not None
+            assert app.query_one("#autocomplete-list", OptionList) is not None
+            assert app.query_one(ApprovalPanel) is not None
 
             # Toggle YOLO mode and update UI
             repl_mock.runtime.yolo_mode = True
@@ -801,6 +1368,47 @@ class TestOllamaAgentApp(unittest.IsolatedAsyncioTestCase):
             assert len(ai_widgets) == 1
             assert ai_widgets[0].initial_text == "Real assistant reply"
 
+    async def test_session_resume_restores_pending_interrupt_and_resets_approvals(self) -> None:
+        repl_mock = make_mock_repl()
+        repl_mock.console = Console(file=io.StringIO())
+        repl_mock.runtime.auto_approved_tools.add("execute")
+        pending_intr = SimpleNamespace(
+            id="intr-resumed",
+            value={
+                "action_requests": [{"name": "delete", "args": {"file_path": "/old.txt"}}],
+                "review_configs": [{"action_name": "delete", "allowed_decisions": ["approve", "edit", "reject"]}],
+            },
+        )
+        repl_mock.runtime.get_pending_interrupts = AsyncMock(return_value=(pending_intr,))
+        repl_mock.runtime.get_thread_messages = AsyncMock(return_value=[HumanMessage(content="Delete old.txt")])
+
+        app = OllamaAgentApp(repl_mock)
+        async with app.run_test() as pilot:
+            with patch("ollama_agent.interfaces.tui.commands.resume_session", return_value="sess99999999"):
+                await run_slash_command(app, "/session resume sess99999999")
+                await pilot.pause()
+
+            repl_mock.runtime.reset_session_approvals.assert_called_once()
+            assert repl_mock.runtime.auto_approved_tools == set()
+            repl_mock.runtime.get_pending_interrupts.assert_awaited_once_with("sess99999999")
+            panel = app.query_one(ApprovalPanel)
+            assert app._is_approval_pending
+            assert panel.display
+            assert "delete" in str(panel.query_one("#approval-header", Static).render())
+
+    async def test_new_session_slash_command_calls_reset_session_approvals(self) -> None:
+        repl_mock = make_mock_repl()
+        repl_mock.console = Console(file=io.StringIO())
+        repl_mock.runtime.auto_approved_tools.add("write_file")
+        app = OllamaAgentApp(repl_mock)
+
+        async with app.run_test() as pilot:
+            await run_slash_command(app, "/new")
+            await pilot.pause()
+
+        repl_mock.runtime.reset_session_approvals.assert_called_once()
+        assert repl_mock.runtime.auto_approved_tools == set()
+
     async def test_task_run_restores_runtime_settings(self) -> None:
         repl_mock = make_mock_repl()
         repl_mock.console = Console(file=io.StringIO())
@@ -944,27 +1552,22 @@ class TestOllamaAgentApp(unittest.IsolatedAsyncioTestCase):
 class TestOllamaREPLUnit(unittest.IsolatedAsyncioTestCase):
     """Unit tests for OllamaREPL helper methods and lifecycle."""
 
-    async def test_repl_yolo_handler(self) -> None:
-        runtime_mock = MagicMock()
+    def test_repl_yolo_handler(self) -> None:
+        runtime_mock = make_mock_runtime()
         runtime_mock.yolo_mode = False
-        runtime_mock.settings.rag = MagicMock()
-        runtime_mock.settings.model.name = "gemma4:26b"
-        runtime_mock.settings.model.base_url = "http://localhost:11434"
-
+        runtime_mock.settings.hitl = HITLSettings(interrupt_read_paths=["/agent/**"])
         repl = OllamaREPL(runtime=runtime_mock)
         repl.console = Console(file=io.StringIO())
+        OllamaAgentApp(repl)
 
-        # Toggle on
+        # /yolo is synchronous and never reloads the graph (even with interrupt_*_paths configured)
         repl._handle_yolo_cmd([])
         assert runtime_mock.yolo_mode
-
-        # Explicit off
         repl._handle_yolo_cmd(["off"])
         assert not runtime_mock.yolo_mode
-
-        # Explicit on
         repl._handle_yolo_cmd(["on"])
         assert runtime_mock.yolo_mode
+        runtime_mock.reload.assert_not_called()
 
     async def test_repl_cleanup_closes_rag_and_runtime(self) -> None:
         runtime_mock = make_mock_runtime(aclose=AsyncMock())
@@ -1119,7 +1722,7 @@ class TestOllamaREPLUnit(unittest.IsolatedAsyncioTestCase):
                 await run_slash_command(app, "/yolo")
                 mock_drain.assert_not_called()
 
-    async def test_esc_cancels_mounted_approval_widget_buttons(self) -> None:
+    async def test_esc_cancels_docked_approval_panel(self) -> None:
         runtime_mock = make_mock_runtime()
         repl = OllamaREPL(runtime=runtime_mock)
         app = OllamaAgentApp(repl)
@@ -1128,21 +1731,30 @@ class TestOllamaREPLUnit(unittest.IsolatedAsyncioTestCase):
             chat_scroll = app.query_one("#chat-scroll")
             agent_msg = AgentResponse()
             await chat_scroll.mount(agent_msg)
-            widget = ToolApprovalWidget(
-                action_requests=[{"name": "execute", "args": {"cmd": "rm -rf"}}],
-                app_ref=app,
-                scroll=chat_scroll,
-                agent_msg=agent_msg,
-            )
-            await chat_scroll.mount(widget)
+            interrupt_event = {
+                "type": "interrupt",
+                "interrupts": [
+                    SimpleNamespace(
+                        id="intr-esc",
+                        value={"action_requests": [{"name": "execute", "args": {"command": "rm -rf"}}]},
+                    )
+                ],
+            }
+            app.show_approval_panel(interrupt_event, chat_scroll, agent_msg)
             await pilot.pause()
 
-            app._is_approval_pending = True
+            panel = app.query_one(ApprovalPanel)
+            assert panel.display
+            assert app._is_approval_pending
+
             app.action_cancel_generation()
             await pilot.pause()
-            assert widget._decided
-            assert widget.buttons_container is None
+            assert not panel.display
+            assert not panel._active
             assert not app._is_approval_pending
+            outcomes = list(agent_msg.query(ApprovalOutcomeMessage))
+            assert len(outcomes) == 1
+            assert "Cancelled" in str(outcomes[0].render())
 
     async def test_enter_submits_when_input_already_matches_highlighted_completion(self) -> None:
         runtime_mock = make_mock_runtime()
@@ -1279,7 +1891,7 @@ class TestOllamaREPLUnit(unittest.IsolatedAsyncioTestCase):
                 mock_notice.assert_called_once()
                 assert "Approval cancelled" in str(mock_notice.call_args[0][0])
 
-    async def test_slash_session_delete_current_resets_session(self) -> None:
+    async def test_slash_session_delete_current_resets_session_and_dismisses_approval(self) -> None:
         runtime_mock = make_mock_runtime()
         runtime_mock.thread_id = "abcd1234"
         repl = OllamaREPL(runtime=runtime_mock)
@@ -1288,13 +1900,34 @@ class TestOllamaREPLUnit(unittest.IsolatedAsyncioTestCase):
         async with app.run_test() as pilot:
             chat_scroll = app.query_one("#chat-scroll")
             await chat_scroll.mount(UserMessage("Hello"))
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            interrupt_event = {
+                "type": "interrupt",
+                "interrupts": [
+                    SimpleNamespace(
+                        id="intr-del",
+                        value={"action_requests": [{"name": "execute", "args": {"command": "ls"}}]},
+                    )
+                ],
+            }
+            app.show_approval_panel(interrupt_event, chat_scroll, agent_msg)
             await pilot.pause()
+
+            panel = app.query_one(ApprovalPanel)
+            assert app._is_approval_pending
+            assert panel.display
 
             def fake_delete(args: list[str]) -> None:
                 repl.console.print(f"[green]✓ Deleted session: {args[1]}[/green]")
 
             repl._commands = {"/session": fake_delete}
             await run_slash_command(app, "/session delete abcd1234")
+            await pilot.pause()
+
+            assert not app._is_approval_pending
+            assert not panel.display
+            assert not panel._active
             assert runtime_mock.thread_id != "abcd1234"
             assert len(chat_scroll.children) == 0
 
@@ -1309,8 +1942,10 @@ class TestOllamaREPLUnit(unittest.IsolatedAsyncioTestCase):
         app = OllamaAgentApp(repl)
 
         async def fake_stream_events(rt: object, _prompt: object, renderer: object, **_kw: object) -> None:
-            interrupt_obj = MagicMock()
-            interrupt_obj.value = {"action_requests": [{"name": "execute", "args": {"cmd": "deploy.sh"}}]}
+            interrupt_obj = SimpleNamespace(
+                id="intr-deploy",
+                value={"action_requests": [{"name": "execute", "args": {"command": "deploy.sh"}}]},
+            )
             await renderer.handle_interrupt({"interrupts": [interrupt_obj]}, rt)  # type: ignore[attr-defined]
 
         async with app.run_test() as pilot:

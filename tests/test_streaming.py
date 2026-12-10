@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import unittest
 from collections.abc import AsyncGenerator, Sequence
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -11,7 +12,13 @@ import pytest
 from langgraph.types import Command
 from rich.console import Console
 
-from ollama_agent.streaming import build_approval_decisions, extract_action_requests
+from ollama_agent.streaming import (
+    InterruptGroup,
+    PendingAction,
+    build_decision,
+    build_resume_payload,
+    parse_interrupts,
+)
 from ollama_agent.streaming.base import StreamingRenderer
 from ollama_agent.streaming.console_renderer import ConsoleStreamingRenderer
 from ollama_agent.streaming.events import stream_agent_events
@@ -46,7 +53,7 @@ class DummyRenderer(StreamingRenderer):
     def on_error(self, event: dict[str, Any]) -> None:
         self.errors.append(event)
 
-    async def handle_interrupt(self, event: dict[str, Any], runtime: object) -> list[dict[str, Any]] | None:
+    async def handle_interrupt(self, event: dict[str, Any], runtime: object) -> dict[str, Any] | None:
         _ = event, runtime
         return None
 
@@ -184,36 +191,66 @@ class TestInterruptHandling(unittest.IsolatedAsyncioTestCase):
         return ConsoleStreamingRenderer(console=console), console
 
     @staticmethod
-    def _interrupt_event() -> dict[str, Any]:
+    def _interrupt_event(
+        *,
+        interrupt_id: str = "intr-1",
+        tool_name: str = "execute",
+        args: dict[str, Any] | None = None,
+        allowed: list[str] | None = None,
+        description: str = "",
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {"name": tool_name, "args": args if args is not None else {"command": "ls"}}
+        if description:
+            req["description"] = description
+        value: dict[str, Any] = {"action_requests": [req]}
+        if allowed is not None:
+            value["review_configs"] = [{"action_name": tool_name, "allowed_decisions": allowed}]
         return {
             "type": "interrupt",
-            "interrupts": [
-                SimpleNamespace(
-                    value={
-                        "action_requests": [
-                            {"name": "execute", "args": {"command": "ls"}},
-                        ]
-                    }
-                )
-            ],
+            "interrupts": [SimpleNamespace(id=interrupt_id, value=value)],
         }
 
     async def test_non_interactive_stdin_returns_none_with_hint(self) -> None:
         renderer, console = self._make_renderer()
         fake_stdin = SimpleNamespace(isatty=lambda: False)
+        event = {
+            "type": "interrupt",
+            "interrupts": [
+                SimpleNamespace(
+                    id="i1",
+                    value={
+                        "action_requests": [
+                            {"name": "execute", "args": {"command": "ls"}},
+                            {"name": "ask_user", "args": {"question": "Which env?"}},
+                        ],
+                        "review_configs": [
+                            {"action_name": "execute", "allowed_decisions": ["approve", "edit", "reject"]},
+                            {"action_name": "ask_user", "allowed_decisions": ["respond"]},
+                        ],
+                    },
+                ),
+                SimpleNamespace(id="i2", value={"prompt": "Confirm deploy"}),
+            ],
+        }
         with patch("ollama_agent.streaming.console_renderer.sys.stdin", new=fake_stdin):
-            result = await renderer.handle_interrupt(self._interrupt_event(), MagicMock())
+            result = await renderer.handle_interrupt(event, MagicMock())
         assert result is None
-        assert "--yolo" in console.export_text()
+        out = console.export_text()
+        assert "--yolo" in out
+        assert "Which env?" in out
+        assert "Confirm deploy" in out
 
     async def test_approval_choices(self) -> None:
         runtime = MagicMock()
         runtime.auto_approved_tools = set()
+        event = self._interrupt_event(allowed=["approve", "edit", "reject"])
 
-        cases: list[tuple[list[str], str | None, bool]] = [
-            (["y"], "approve", False),
-            (["n"], "reject", False),
-            (["a"], "approve", True),
+        cases: list[tuple[list[str], dict[str, Any] | None, bool]] = [
+            (["y"], {"intr-1": {"decisions": [{"type": "approve"}]}}, False),
+            (["n"], {"intr-1": {"decisions": [{"type": "reject"}]}}, False),
+            (["r", "Too risky"], {"intr-1": {"decisions": [{"type": "reject", "message": "Too risky"}]}}, False),
+            (["r", "   "], {"intr-1": {"decisions": [{"type": "reject"}]}}, False),
+            (["a"], {"intr-1": {"decisions": [{"type": "approve"}]}}, True),
             (["c"], None, False),
             (["w", "c"], None, False),
         ]
@@ -225,13 +262,296 @@ class TestInterruptHandling(unittest.IsolatedAsyncioTestCase):
             ):
                 renderer, _ = self._make_renderer()
                 runtime.auto_approved_tools.clear()
-                result = await renderer.handle_interrupt(self._interrupt_event(), runtime)
-                if expected is None:
-                    assert result is None
-                else:
-                    assert result is not None
-                    assert result[0]["type"] == expected
+                result = await renderer.handle_interrupt(event, runtime)
+                assert result == expected
                 assert ("execute" in runtime.auto_approved_tools) == should_auto_approve
+
+    async def test_edit_command_and_empty_cancel(self) -> None:
+        runtime = MagicMock()
+        runtime.auto_approved_tools = set()
+        event = self._interrupt_event(
+            tool_name="execute",
+            args={"command": "rm -rf build"},
+            allowed=["approve", "edit", "reject"],
+        )
+        # First 'e' then empty string cancels edit back to menu; second 'e' supplies new command.
+        answers = iter(["e", "", "e", "ls -la"])
+        with (
+            patch("ollama_agent.streaming.console_renderer.sys.stdin", new=SimpleNamespace(isatty=lambda: True)),
+            patch("builtins.input", side_effect=answers),
+        ):
+            renderer, _ = self._make_renderer()
+            result = await renderer.handle_interrupt(event, runtime)
+
+        assert result == {
+            "intr-1": {
+                "decisions": [
+                    {
+                        "type": "edit",
+                        "edited_action": {"name": "execute", "args": {"command": "ls -la"}},
+                    }
+                ]
+            }
+        }
+
+    async def test_edit_json_validation_and_empty_cancel(self) -> None:
+        runtime = MagicMock()
+        runtime.auto_approved_tools = set()
+        event = self._interrupt_event(
+            tool_name="write_file",
+            args={"file_path": "/a.txt", "content": "old"},
+            allowed=["approve", "edit", "reject"],
+        )
+        # 1) 'e' -> bad JSON -> list JSON -> empty cancel back to menu
+        # 2) 'e' -> valid JSON object
+        answers = iter(
+            [
+                "e",
+                "{not json}",
+                "[1, 2]",
+                "",
+                "e",
+                '{"file_path": "/b.txt", "content": "new"}',
+            ]
+        )
+        with (
+            patch("ollama_agent.streaming.console_renderer.sys.stdin", new=SimpleNamespace(isatty=lambda: True)),
+            patch("builtins.input", side_effect=answers),
+        ):
+            renderer, console = self._make_renderer()
+            result = await renderer.handle_interrupt(event, runtime)
+
+        out = console.export_text()
+        assert "Invalid JSON" in out
+        assert "JSON object" in out
+        assert result == {
+            "intr-1": {
+                "decisions": [
+                    {
+                        "type": "edit",
+                        "edited_action": {
+                            "name": "write_file",
+                            "args": {"file_path": "/b.txt", "content": "new"},
+                        },
+                    }
+                ]
+            }
+        }
+
+    async def test_respond_mode_for_ask_user_and_non_ask_user_tool(self) -> None:
+        event = self._interrupt_event(
+            tool_name="ask_user",
+            args={"question": "Deploy to staging or prod?"},
+            allowed=["respond"],
+            description="[deployer]",
+        )
+        # Empty Enter loops with error instead of aborting, then accepts the valid answer
+        with (
+            patch("ollama_agent.streaming.console_renderer.sys.stdin", new=SimpleNamespace(isatty=lambda: True)),
+            patch("builtins.input", side_effect=iter(["   ", "staging"])),
+        ):
+            renderer, console = self._make_renderer()
+            result = await renderer.handle_interrupt(event, MagicMock())
+
+        assert result == {"intr-1": {"decisions": [{"type": "respond", "message": "staging"}]}}
+        out = console.export_text()
+        assert "[deployer]" in out
+        assert "Deploy to staging or prod?" in out
+        assert "Response cannot be empty" in out
+
+        # EOF in respond mode cancels cleanly
+        with (
+            patch("ollama_agent.streaming.console_renderer.sys.stdin", new=SimpleNamespace(isatty=lambda: True)),
+            patch("builtins.input", side_effect=EOFError),
+        ):
+            renderer, _ = self._make_renderer()
+            assert await renderer.handle_interrupt(event, MagicMock()) is None
+
+        # Non-ask_user tool with ["respond"] displays tool name and formatted arguments
+        non_ask_event = self._interrupt_event(
+            tool_name="fetch_secret",
+            args={"key": "api_token"},
+            allowed=["respond"],
+        )
+        with (
+            patch("ollama_agent.streaming.console_renderer.sys.stdin", new=SimpleNamespace(isatty=lambda: True)),
+            patch("builtins.input", return_value="redacted-value"),
+        ):
+            renderer, console = self._make_renderer()
+            result = await renderer.handle_interrupt(non_ask_event, MagicMock())
+        assert result == {"intr-1": {"decisions": [{"type": "respond", "message": "redacted-value"}]}}
+        out_non_ask = console.export_text()
+        assert "fetch_secret" in out_non_ask
+        assert "api_token" in out_non_ask
+
+    async def test_mixed_respond_option_in_cli_menu(self) -> None:
+        event = self._interrupt_event(
+            tool_name="lookup_user",
+            args={"id": 42},
+            allowed=["approve", "reject", "respond"],
+        )
+        answers = iter(["d", "   ", "manual override"])
+        with (
+            patch("ollama_agent.streaming.console_renderer.sys.stdin", new=SimpleNamespace(isatty=lambda: True)),
+            patch("builtins.input", side_effect=answers),
+        ):
+            renderer, console = self._make_renderer()
+            result = await renderer.handle_interrupt(event, MagicMock())
+
+        assert result == {"intr-1": {"decisions": [{"type": "respond", "message": "manual override"}]}}
+        out = console.export_text()
+        assert "Respond directly (d)" in out
+        assert "Response cannot be empty" in out
+
+    async def test_cancel_on_second_step_does_not_leak_auto_approved_tools(self) -> None:
+        runtime = MagicMock()
+        runtime.auto_approved_tools = set()
+        event = {
+            "type": "interrupt",
+            "interrupts": [
+                SimpleNamespace(
+                    id="intr-batch",
+                    value={
+                        "action_requests": [
+                            {"name": "execute", "args": {"command": "echo 1"}},
+                            {"name": "delete", "args": {"file_path": "/workspace/x"}},
+                        ],
+                        "review_configs": [
+                            {"action_name": "execute", "allowed_decisions": ["approve", "reject"]},
+                            {"action_name": "delete", "allowed_decisions": ["approve", "reject"]},
+                        ],
+                    },
+                )
+            ],
+        }
+        # Step 1: allow execute; Step 2: cancel -> execute MUST NOT leak into auto_approved_tools
+        with (
+            patch("ollama_agent.streaming.console_renderer.sys.stdin", new=SimpleNamespace(isatty=lambda: True)),
+            patch("builtins.input", side_effect=iter(["a", "c"])),
+        ):
+            renderer, _ = self._make_renderer()
+            result = await renderer.handle_interrupt(event, runtime)
+
+        assert result is None
+        assert runtime.auto_approved_tools == set()
+
+    async def test_custom_payload_json_plain_text_none_and_non_serializable(self) -> None:
+        event = {"type": "interrupt", "interrupts": [SimpleNamespace(id="custom-1", value="Approve migration?")]}
+        with (
+            patch("ollama_agent.streaming.console_renderer.sys.stdin", new=SimpleNamespace(isatty=lambda: True)),
+            patch("builtins.input", return_value='{"approved": true}'),
+        ):
+            renderer, _ = self._make_renderer()
+            assert await renderer.handle_interrupt(event, MagicMock()) == {"custom-1": {"approved": True}}
+
+        with (
+            patch("ollama_agent.streaming.console_renderer.sys.stdin", new=SimpleNamespace(isatty=lambda: True)),
+            patch("builtins.input", return_value="plain reply"),
+        ):
+            renderer, _ = self._make_renderer()
+            assert await renderer.handle_interrupt(event, MagicMock()) == {"custom-1": "plain reply"}
+
+        # Non-JSON-serializable custom payload (e.g. Path) formats cleanly via default=str
+        non_json_event = {
+            "type": "interrupt",
+            "interrupts": [SimpleNamespace(id="custom-path", value={"target": Path("/var/data/file.txt")})],
+        }
+        with (
+            patch("ollama_agent.streaming.console_renderer.sys.stdin", new=SimpleNamespace(isatty=lambda: True)),
+            patch("builtins.input", return_value="ok"),
+        ):
+            renderer, console = self._make_renderer()
+            assert await renderer.handle_interrupt(non_json_event, MagicMock()) == {"custom-path": "ok"}
+        assert "/var/data/file.txt" in console.export_text()
+
+        # interrupt(None) still prompts as custom interrupt
+        none_event = {"type": "interrupt", "interrupts": [SimpleNamespace(id="custom-none", value=None)]}
+        with (
+            patch("ollama_agent.streaming.console_renderer.sys.stdin", new=SimpleNamespace(isatty=lambda: True)),
+            patch("builtins.input", return_value="confirmed"),
+        ):
+            renderer, _ = self._make_renderer()
+            assert await renderer.handle_interrupt(none_event, MagicMock()) == {"custom-none": "confirmed"}
+
+        with (
+            patch("ollama_agent.streaming.console_renderer.sys.stdin", new=SimpleNamespace(isatty=lambda: True)),
+            patch("builtins.input", side_effect=EOFError),
+        ):
+            renderer, _ = self._make_renderer()
+            assert await renderer.handle_interrupt(event, MagicMock()) is None
+
+    async def test_sequential_multi_action_and_parallel_interrupts(self) -> None:
+        runtime = MagicMock()
+        runtime.auto_approved_tools = set()
+        event = {
+            "type": "interrupt",
+            "interrupts": [
+                SimpleNamespace(
+                    id="intr-a",
+                    value={
+                        "action_requests": [
+                            {"name": "execute", "args": {"command": "echo 1"}, "description": "[worker-a]"},
+                            {"name": "delete", "args": {"file_path": "/workspace/x"}},
+                        ],
+                        "review_configs": [
+                            {"action_name": "execute", "allowed_decisions": ["approve", "edit", "reject"]},
+                            {"action_name": "delete", "allowed_decisions": ["approve", "reject"]},
+                        ],
+                    },
+                ),
+                SimpleNamespace(
+                    id="intr-b",
+                    value={
+                        "action_requests": [
+                            {"name": "write_file", "args": {"file_path": "/out.txt"}, "description": "[worker-b]"}
+                        ],
+                        "review_configs": [
+                            {"action_name": "write_file", "allowed_decisions": ["approve", "edit", "reject"]}
+                        ],
+                    },
+                ),
+            ],
+        }
+        # Step 1: allow execute; Step 2: reject delete with reason; Step 3: approve write_file
+        answers = iter(["a", "r", "Keep temp file", "y"])
+        with (
+            patch("ollama_agent.streaming.console_renderer.sys.stdin", new=SimpleNamespace(isatty=lambda: True)),
+            patch("builtins.input", side_effect=answers),
+        ):
+            renderer, console = self._make_renderer()
+            result = await renderer.handle_interrupt(event, runtime)
+
+        assert result == {
+            "intr-a": {
+                "decisions": [
+                    {"type": "approve"},
+                    {"type": "reject", "message": "Keep temp file"},
+                ]
+            },
+            "intr-b": {"decisions": [{"type": "approve"}]},
+        }
+        assert "execute" in runtime.auto_approved_tools
+        out = console.export_text()
+        assert "(1/3)" in out
+        assert "(2/3)" in out
+        assert "(3/3)" in out
+        assert "[worker-a]" in out
+        assert "[worker-b]" in out
+
+    async def test_disallowed_shortcut_is_filtered_and_rejected(self) -> None:
+        event = self._interrupt_event(allowed=["approve", "reject"])
+        answers = iter(["e", "y"])
+        with (
+            patch("ollama_agent.streaming.console_renderer.sys.stdin", new=SimpleNamespace(isatty=lambda: True)),
+            patch("builtins.input", side_effect=answers),
+        ):
+            renderer, console = self._make_renderer()
+            result = await renderer.handle_interrupt(event, MagicMock())
+
+        assert result == {"intr-1": {"decisions": [{"type": "approve"}]}}
+        out = console.export_text()
+        assert "Edit (e)" not in out
+        assert "Invalid choice" in out
 
     async def test_eof_at_prompt_returns_none(self) -> None:
         renderer, console = self._make_renderer()
@@ -281,7 +601,7 @@ class TestInterruptHandling(unittest.IsolatedAsyncioTestCase):
             _prompt: str, *, pinned_skills: Sequence[str] = ()
         ) -> AsyncGenerator[dict[str, Any], None]:
             _ = pinned_skills
-            yield {"type": "interrupt", "interrupts": [SimpleNamespace(value={"action_requests": []})]}
+            yield {"type": "interrupt", "interrupts": [SimpleNamespace(id="i1", value={"action_requests": []})]}
 
         mock_runtime.run_streamed = fake_stream
         renderer = DummyRenderer()
@@ -296,12 +616,12 @@ class TestInterruptHandling(unittest.IsolatedAsyncioTestCase):
             _prompt: str, *, pinned_skills: Sequence[str] = ()
         ) -> AsyncGenerator[dict[str, Any], None]:
             _ = pinned_skills
-            yield {"type": "interrupt", "interrupts": [SimpleNamespace(value={"action_requests": []})]}
+            yield {"type": "interrupt", "interrupts": [SimpleNamespace(id="i1", value={"action_requests": []})]}
 
         mock_runtime.run_streamed = fake_stream
 
         class BrokenRenderer(DummyRenderer):
-            async def handle_interrupt(self, _event: dict[str, Any], _runtime: object) -> list[dict[str, Any]] | None:
+            async def handle_interrupt(self, _event: dict[str, Any], _runtime: object) -> dict[str, Any] | None:
                 raise ValueError("boom")
 
         renderer = BrokenRenderer()
@@ -322,7 +642,8 @@ class TestInterruptHandling(unittest.IsolatedAsyncioTestCase):
 
         mock_runtime.run_streamed = fake_stream
         renderer = DummyRenderer()
-        with patch.object(renderer, "handle_interrupt", return_value=[{"type": "approve"}]):
+        resume_map = {"intr-1": {"decisions": [{"type": "approve"}]}}
+        with patch.object(renderer, "handle_interrupt", return_value=resume_map):
             completed = await stream_agent_events(
                 mock_runtime,
                 "Create a skill",
@@ -335,70 +656,230 @@ class TestInterruptHandling(unittest.IsolatedAsyncioTestCase):
         assert len(calls) == 2
         assert calls[0] == ("Create a skill", {"pinned_skills": ("skill-creator",)})
         assert isinstance(calls[1][0], Command)
-        assert calls[1][0].resume == {"decisions": [{"type": "approve"}]}
+        assert calls[1][0].resume == resume_map
         assert calls[1][1] == {"pinned_skills": ()}
 
 
-class TestExtractActionRequests(unittest.TestCase):
-    """Tests for direct interrupt payload extraction."""
+class TestParseInterrupts(unittest.TestCase):
+    """Tests for parse_interrupts payload decoding."""
 
-    @staticmethod
-    def _event(action_requests: object) -> dict[str, Any]:
-        return {
-            "type": "interrupt",
-            "interrupts": [SimpleNamespace(value={"action_requests": action_requests})],
-        }
-
-    def test_valid_payload(self) -> None:
-        requests = [{"name": "execute", "args": {"command": "ls"}}]
-        assert extract_action_requests(self._event(requests)) == requests
-
-    def test_valid_tuple_payload(self) -> None:
-        requests = [{"name": "write_file", "args": {"file_path": "/test"}}]
-        event = {
-            "type": "interrupt",
-            "interrupts": (SimpleNamespace(value={"action_requests": requests}),),
-        }
-        assert extract_action_requests(event) == requests
-
-    def test_multiple_interrupts_concatenates_requests(self) -> None:
-        req1 = {"name": "execute", "args": {"command": "ls"}}
-        req2 = {"name": "write_file", "args": {"file_path": "/test"}}
+    def test_single_and_review_configs(self) -> None:
         event = {
             "type": "interrupt",
             "interrupts": [
-                SimpleNamespace(value={"action_requests": [req1]}),
-                SimpleNamespace(value={"action_requests": [req2]}),
+                SimpleNamespace(
+                    id="intr-1",
+                    value={
+                        "action_requests": [
+                            {
+                                "name": "execute",
+                                "args": {"command": "ls"},
+                                "description": "Tool execution requires approval\n\nTool: execute",
+                            }
+                        ],
+                        "review_configs": [
+                            {"action_name": "execute", "allowed_decisions": ["approve", "edit", "reject"]}
+                        ],
+                    },
+                )
             ],
         }
-        assert extract_action_requests(event) == [req1, req2]
+        groups = parse_interrupts(event)
+        assert len(groups) == 1
+        assert groups[0].interrupt_id == "intr-1"
+        assert groups[0].custom_payload is None
+        assert groups[0].actions == (
+            PendingAction(
+                name="execute",
+                args={"command": "ls"},
+                allowed_decisions=("approve", "edit", "reject"),
+                description="",
+                agent_name=None,
+            ),
+        )
 
-    def test_empty_interrupts_returns_empty_list(self) -> None:
-        assert extract_action_requests({"type": "interrupt", "interrupts": []}) == []
+    def test_batched_actions_and_agent_extraction(self) -> None:
+        event = {
+            "type": "interrupt",
+            "interrupts": (
+                SimpleNamespace(
+                    id="batch-1",
+                    value={
+                        "action_requests": [
+                            {"name": "execute", "args": {"command": "pwd"}, "description": "[coder]"},
+                            {"name": "delete", "args": {"file_path": "/a"}, "description": "Deletes file"},
+                        ],
+                    },
+                ),
+            ),
+        }
+        groups = parse_interrupts(event)
+        assert len(groups) == 1
+        assert groups[0].interrupt_id == "batch-1"
+        a1, a2 = groups[0].actions
+        assert a1.agent_name == "coder"
+        assert a1.description == ""
+        assert a1.allowed_decisions == ("approve", "reject")
+        assert a2.agent_name is None
+        assert a2.description == "Deletes file"
+
+    def test_parallel_interrupts_preserve_distinct_ids(self) -> None:
+        event = {
+            "type": "interrupt",
+            "interrupts": [
+                SimpleNamespace(id="id-1", value={"action_requests": [{"name": "execute", "args": {"command": "a"}}]}),
+                SimpleNamespace(
+                    id="id-2",
+                    value={"action_requests": [{"name": "write_file", "args": {"file_path": "/b"}}]},
+                ),
+            ],
+        }
+        groups = parse_interrupts(event)
+        assert [g.interrupt_id for g in groups] == ["id-1", "id-2"]
+        assert groups[0].actions[0].name == "execute"
+        assert groups[1].actions[0].name == "write_file"
+
+    def test_custom_payload_none_and_empty_action_requests(self) -> None:
+        event = {
+            "type": "interrupt",
+            "interrupts": [
+                SimpleNamespace(id="c-1", value={"question": "Proceed?"}),
+                SimpleNamespace(id="c-none", value=None),
+                SimpleNamespace(id="act-empty", value={"action_requests": []}),
+            ],
+        }
+        groups = parse_interrupts(event)
+        assert groups == [
+            InterruptGroup(interrupt_id="c-1", actions=(), custom_payload={"question": "Proceed?"}, is_custom=True),
+            InterruptGroup(interrupt_id="c-none", actions=(), custom_payload=None, is_custom=True),
+            InterruptGroup(interrupt_id="act-empty", actions=(), custom_payload=None, is_custom=False),
+        ]
+        assert build_resume_payload(groups, ["yes", "ack", []]) == {
+            "c-1": "yes",
+            "c-none": "ack",
+            "act-empty": {"decisions": []},
+        }
+        assert parse_interrupts({"type": "interrupt", "interrupts": []}) == []
+
+    def test_description_brackets_not_misparsed_as_agent_name(self) -> None:
+        event = {
+            "type": "interrupt",
+            "interrupts": [
+                SimpleNamespace(
+                    id="desc-1",
+                    value={
+                        "action_requests": [
+                            {"name": "execute", "args": {}, "description": "[WARNING] Destructive [prod]"},
+                            {"name": "execute", "args": {}, "description": "[optional note]"},
+                            {"name": "execute", "args": {}, "description": "[bad[nested]]"},
+                            {"name": "execute", "args": {}, "description": "[worker-1]"},
+                        ]
+                    },
+                )
+            ],
+        }
+        a1, a2, a3, a4 = parse_interrupts(event)[0].actions
+        assert a1.agent_name is None
+        assert a1.description == "[WARNING] Destructive [prod]"
+        assert a2.agent_name is None
+        assert a2.description == "[optional note]"
+        assert a3.agent_name is None
+        assert a3.description == "[bad[nested]]"
+        assert a4.agent_name == "worker-1"
+        assert a4.description == ""
+
+    def test_positional_review_configs_dedup_and_null_args(self) -> None:
+        event = {
+            "type": "interrupt",
+            "interrupts": [
+                SimpleNamespace(
+                    id="pos-1",
+                    value={
+                        "action_requests": [
+                            {"name": "execute", "args": None},
+                            {"name": "execute", "args": {"command": "ls"}},
+                            {"name": "ask_user", "args": {"question": "Hi?"}},
+                        ],
+                        "review_configs": [
+                            {"action_name": "execute", "allowed_decisions": ["approve", "reject"]},
+                            {"action_name": "execute", "allowed_decisions": ["approve", "edit", "reject"]},
+                            {"action_name": "ask_user", "allowed_decisions": ["respond", "respond"]},
+                        ],
+                    },
+                )
+            ],
+        }
+        a1, a2, a3 = parse_interrupts(event)[0].actions
+        assert a1.args == {}
+        assert a1.allowed_decisions == ("approve", "reject")
+        assert a2.allowed_decisions == ("approve", "edit", "reject")
+        assert a3.allowed_decisions == ("respond",)
 
 
-class TestBuildApprovalDecisions(unittest.TestCase):
-    """Tests for build_approval_decisions helper."""
+class TestBuildDecisionAndResumePayload(unittest.TestCase):
+    """Tests for build_decision and build_resume_payload helpers."""
 
     def setUp(self) -> None:
-        self.requests = [{"name": "execute", "args": {"command": "ls"}}]
+        self.action = PendingAction(
+            name="execute",
+            args={"command": "ls"},
+            allowed_decisions=("approve", "edit", "reject"),
+        )
 
-    def test_approve(self) -> None:
-        decisions = build_approval_decisions(self.requests, "approve")
-        assert decisions == [{"type": "approve"}]
+    def test_approve_and_allow(self) -> None:
+        assert build_decision(self.action, "approve") == {"type": "approve"}
+        assert build_decision(self.action, "allow") == {"type": "approve"}
 
-    def test_allow(self) -> None:
-        runtime: Any = SimpleNamespace(auto_approved_tools=set())
-        decisions = build_approval_decisions(self.requests, "allow", runtime=runtime)
-        assert decisions == [{"type": "approve"}]
-        assert "execute" in runtime.auto_approved_tools
+    def test_reject_without_and_with_reason(self) -> None:
+        assert build_decision(self.action, "reject") == {"type": "reject"}
+        assert build_decision(self.action, "reject", reason="   ") == {"type": "reject"}
+        assert build_decision(self.action, "reject", reason="  Do not run  ") == {
+            "type": "reject",
+            "message": "Do not run",
+        }
 
-    def test_reject_default_message(self) -> None:
-        decisions = build_approval_decisions(self.requests, "reject")
-        assert len(decisions) == 1
-        assert decisions[0]["type"] == "reject"
-        assert "execute" in decisions[0]["message"]
+    def test_edit_validation(self) -> None:
+        decision = build_decision(self.action, "edit", edited_args={"command": "pwd"})
+        assert decision == {"type": "edit", "edited_action": {"name": "execute", "args": {"command": "pwd"}}}
+        with pytest.raises(ValueError, match="edited_args"):
+            build_decision(self.action, "edit")
+        non_dict_args: Any = ["not", "a", "dict"]
+        with pytest.raises(ValueError, match="edited_args"):
+            build_decision(self.action, "edit", edited_args=non_dict_args)
 
-    def test_unknown_action_raises(self) -> None:
-        with pytest.raises(ValueError):
-            build_approval_decisions(self.requests, "unknown")
+    def test_respond_and_empty_validation(self) -> None:
+        ask_action = PendingAction(name="ask_user", args={"question": "Env?"}, allowed_decisions=("respond",))
+        assert build_decision(ask_action, "respond", response_text="  staging  ") == {
+            "type": "respond",
+            "message": "staging",
+        }
+        with pytest.raises(ValueError, match="response_text"):
+            build_decision(ask_action, "respond", response_text="")
+        with pytest.raises(ValueError, match="response_text"):
+            build_decision(ask_action, "respond", response_text="   ")
+
+    def test_disallowed_and_unknown_decisions_raise(self) -> None:
+        restricted = PendingAction(name="delete", args={}, allowed_decisions=("approve", "reject"))
+        with pytest.raises(ValueError, match="not allowed"):
+            build_decision(restricted, "edit", edited_args={})
+        with pytest.raises(ValueError, match="not allowed"):
+            build_decision(restricted, "respond", response_text="hi")
+
+        respond_only = PendingAction(name="ask_user", args={}, allowed_decisions=("respond",))
+        for disallowed in ("approve", "allow", "reject"):
+            with pytest.raises(ValueError, match="not allowed"):
+                build_decision(respond_only, disallowed)
+
+        with pytest.raises(ValueError, match="Unknown action"):
+            build_decision(self.action, "unknown")
+
+    def test_build_resume_payload(self) -> None:
+        g1 = InterruptGroup(interrupt_id="i-1", actions=(self.action,))
+        g2 = InterruptGroup(interrupt_id="i-2", custom_payload="Confirm?", is_custom=True)
+        g3 = InterruptGroup(interrupt_id="i-3", custom_payload=None, is_custom=True)
+        payload = build_resume_payload([g1, g2, g3], [[{"type": "approve"}], "yes", "ack"])
+        assert payload == {
+            "i-1": {"decisions": [{"type": "approve"}]},
+            "i-2": "yes",
+            "i-3": "ack",
+        }

@@ -268,6 +268,13 @@ ToolOutputMessage {
     background: transparent;
 }
 
+ApprovalOutcomeMessage {
+    margin: 0 0 0 2;
+    padding: 0;
+    height: auto;
+    background: transparent;
+}
+
 /* ── System Messages ───────────────────────────────────────────────────── */
 .system-message {
     margin: 1 0 1 2;
@@ -277,73 +284,140 @@ ToolOutputMessage {
     background: transparent;
 }
 
-/* ── Tool Approval Card ────────────────────────────────────────────────── */
-ToolApprovalWidget {
+/* ── Docked Approval Panel ─────────────────────────────────────────────── */
+ApprovalPanel, #approval-panel {
+    display: none;
+    height: auto;
+    max-height: 60%;
     background: #161b22;
     border: round #d29922;
-    margin: 1 2;
-    padding: 1 2;
-    height: auto;
+    margin: 0 2 1 2;
+    padding: 0 1;
     layout: vertical;
+    overflow-y: auto;
+    scrollbar-size: 1 1;
+    scrollbar-color: #30363d;
+    scrollbar-color-active: #38bdf8;
+    scrollbar-color-hover: #58a6ff;
+}
+
+ApprovalPanel.question-mode, #approval-panel.question-mode {
+    border: round #38bdf8;
 }
 
 .approval-title {
     color: #d29922;
     text-style: bold;
-    margin-bottom: 1;
+    height: auto;
+    margin: 0;
     padding: 0;
+}
+
+ApprovalPanel.question-mode .approval-title {
+    color: #38bdf8;
 }
 
 .approval-details {
+    height: auto;
+    max-height: 4;
     color: #e6edf3;
-    margin-bottom: 1;
+    background: transparent;
+    margin: 0;
+    padding: 0 1;
+    overflow-y: auto;
+    scrollbar-size: 1 1;
+    scrollbar-color: #30363d;
+    scrollbar-color-active: #38bdf8;
+    scrollbar-color-hover: #58a6ff;
+}
+
+#approval-details {
+    height: auto;
+    color: #e6edf3;
+    background: transparent;
     padding: 0;
 }
 
-.approval-buttons {
+#approval-options {
+    background: transparent;
+    border: none;
+    height: auto;
+    max-height: 7;
+    color: #e6edf3;
+    padding: 0;
+    margin: 0;
+    scrollbar-size: 1 1;
+    scrollbar-color: #30363d;
+}
+
+#approval-options:focus {
+    border: none;
+}
+
+#approval-options > .option-list--option-highlighted {
+    background: #264f78;
+    color: #e6edf3;
+    text-style: bold;
+}
+
+#approval-options > .option-list--option-hover {
+    background: rgba(56, 189, 248, 0.12);
+}
+
+.approval-input {
+    display: none;
+    background: #0d1117;
+    border: solid #30363d;
+    color: #e6edf3;
     height: 3;
+    margin: 0;
+}
+
+.approval-input:focus {
+    border: solid #38bdf8;
+}
+
+.approval-editor {
+    display: none;
+    background: #0d1117;
+    border: solid #30363d;
+    color: #e6edf3;
+    height: 5;
+    margin: 0;
+}
+
+.approval-editor:focus {
+    border: solid #38bdf8;
+}
+
+.approval-error {
+    display: none;
+    height: auto;
+    color: #f87171;
+    margin: 0;
+    padding: 0 1;
+}
+
+.approval-editor-bar {
+    display: none;
+    height: auto;
     align: left middle;
+    margin-top: 1;
     padding: 0;
 }
 
-.approval-btn {
+.approval-editor-btn {
     margin-right: 1;
-    min-width: 15;
+    min-width: 12;
     height: 1;
     border: none;
 }
 
-.approval-btn:focus {
-    text-style: bold;
-}
-
-#approve-btn:focus {
-    background: #34d399 !important;
-    color: #0d1117 !important;
-    text-style: bold;
-}
-
-#reject-btn:focus {
-    background: #f87171 !important;
-    color: #0d1117 !important;
-    text-style: bold;
-}
-
-#allow-btn:focus {
-    background: #38bdf8 !important;
-    color: #0d1117 !important;
-    text-style: bold;
-}
-
-#cancel-btn:focus {
-    background: #8b949e !important;
-    color: #0d1117 !important;
-    text-style: bold;
-}
-
-.approval-status {
-    margin-top: 1;
-    padding: 0;
+.approval-hint {
+    height: 1;
+    content-align: left middle;
+    color: #8b949e;
+    padding: 0 1;
 }
 
 

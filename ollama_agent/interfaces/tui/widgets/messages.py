@@ -155,6 +155,32 @@ class AgentResponse(Container):
             )
         )
 
+    def add_approval_outcome(self, summary: str, *, variant: str = "info") -> None:
+        self._reset_active_stream()
+        self.mount(ApprovalOutcomeMessage(summary, variant=variant))
+
+
+_OUTCOME_STYLES: dict[str, tuple[str, str]] = {
+    "approved": ("#34d399", "✓"),
+    "edited": ("#fbbf24", "✎"),
+    "rejected": ("#f87171", "✗"),
+    "allowed": ("#38bdf8", "✓"),
+    "answered": ("#38bdf8", "💬"),
+    "cancelled": ("#f87171", "✗"),
+    "info": ("#8b949e", "•"),
+}
+
+
+class ApprovalOutcomeMessage(Static):
+    """One-line record of a human-in-the-loop approval decision."""
+
+    def __init__(self, summary: str, *, variant: str = "info", **kwargs: Any) -> None:
+        color, icon = _OUTCOME_STYLES.get(variant, _OUTCOME_STYLES["info"])
+        super().__init__(
+            f"  [bold {color}]{icon}[/bold {color}] [{color}]{escape(summary)}[/{color}]",
+            **kwargs,
+        )
+
 
 class ToolCallMessage(Static):
     """One-line tool invocation event."""

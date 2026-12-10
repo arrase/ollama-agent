@@ -76,7 +76,7 @@ class TestIsImmediateCommand(unittest.TestCase):
         assert ("/quit", "*") in IMMEDIATE_COMMANDS
         assert ("/queue", "*") in IMMEDIATE_COMMANDS
         assert ("/yolo", "*") in IMMEDIATE_COMMANDS
-        assert ("/stealth", "*") in IMMEDIATE_COMMANDS
+        assert ("/stealth", "*") not in IMMEDIATE_COMMANDS
         assert ("/model", "list") in IMMEDIATE_COMMANDS
         assert ("/effort", "") in IMMEDIATE_COMMANDS
         assert ("/context", "") in IMMEDIATE_COMMANDS
@@ -95,9 +95,6 @@ class TestIsImmediateCommand(unittest.TestCase):
             "/yolo",
             "/yolo on",
             "/yolo off",
-            "/stealth",
-            "/stealth on",
-            "/stealth off",
             "/model",
             "/model list",
             "/effort",
@@ -156,6 +153,9 @@ class TestIsImmediateCommand(unittest.TestCase):
             "/rag add /path/to/doc.pdf",
             "/rag add /path/to/docs --dir",
             "/mcp reload",
+            "/stealth",
+            "/stealth on",
+            "/stealth off",
         ]
         for cmd in stateful_samples:
             with self.subTest(cmd=cmd):
@@ -604,13 +604,15 @@ class TestToolApprovalModalAndQueue(unittest.IsolatedAsyncioTestCase):
                 _ = pinned_skills
                 processed_calls.append(prompt)
 
+            resume_map = {"intr-1": {"decisions": [{"type": "approve"}]}}
             with patch("ollama_agent.interfaces.tui.app.stream_agent_events", side_effect=fake_stream_events):
-                await app._handle_approval_decision([{"type": "approve"}], chat_scroll, agent_msg)
+                await app._handle_approval_decision(resume_map, chat_scroll, agent_msg)
                 await pilot.pause()
 
             assert not app._is_approval_pending
             assert len(processed_calls) == 2
             assert isinstance(processed_calls[0], Command)
+            assert processed_calls[0].resume == resume_map
             assert processed_calls[1] == "Subsequent queued prompt"
             assert len(app._prompt_queue) == 0
 

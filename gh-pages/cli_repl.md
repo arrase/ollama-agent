@@ -35,7 +35,7 @@ Whether you are iteratively designing a complex software architecture or running
 ```mermaid
 flowchart TD
     Start([Your Task]) --> Q1{Need iterative dialog<br/>or visual tool approvals?}
-    Q1 -- Yes --> REPL["Interactive REPL (`ollama-agent`)<br/>• Multi-turn conversational memory<br/>• Live token gauge & thinking blocks<br/>• Inline approval cards & prompt queue"]
+    Q1 -- Yes --> REPL["Interactive REPL (`ollama-agent`)<br/>• Multi-turn conversational memory<br/>• Live token gauge & thinking blocks<br/>• Docked approval panel & prompt queue"]
     Q1 -- No --> Q2{Scripting, piping, or<br/>batch automation?}
     Q2 -- Yes --> CLI["Non-Interactive CLI (`ollama-agent -p ...`)<br/>• Single-shot prompt execution<br/>• Standard Unix pipes & redirects<br/>• YOLO mode for zero-intervention automation"]
     Q2 -- No --> Sub["CLI Subcommands<br/>• `ollama-agent task run ...`<br/>• `ollama-agent rag add ...`<br/>• `ollama-agent session export ...`"]
@@ -46,7 +46,7 @@ flowchart TD
 | **Primary Use Case** | Deep exploration, pair programming, debugging | Scripts, cron jobs, git hooks, one-off questions |
 | **Session Memory** | Stateful multi-turn history saved to SQLite | Ephemeral single-turn (exits immediately on finish) |
 | **User Interface** | Full TUI with syntax highlighting, modals, & status bar | Standard terminal output (`stdout`), pipe-friendly |
-| **Tool Approvals** | Interactive keyboard confirmation cards | Interactive prompt (or bypassed with `-y` / `--yolo`) |
+| **Tool Approvals** | Docked bottom approval panel (`y`/`e`/`n`/`r`/`d`/`a`/`c`) | Interactive CLI prompts (aborts in non-TTY unless `-y` / `--yolo`) |
 | **Prompt Queuing** | Submit follow-up prompts while streaming | Not applicable |
 | **Tab Completion** | 3-level completion for commands, models, files | Bash / Zsh shell autocompletion |
 
@@ -81,10 +81,11 @@ The interactive workspace is organized into four core visual areas:
 3. **Thinking Containers**:
    - When using reasoning models (such as DeepSeek-R1, Qwen 2.5/3, or Gemma 4), internal chain-of-thought traces are neatly contained in expandable containers so you can inspect the model's inner reasoning without cluttering your chat stream.
 
-4. **Input Container & Status Bar**:
+4. **Docked Approval Panel & Input Container**:
+   - When a sensitive tool or clarifying question requires input, a **docked bottom approval panel** appears directly above the input box and stays fixed while you scroll through chat history.
    - Multi-line input area that expands dynamically up to 8 lines.
    - Live queue counter (`⏳ N queued`) when background prompts are pending.
-   - Status hints showing keybindings and current activity.
+   - Status bar showing context-aware keybindings and current activity.
 
 ---
 
@@ -168,7 +169,7 @@ mentions:
 
 ### Non-Blocking Prompt Queue
 
-Unlike traditional CLI tools that lock the terminal while the model is responding, Ollama Agent features an **asynchronous FIFO prompt queue**. You can continue typing prompts or running slash commands even while a response is actively streaming or while an approval card is pending!
+Unlike traditional CLI tools that lock the terminal while the model is responding, Ollama Agent features an **asynchronous FIFO prompt queue**. You can continue typing prompts or running slash commands even while a response is actively streaming or while the approval panel is open!
 
 ```mermaid
 sequenceDiagram
@@ -191,8 +192,8 @@ sequenceDiagram
     Agent->>REPL: Begin streaming Response B
 ```
 
-* **Immediate Commands**: Fast inspection commands (such as `/model list`, `/effort`, `/context`, `/params list`, `/session list`, `/queue`, `/yolo`, and `/stealth`) execute immediately in the viewport without waiting for active generation to finish.
-* **Queued Prompts**: Normal chat prompts, parameter changes (`/model set`, `/context set`), and task executions are placed in the FIFO queue.
+* **Immediate Commands**: Fast inspection commands (such as `/model list`, `/effort`, `/context`, `/params list`, `/session list`, `/queue`, and `/yolo`) execute immediately in the viewport without waiting for active generation to finish.
+* **Queued Prompts**: Normal chat prompts, state-reloading commands (`/model set`, `/context set`, `/stealth`), and task executions are placed in the FIFO queue so they run cleanly after active generation or approval finishes.
 * **Queue Panel**: When items are waiting, a persistent queue card appears above the input box showing pending prompt positions and snippets.
 * **Queue Management**:
   - `/queue`: Display all queued prompts and their numerical positions.
@@ -202,29 +203,58 @@ sequenceDiagram
 
 ---
 
-### Tool Approvals (Human-in-the-Loop) & YOLO Mode
+### Tool Approvals (Human-in-the-Loop), Clarifying Questions & YOLO Mode
 
-When the agent decides to execute a potentially destructive system action—such as executing a bash command or writing to a file—an interactive **Action Approval** modal pauses execution and requests your consent:
+When the agent (or a subagent) requests a sensitive tool—the built-in **`execute`**, **`write_file`**, **`edit_file`**, and **`delete`** tools, external **MCP tools**, or any tool/path configured under [`hitl`](configuration.md#human-in-the-loop-hitl-approval-policies)—execution pauses and opens the **docked Action Approval panel** anchored above the input box:
 
 ```text
-╭─ ⚠ Action Approval Required ────────────────────────────────────────────────╮
-│ Tool: execute                                                               │
-│ Arguments: {'command': 'pytest tests/test_api.py'}                          │
+╭─ ⚠ Action Approval · execute ───────────────────────────────────────────────╮
+│ $ pytest tests/test_api.py                                                  │
+│                                                                             │
+│ 1. Approve (y)                                                              │
+│ 2. Edit arguments (e)                                                       │
+│ 3. Reject (n)                                                               │
+│ 4. Reject with reason (r)                                                   │
+│ 5. Allow 'execute' for session (a)                                          │
+│ 6. Cancel (c)                                                               │
 ╰─────────────────────────────────────────────────────────────────────────────╯
- [ Approve (y) ]    [ Reject (n) ]    [ Allow Session (a) ]    [ Cancel (c) ]
 ```
 
-#### Keyboard-First Approval Controls
+Because the panel is docked outside the chat viewport, it **stays visible while you scroll** through earlier messages and diffs to verify context. Once you make a decision, the panel closes (or advances to the next pending action) and records a compact **1-line outcome summary** in the chat transcript (for example, `✓ execute — Approved`, `✎ write_file — Edited`, or `✗ delete — Rejected: keep fixture`).
 
-* <kbd>y</kbd> (**Approve**): Execute this specific tool call.
-* <kbd>n</kbd> (**Reject**): Reject execution. You can provide optional feedback to the agent so it can revise its approach.
-* <kbd>a</kbd> (**Allow Session**): Approve this call and allow all subsequent calls for this specific tool for the rest of the active session.
-* <kbd>c</kbd> or <kbd>Esc</kbd> (**Cancel**): Abort the tool call and return focus to the prompt input.
-* <kbd>Tab</kbd> / Arrow keys: Cycle between buttons.
-* <kbd>Enter</kbd> / <kbd>Space</kbd>: Trigger the currently focused button (defaults to `Approve`).
+#### Unified Keyboard Controls (TUI & CLI)
+
+Both the docked TUI panel and interactive CLI prompts share the exact same single-key shortcuts:
+
+* <kbd>y</kbd> (**Approve**): Execute this tool call once.
+* <kbd>e</kbd> (**Edit arguments**): Modify arguments before running—opens a single-line command editor for `execute`, or a JSON argument editor for other tools (`Ctrl+S` or **Save & Run** to submit, `Esc` or **Back** to return to the menu in TUI).
+* <kbd>n</kbd> (**Reject**): Reject execution immediately with no follow-up prompt.
+* <kbd>r</kbd> (**Reject with reason**): Reject execution and enter a rationale sent back to the model so it can revise its approach.
+* <kbd>d</kbd> (**Respond directly**): Shown when a tool's configured `allowed_decisions` mixes `respond` with other decisions; sends a direct text reply back to the model instead of running the tool (`Esc` returns to the menu in TUI).
+* <kbd>a</kbd> (**Allow for session**): Approve this call and auto-approve subsequent calls to the same tool for the remainder of the current session.
+* <kbd>c</kbd> or <kbd>Esc</kbd> (**Cancel**): Abort the active approval batch and return focus to the prompt input (`c` in CLI).
+
+In the TUI vertical menu, you can also select actions with number keys (<kbd>1</kbd>–<kbd>7</kbd>), navigate with <kbd>↑</kbd>/<kbd>↓</kbd> or <kbd>j</kbd>/<kbd>k</kbd> and press <kbd>Enter</kbd>, or click an option directly. Only options permitted by the tool's configured `allowed_decisions` are displayed.
+
+#### Batched Tool Calls & Parallel Subagent Interrupts
+
+If the agent emits multiple sensitive tool calls in a single turn—or multiple parallel subagents pause for approval concurrently—each pending action is reviewed **one by one** with a progress indicator (`(1/N)`) and, for subagent calls, a purple `[<agent_name>]` badge in the header. Every action in the batch can independently be approved, edited, rejected, or allowed for the session before execution resumes.
 
 !!! note "Unblocked Queue During Approvals"
-    Your prompt input remains fully responsive while an approval card is visible. You can queue follow-up prompts or inspect configurations while deciding whether to approve an action.
+    Your prompt input remains responsive while the approval panel is open. You can queue follow-up prompts or run immediate inspection commands while deciding how to handle pending actions.
+
+#### Interactive Clarifying Questions (`ask_user`)
+
+When blocked by genuine ambiguity or missing requirements, the agent (or a subagent) can invoke the built-in `ask_user` tool (`respond` decision):
+
+* **Interactive TUI & CLI**: Displays a blue `💬 Agent Question` prompt in the docked panel (or an `Answer:` prompt in interactive CLI). Type your answer and press <kbd>Enter</kbd> to resume, or <kbd>Esc</kbd> to cancel. Your reply is logged as a 1-line summary in the transcript.
+* **YOLO Mode**: `ask_user` **never pauses YOLO runs**—instead, it immediately returns an autonomous fallback telling the agent to proceed using reasonable defaults and note its assumptions in the final response.
+* **Non-Interactive (Non-TTY) Runs**: When `stdin` is not a TTY (such as pipes, scripts, or CI jobs), `ask_user` is omitted from the toolset and system prompt altogether so headless executions never stall on questions.
+
+#### Session Hygiene & Pending Interrupt Restoration
+
+* **Session-scoped auto-approvals reset cleanly**: Any tool granted via <kbd>a</kbd> (**Allow for session**) applies only to the active session. Running `/new`, `/clear`, `/session new`, `/session resume <id>`, or `/session switch <id>` clears all session auto-approvals so permissions never leak across conversations.
+* **Resuming interrupted sessions**: If you switch back to a session that was paused waiting on a tool approval or an `ask_user` question (including inside a subagent), `/session resume <id>` automatically restores the pending interrupts and re-opens the docked approval panel so you can continue right where you left off.
 
 #### YOLO Mode (`-y` / `/yolo on`)
 
@@ -235,9 +265,11 @@ For trusted automated tasks where you do not want confirmation pauses, enable **
 
 When YOLO mode is active:
 
-1. All tool approval prompts are automatically bypassed.
+1. All tool approvals, configured path interrupts (`hitl.interrupt_read_paths` / `hitl.interrupt_write_paths`), and `ask_user` pauses are bypassed automatically (filesystem sandboxing, read-only `deny` protections, and execution timeouts remain enforced).
 2. The header displays a bright red `YOLO: ON` badge.
 3. The prompt chevron (`❯ `) and input border turn **red** as a prominent visual safety warning.
+
+For fine-grained automation without full YOLO mode—such as whitelisting safe shell prefixes (`hitl.safe_commands`) or disabling prompts for specific read-only MCP tools (`hitl.tools`)—see [HITL Approval Policies](configuration.md#human-in-the-loop-hitl-approval-policies).
 
 #### Stealth Mode (`-s` / `/stealth on`)
 
@@ -268,8 +300,8 @@ Slash commands provide complete control over model parameters, persistent sessio
 | Command | Subcommands / Syntax | Description |
 | :--- | :--- | :--- |
 | `/help` | `/help` | Display interactive command help and keyboard shortcut tips (or press <kbd>Tab</kbd> on `/`). |
-| `/clear` | `/clear` | Clear the chat screen and start a fresh session (alias for `/new`). |
-| `/new` | `/new` | Start a fresh session with clean context and clear the screen. |
+| `/clear` | `/clear` | Clear the chat screen, reset session auto-approvals, and start a fresh session (alias for `/new`). |
+| `/new` | `/new` | Start a fresh session with clean context, reset session auto-approvals, and clear the screen. |
 | `/exit` | `/exit` *(alias: `/quit`)* | Exit Ollama Agent cleanly. |
 
 ### Model & Sampling Parameters
@@ -288,8 +320,8 @@ Slash commands provide complete control over model parameters, persistent sessio
 | Command | Subcommands / Syntax | Description |
 | :--- | :--- | :--- |
 | `/session list` | `/session list` | List past conversation sessions with IDs, timestamps, and turn counts. |
-| `/session switch` | `/session switch <id>` *(alias: `/session resume`)* | Switch to and resume a previous conversation thread. |
-| `/session new` | `/session new` | Start a brand new conversation session. |
+| `/session switch` | `/session switch <id>` *(alias: `/session resume`)* | Switch to and resume a previous conversation thread, resetting session auto-approvals and restoring any pending HITL interrupts. |
+| `/session new` | `/session new` | Start a brand new conversation session and reset session auto-approvals. |
 | `/session search` | `/session search <query>` | Search conversation history across all sessions for keywords. |
 | `/session export` | `/session export [output_path.md]` | Export the active conversation into a formatted Markdown document. |
 | `/session delete` | `/session delete <id>` | Remove a session from local SQLite history. |
@@ -382,6 +414,10 @@ Run a targeted security review across an entire folder:
 ```bash
 ollama-agent -p "Review the code in @src/auth/ for common security flaws like timing attacks or SQL injection."
 ```
+
+!!! note "Approvals & Clarifying Questions in CLI Mode"
+    * **Interactive terminal (TTY)**: Sensitive tool calls prompt directly in the console using the same `y`/`e`/`n`/`r`/`d`/`a`/`c` shortcuts as the TUI, and `ask_user` prompts inline for an answer.
+    * **Piped / headless (non-TTY)**: `ask_user` is automatically omitted, and any sensitive tool interrupt prints the action details and exits non-zero unless you pass `-y` / `--yolo` (or allow the tool/command in `settings.yaml`).
 
 !!! warning "Combining Subcommands with `-p`"
     The `-p` / `--prompt` option is reserved for top-level non-interactive queries. It cannot be combined with subcommands such as `ollama-agent task` or `ollama-agent rag`.

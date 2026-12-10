@@ -88,6 +88,7 @@ class TestSessionCommands(unittest.IsolatedAsyncioTestCase):
         assert len(sid) == 8
         assert runtime.thread_id == sid
         assert runtime.last_context_tokens == 0
+        runtime.reset_session_approvals.assert_called_once()
 
     def test_get_available_sessions_empty_when_no_db(self) -> None:
         sessions = get_available_sessions(self.db_path)

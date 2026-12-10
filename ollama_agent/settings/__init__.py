@@ -1,6 +1,7 @@
 """Settings package for application configuration."""
 
 from .config import (
+    HITLSettings,
     ModelSettings,
     RAGSettings,
     Settings,
@@ -37,6 +38,7 @@ __all__ = [
     "SKILLS_DIR",
     "TASKS_DIR",
     # Settings
+    "HITLSettings",
     "ModelSettings",
     "RAGSettings",
     "Settings",

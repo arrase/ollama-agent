@@ -91,10 +91,11 @@ class TestStealthMode(unittest.IsolatedAsyncioTestCase):
             mock_reload.assert_not_awaited()
             assert "Usage: /stealth [on|off]" in out.getvalue()
 
-    def test_immediate_command_and_autocomplete(self) -> None:
-        assert _is_immediate_command("/stealth")
-        assert _is_immediate_command("/stealth on")
-        assert _is_immediate_command("/stealth off")
+    def test_queued_command_and_autocomplete(self) -> None:
+        # /stealth swaps the checkpointer and reloads the graph, so it must be queued rather than immediate.
+        assert not _is_immediate_command("/stealth")
+        assert not _is_immediate_command("/stealth on")
+        assert not _is_immediate_command("/stealth off")
 
         root_cmds = [cmd for cmd, _ in slash_completions("/stealth", MagicMock(), ())]
         assert "/stealth" in root_cmds

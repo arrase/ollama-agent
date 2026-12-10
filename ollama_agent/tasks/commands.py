@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -138,7 +139,12 @@ async def run_task(
             effort=escape(model_settings.reasoning_effort),
         )
     )
-    runtime = AgentRuntime(settings=ctx.settings, yolo_mode=yolo, stealth_mode=stealth)
+    runtime = AgentRuntime(
+        settings=ctx.settings,
+        yolo_mode=yolo,
+        stealth_mode=stealth,
+        interactive=sys.stdin.isatty(),
+    )
     rag_manager: RAGManager | None = None
     try:
         async with runtime:

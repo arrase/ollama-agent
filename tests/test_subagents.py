@@ -8,7 +8,8 @@ import jinja2
 import pytest
 from rich.console import Console
 
-from ollama_agent.agent.builtin_tools import BUILTIN_TOOLS, rag_search, set_rag_manager
+from ollama_agent.agent.builtin_tools import BUILTIN_TOOLS, ask_user, rag_search, set_rag_manager
+from ollama_agent.agent.hitl import DEFAULT_ALLOWED_DECISIONS
 from ollama_agent.agent.middleware import stream_tool_events_mw
 from ollama_agent.agent.subagents import build_subagents
 from ollama_agent.interfaces.commands.models import list_subagents
@@ -140,7 +141,7 @@ class TestSubAgents(unittest.IsolatedAsyncioTestCase):
             specs = await build_subagents(sa_list, model_settings=ms, should_interrupt_tool=lambda _: True)
             assert len(specs) == 1
             assert "tools" in specs[0]
-            assert specs[0]["tools"] == [*BUILTIN_TOOLS, mock_tool]
+            assert specs[0]["tools"] == [*BUILTIN_TOOLS, ask_user, mock_tool]
             assert specs[0]["middleware"] == [stream_tool_events_mw]
             mock_mcp.assert_awaited_once_with("mcp_agent", sa_list[0].mcp_servers)
 
@@ -150,7 +151,11 @@ class TestSubAgents(unittest.IsolatedAsyncioTestCase):
             assert "execute" in interrupt_on
             assert "write_file" in interrupt_on
             assert "edit_file" in interrupt_on
-            assert interrupt_on["git_status"]["allowed_decisions"] == ["approve", "reject"]
+            assert "delete" in interrupt_on
+            assert "ask_user" in interrupt_on
+            assert interrupt_on["git_status"]["allowed_decisions"] == list(DEFAULT_ALLOWED_DECISIONS)
+            assert interrupt_on["delete"]["allowed_decisions"] == list(DEFAULT_ALLOWED_DECISIONS)
+            assert interrupt_on["ask_user"]["allowed_decisions"] == ["respond"]
             assert callable(interrupt_on["git_status"]["when"])
             assert interrupt_on["git_status"]["when"](MagicMock())
 
@@ -198,11 +203,121 @@ class TestSubAgents(unittest.IsolatedAsyncioTestCase):
         with patch("ollama_agent.agent.subagents.create_ollama_chat_model", AsyncMock(return_value=mock_model)):
             specs = await build_subagents(sa_list, model_settings=ms, should_interrupt_tool=lambda _: True)
             assert len(specs) == 1
-            assert specs[0]["tools"] == list(BUILTIN_TOOLS)
+            assert specs[0]["tools"] == [*BUILTIN_TOOLS, ask_user]
             assert "interrupt_on" in specs[0]
             assert "execute" in specs[0]["interrupt_on"]
             assert "write_file" in specs[0]["interrupt_on"]
             assert "edit_file" in specs[0]["interrupt_on"]
+            assert "delete" in specs[0]["interrupt_on"]
+            assert "ask_user" in specs[0]["interrupt_on"]
+
+    async def test_build_subagents_interactive_flag_controls_ask_user(self) -> None:
+        ms = ModelSettings(name="gemma4:26b")
+        sa_list = [
+            SubAgentSettings(
+                name="worker",
+                description="Worker agent",
+                system_prompt="Work.",
+            )
+        ]
+        ask_policy = MagicMock(return_value=True)
+
+        with patch("ollama_agent.agent.subagents.create_ollama_chat_model", AsyncMock(return_value=MagicMock())):
+            interactive_specs = await build_subagents(
+                sa_list,
+                model_settings=ms,
+                should_interrupt_tool=lambda _: True,
+                should_interrupt_ask_user=ask_policy,
+                interactive=True,
+            )
+            assert ask_user in interactive_specs[0]["tools"]
+            assert interactive_specs[0]["interrupt_on"]["ask_user"]["allowed_decisions"] == ["respond"]
+            assert interactive_specs[0]["interrupt_on"]["ask_user"]["when"] is ask_policy
+
+            non_interactive_specs = await build_subagents(
+                sa_list,
+                model_settings=ms,
+                should_interrupt_tool=lambda _: True,
+                should_interrupt_ask_user=ask_policy,
+                interactive=False,
+            )
+            assert ask_user not in non_interactive_specs[0]["tools"]
+            assert "ask_user" not in non_interactive_specs[0]["interrupt_on"]
+
+    async def test_build_subagents_merges_hitl_tools_and_subagent_interrupt_on(self) -> None:
+        ms = ModelSettings(name="gemma4:26b")
+        sa_list = [
+            SubAgentSettings(
+                name="restricted",
+                description="Restricted agent",
+                system_prompt="Prompt.",
+                interrupt_on={
+                    "write_file": False,
+                    "execute": ["approve", "reject"],
+                    "read_file": True,
+                },
+            )
+        ]
+
+        with patch("ollama_agent.agent.subagents.create_ollama_chat_model", AsyncMock(return_value=MagicMock())):
+            specs = await build_subagents(
+                sa_list,
+                model_settings=ms,
+                should_interrupt_tool=lambda _: True,
+                hitl_tools={
+                    "edit_file": False,
+                    "execute": ["approve", "edit", "reject"],
+                    "delete": ["approve", "reject"],
+                },
+            )
+
+        interrupt_on = specs[0]["interrupt_on"]
+        assert "edit_file" not in interrupt_on
+        assert "write_file" not in interrupt_on
+        assert interrupt_on["execute"]["allowed_decisions"] == ["approve", "reject"]
+        assert interrupt_on["delete"]["allowed_decisions"] == ["approve", "reject"]
+        assert interrupt_on["read_file"]["allowed_decisions"] == list(DEFAULT_ALLOWED_DECISIONS)
+
+    async def test_build_subagents_ask_user_disabled_by_hitl_tools_or_subagent_override(self) -> None:
+        ms = ModelSettings(name="gemma4:26b")
+        plain = SubAgentSettings(name="worker", description="Worker", system_prompt="Work.")
+        disabled_sa = SubAgentSettings(
+            name="silent",
+            description="Silent worker",
+            system_prompt="Work silently.",
+            interrupt_on={"ask_user": False},
+        )
+        reenabled_sa = SubAgentSettings(
+            name="chatty",
+            description="Chatty worker",
+            system_prompt="Ask when unsure.",
+            interrupt_on={"ask_user": ["respond"]},
+        )
+
+        with patch("ollama_agent.agent.subagents.create_ollama_chat_model", AsyncMock(return_value=MagicMock())):
+            # 1. Global hitl.tools={"ask_user": False} removes ask_user from tools & interrupt_on
+            specs_global = await build_subagents(
+                [plain, reenabled_sa],
+                model_settings=ms,
+                should_interrupt_tool=lambda _: True,
+                hitl_tools={"ask_user": False},
+                interactive=True,
+            )
+            assert ask_user not in specs_global[0]["tools"]
+            assert "ask_user" not in specs_global[0]["interrupt_on"]
+            # Subagent-level override can re-enable ask_user even when globally disabled
+            assert ask_user in specs_global[1]["tools"]
+            assert specs_global[1]["interrupt_on"]["ask_user"]["allowed_decisions"] == ["respond"]
+
+            # 2. Subagent-level interrupt_on={"ask_user": False} removes ask_user from tools & interrupt_on
+            specs_sa = await build_subagents(
+                [disabled_sa],
+                model_settings=ms,
+                should_interrupt_tool=lambda _: True,
+                interactive=True,
+            )
+            assert ask_user not in specs_sa[0]["tools"]
+            assert "ask_user" not in specs_sa[0]["interrupt_on"]
 
     async def test_build_subagents_invalid_name_raises(self) -> None:
         ms = ModelSettings(name="gemma4:26b")

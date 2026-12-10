@@ -70,7 +70,7 @@ class _TUIStreamingRenderer(StreamingRenderer):
         self.widget.add_warning(event["content"])
         self._scroll()
 
-    async def handle_interrupt(self, event: dict[str, Any], _runtime: AgentRuntime) -> list[dict[str, Any]] | None:
+    async def handle_interrupt(self, event: dict[str, Any], _runtime: AgentRuntime) -> dict[str, Any] | None:
         self.last_interrupt = event
         return None
 

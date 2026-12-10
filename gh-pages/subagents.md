@@ -115,10 +115,12 @@ All subagents—both the built-in `general-purpose` subagent and custom subagent
 * **Long-Term Memory & Guidelines (`LiveMemoryMiddleware`)**: Subagents automatically inherit the parent agent's **Long-Term Memory and Guidelines** via `LiveMemoryMiddleware` (`MEMORY.md` mounted at `/agent/MEMORY.md`, global `~/.ollama-agent/AGENTS.md`, and project `AGENTS.md`). Any memory updates or project conventions are immediately reflected inside delegated subagent turns.
 * **Agent Skills (`SKILL_ROOTS`)**: Subagents automatically inherit access to all built-in and custom [Agent Skills](skills.md) across `SKILL_ROOTS` (`/system_skills/` and `/skills/`, mapped to `~/.ollama-agent/skills/`).
 * **Conversation History Search (`search_past_conversations`)**: Subagents have built-in access to `search_past_conversations` to search past conversations by keyword or inspect full session transcripts via `session_id`.
-* **Filesystem & Terminal Tools (`FilesystemPermission`)**: Read files, write files, apply targeted diff edits, list directory trees, search via grep/glob, and run bash commands, governed by the same `FilesystemPermission` rules as the parent agent (enforcing read-only protection on `/system_skills/**` and read-write access on `/skills/**` and `/agent/**`).
+* **Filesystem & Terminal Tools (`FilesystemPermission`)**: Read files, write files, apply targeted diff edits, delete files (`delete`), list directory trees, search via grep/glob, and run bash commands, governed by the same `FilesystemPermission` rules as the parent agent (enforcing read-only protection on `/system_skills/**`, `/agent/AGENTS.md`, and `/project/**`, read-write access on `/skills/**`, `/tasks/**`, and `/agent/MEMORY.md`, plus any configured `hitl.interrupt_read_paths` / `hitl.interrupt_write_paths`).
+* **Interactive Clarifying Questions (`ask_user`)**: In interactive sessions, subagents inherit `ask_user` (`respond` decision) to ask clarifying questions when blocked (falling back autonomously in YOLO mode and omitted in non-TTY runs).
 * **Dedicated vs. Inherited MCP Tools**:
-    * If `mcp_servers` is specified for a subagent, the subagent gets exclusive access to those dedicated servers.
-    * If `mcp_servers` is omitted, the subagent inherits the primary agent's global tools configured in [mcp.json](mcp.md).
+    * Custom subagents declared in `settings.yaml` receive the built-in tools, the active RAG search tool (when a database is loaded), `ask_user` (in interactive sessions), and any dedicated servers listed in their own `mcp_servers` block—they do **not** inherit the primary agent's global MCP servers from [mcp.json](mcp.md).
+    * Only the built-in `general-purpose` subagent inherits the primary agent's global MCP tools configured in [mcp.json](mcp.md).
+* **Inherited HITL Guardrails**: Subagents automatically require approval for sensitive built-in tools (`execute`, `write_file`, `edit_file`, `delete`) and their attached MCP tools, inheriting `hitl.tools` and `hitl.safe_commands` from `settings.yaml` unless overridden via `interrupt_on`.
 
 ### 4. Real-Time UI Attribution
 
@@ -148,6 +150,12 @@ Even though a subagent's internal token stream and intermediate reasoning remain
 
 You can always see which specialist is working and which tools it is invoking in real time while keeping your primary chat free of intermediate reasoning noise.
 
+### 5. Subagent HITL Approvals & Parallel Interrupts
+
+When a subagent calls a sensitive tool (such as `execute`, `write_file`, `edit_file`, `delete`, or an MCP tool) or asks a clarifying question via `ask_user`, the interrupt surfaces cleanly in the docked TUI `ApprovalPanel` or CLI prompt with a `[<agent_name>]` badge so you always know which subagent is requesting the action.
+
+If the main agent delegates to multiple subagents in parallel—or a subagent queues a batch of sensitive tool calls—each pending action is reviewed **individually** with a `(step/total)` progress counter and its `[<agent_name>]` badge, supporting the full unified shortcut set (`y` approve, `e` edit arguments, `n` reject, `r` reject with reason, `d` respond directly when `respond` is included in mixed decisions, `a` allow for session, `c`/`Esc` cancel). Decisions are mapped back to their respective LangGraph interrupt IDs before execution resumes.
+
 ---
 
 ## Configuration Reference
@@ -164,6 +172,7 @@ Subagents are defined as a list under the `subagents:` block in `~/.ollama-agent
 | `model` | `string` | No | Custom Ollama model tag (e.g. `qwen2.5-coder:32b`). If omitted, inherits the `model.name` from your main settings. |
 | `context_window` | `integer` \| `string` | No | Token limit for this subagent's context window (e.g., `32768` or `"max"`). Inherits main settings if omitted or set to `0`. |
 | `mcp_servers` | `list` | No | List of dedicated MCP server definitions attached exclusively to this subagent. |
+| `interrupt_on` | `map[string, bool \| list[string]]` | No | Per-subagent HITL approval overrides merged on top of global `hitl.tools`. Set a tool to `false` to skip approval, `true` for default decisions (`approve`, `edit`, `reject`), or a non-empty list of allowed decisions (`approve`, `edit`, `reject`, `respond`). |
 
 ### Jinja2 Prompt Templating
 
@@ -196,6 +205,28 @@ When defining servers in `mcp_servers`:
 | `command` | `string` | **Yes** | Executable binary to spawn (e.g., `uvx`, `npx`, `python`). |
 | `args` | `list[string]` | No | Command-line arguments passed to the binary. |
 | `env` | `map[string, string]` | No | Environment variables with `${VAR}` dynamic variable expansion support. |
+
+### Per-Subagent HITL Overrides (`interrupt_on`)
+
+Each subagent can fine-tune which tools pause for human review without changing your global defaults. Entries in `interrupt_on` merge on top of `hitl.tools` (subagent keys win per tool name, while all other global `hitl.tools` overrides, `hitl.safe_commands`, and sensitive tool defaults remain active):
+
+```yaml
+subagents:
+  - name: "code-reviewer"
+    description: "Specialist in analyzing code quality, git diffs, and security vulnerabilities."
+    system_prompt: "You are an expert code reviewer."
+    mcp_servers:
+      - name: "git"
+        command: "uvx"
+        args: ["mcp-server-git"]
+    interrupt_on:
+      git_status: false               # Skip approval for read-only git inspection
+      git_diff: false
+      execute: ["approve", "reject"]  # Allow approve/reject only (no argument editing)
+      delete: ["approve", "reject"]
+```
+
+Valid decision names in a list are `approve`, `edit`, `reject`, and `respond`; empty lists or unrecognized names are rejected at startup. Including `respond` alongside other decisions adds a **Respond directly (`d`)** option to the approval menu, while `["respond"]` alone opens a direct text response prompt. Path-based rules (`hitl.interrupt_read_paths` and `hitl.interrupt_write_paths`) compose with `hitl.tools` / `interrupt_on` (for example, setting `write_file: false` with `interrupt_write_paths: ["/agent/**"]` auto-approves workspace writes while pausing `/agent/**` writes) and respect `yolo_mode`, session `auto_approved_tools`, and subagent `[<agent_name>]` badges dynamically without a graph reload. For global HITL settings, see [HITL Approval Policies](configuration.md#human-in-the-loop-hitl-approval-policies).
 
 ---
 

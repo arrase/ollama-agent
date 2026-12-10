@@ -2,12 +2,21 @@
 
 from .base import StreamingRenderer
 from .events import run_non_interactive, stream_agent_events
-from .interrupts import build_approval_decisions, extract_action_requests
+from .interrupts import (
+    InterruptGroup,
+    PendingAction,
+    build_decision,
+    build_resume_payload,
+    parse_interrupts,
+)
 
 __all__ = [
+    "InterruptGroup",
+    "PendingAction",
     "StreamingRenderer",
-    "build_approval_decisions",
-    "extract_action_requests",
+    "build_decision",
+    "build_resume_payload",
+    "parse_interrupts",
     "run_non_interactive",
     "stream_agent_events",
 ]

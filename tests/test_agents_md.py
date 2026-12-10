@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from deepagents.middleware.filesystem import FilesystemMiddleware
 
 from ollama_agent.agent import AgentRuntime
+from ollama_agent.agent.hitl import expand_read_only_patterns
 from ollama_agent.core import OllamaChatModel
 from ollama_agent.settings import (
     Settings,
@@ -127,7 +128,7 @@ class TestAgentsMdSupport(unittest.IsolatedAsyncioTestCase):
             perm = permissions[0]
             assert perm.operations == ["write"]
             assert perm.mode == "deny"
-            assert perm.paths == ["/system_skills/**", "/agent/AGENTS.md", "/project/**"]
+            assert perm.paths == expand_read_only_patterns(["/system_skills/**", "/agent/AGENTS.md", "/project/**"])
             FilesystemMiddleware(backend=backend, permissions=permissions)
 
     async def test_agent_runtime_loads_cwd_agents_md_without_project_route(self) -> None:
@@ -169,7 +170,7 @@ class TestAgentsMdSupport(unittest.IsolatedAsyncioTestCase):
             assert backend.download_files(["/AGENTS.md"])[0].content == b"# CWD Rules\n"
 
             permissions = call_kwargs["permissions"]
-            assert permissions[0].paths == ["/system_skills/**", "/agent/AGENTS.md"]
+            assert permissions[0].paths == expand_read_only_patterns(["/system_skills/**", "/agent/AGENTS.md"])
             FilesystemMiddleware(backend=backend, permissions=permissions)
 
     async def test_agent_runtime_loads_cwd_agents_md_when_traversal_enabled(self) -> None:
@@ -206,7 +207,7 @@ class TestAgentsMdSupport(unittest.IsolatedAsyncioTestCase):
             assert "/project/" not in backend.routes
             assert backend.download_files([agents_file.as_posix()])[0].content == b"# Traversal Rules\n"
             permissions = call_kwargs["permissions"]
-            assert permissions[0].paths == ["/system_skills/**", "/agent/AGENTS.md"]
+            assert permissions[0].paths == expand_read_only_patterns(["/system_skills/**", "/agent/AGENTS.md"])
             FilesystemMiddleware(backend=backend, permissions=permissions)
 
     async def test_agent_runtime_no_agents_md_when_missing(self) -> None:
@@ -249,7 +250,7 @@ class TestAgentsMdSupport(unittest.IsolatedAsyncioTestCase):
             perm = permissions[0]
             assert perm.operations == ["write"]
             assert perm.mode == "deny"
-            assert perm.paths == ["/system_skills/**", "/agent/AGENTS.md"]
+            assert perm.paths == expand_read_only_patterns(["/system_skills/**", "/agent/AGENTS.md"])
             FilesystemMiddleware(backend=call_kwargs["backend"], permissions=permissions)
 
 

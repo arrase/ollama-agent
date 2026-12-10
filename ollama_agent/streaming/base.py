@@ -50,7 +50,7 @@ class StreamingRenderer(ABC):
         """Handle a warning event."""
 
     @abstractmethod
-    async def handle_interrupt(self, event: dict[str, Any], runtime: AgentRuntime) -> list[dict[str, Any]] | None:
+    async def handle_interrupt(self, event: dict[str, Any], runtime: AgentRuntime) -> dict[str, Any] | None:
         """Handle an interrupt event. Returning None aborts the run."""
 
     @abstractmethod
