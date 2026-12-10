@@ -121,7 +121,7 @@ class TestAgentsMdSupport(unittest.IsolatedAsyncioTestCase):
             )
 
             memory_mw = next(m for m in call_kwargs["middleware"] if isinstance(m, LiveMemoryMiddleware))
-            mem_update = await memory_mw.abefore_agent(cast("Any", {}), MagicMock(), {})
+            mem_update = await memory_mw.abefore_agent(cast(Any, {}), MagicMock(), {})
             assert mem_update is not None
             assert mem_update["memory_contents"]["/project/AGENTS.md"] == expected_rules
 
@@ -140,9 +140,12 @@ class TestAgentsMdSupport(unittest.IsolatedAsyncioTestCase):
             assert backend.read("/project/secret.txt").error is not None
             assert backend.read("/project/.env").error is not None
             assert backend.read("/project/.a/.b/vault.txt").error is not None
-            assert backend.write("/project/.a/.b/pwn.txt", "bad").error is not None
-            assert backend.edit("/project/AGENTS.md", "Repo", "Pwn").error is not None
-            assert backend.delete("/project/AGENTS.md").error is not None
+            write_result = backend.write("/project/.a/.b/pwn.txt", "bad")
+            edit_result = backend.edit("/project/AGENTS.md", "Repo", "Pwn")
+            delete_result = backend.delete("/project/AGENTS.md")
+            assert write_result.error is not None
+            assert edit_result.error is not None
+            assert delete_result.error is not None
 
     async def test_ancestor_agents_md_sandbox_blocks_siblings_in_deepagents_graph(self) -> None:
         _, agents_file, sub_dir, nested_hidden = self._create_ancestor_workspace()

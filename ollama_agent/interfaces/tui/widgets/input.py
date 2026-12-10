@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import Any, ClassVar, cast
 
 from rich.markup import escape
 from textual import events
@@ -15,9 +15,7 @@ from textual.widgets import OptionList, TextArea
 from ....agent.episodic_memory import HistoryError, load_past_user_prompts
 from ....i18n import _
 from ..completion import is_exact_completion_match
-
-if TYPE_CHECKING:
-    from ..app import OllamaAgentApp
+from ..protocols import TUIAppProtocol
 
 _log = logging.getLogger(__name__)
 _MAX_INPUT_HEIGHT = 8
@@ -61,7 +59,7 @@ class ReplInput(TextArea):
             db_entries = await asyncio.to_thread(load_past_user_prompts)
         except HistoryError as exc:
             _log.warning("Prompt history unavailable: %s", exc)
-            app = cast("OllamaAgentApp", self.app)
+            app = cast(TUIAppProtocol, self.app)
             notice = escape(_("Prompt history unavailable: {exc}", exc=exc))
             app.show_system_notice(f"[yellow]⚠ {notice}[/yellow]")
             return
@@ -103,7 +101,7 @@ class ReplInput(TextArea):
         elif key == "up" and autolist.highlighted is not None and autolist.highlighted > 0:
             autolist.highlighted -= 1
 
-    def _handle_autocomplete_key(self, event: events.Key, app: OllamaAgentApp, autolist: OptionList) -> bool:
+    def _handle_autocomplete_key(self, event: events.Key, app: TUIAppProtocol, autolist: OptionList) -> bool:
         if not autolist.display or autolist.option_count == 0:
             return False
 
@@ -186,7 +184,7 @@ class ReplInput(TextArea):
         return False
 
     def on_key(self, event: events.Key) -> None:
-        app = cast("OllamaAgentApp", self.app)
+        app = cast(TUIAppProtocol, self.app)
         autolist = app.query_one("#autocomplete-list", OptionList)
         if autolist.display:
             if self._handle_autocomplete_key(event, app, autolist):

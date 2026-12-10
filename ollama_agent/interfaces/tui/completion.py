@@ -10,7 +10,6 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import ollama
 from rich.text import Text
@@ -46,10 +45,8 @@ from ..commands.registry import (
     get_subcommands,
 )
 from ..commands.sessions import get_available_sessions
+from .protocols import REPLProtocol
 from .theme import ACCENT_SKY, FG_PRIMARY, FG_SECONDARY
-
-if TYPE_CHECKING:
-    from .repl import OllamaREPL
 
 __all__ = [
     "AT_MENTION_RE",
@@ -228,7 +225,7 @@ def _complete_context_args(root_cmd: str, sub_cmd: str, arg_token: str) -> list[
     ]
 
 
-def _complete_task_args(root_cmd: str, sub_cmd: str, arg_token: str, repl: OllamaREPL) -> list[tuple[str, Text]]:
+def _complete_task_args(root_cmd: str, sub_cmd: str, arg_token: str, repl: REPLProtocol) -> list[tuple[str, Text]]:
     try:
         tasks = repl.task_ctx.task_manager.list_all()
     except (OSError, ValueError, TaskError):
@@ -240,7 +237,7 @@ def _complete_task_args(root_cmd: str, sub_cmd: str, arg_token: str, repl: Ollam
     ]
 
 
-def _complete_skill_args(root_cmd: str, sub_cmd: str, arg_token: str, repl: OllamaREPL) -> list[tuple[str, Text]]:
+def _complete_skill_args(root_cmd: str, sub_cmd: str, arg_token: str, repl: REPLProtocol) -> list[tuple[str, Text]]:
     try:
         skills = repl.skills_ctx.skill_manager.list_all()
     except (OSError, ValueError, SkillError):
@@ -268,7 +265,7 @@ def _complete_session_args(root_cmd: str, sub_cmd: str, arg_token: str) -> list[
     ]
 
 
-def _complete_rag_args(root_cmd: str, sub_cmd: str, arg_token: str, repl: OllamaREPL) -> list[tuple[str, Text]]:
+def _complete_rag_args(root_cmd: str, sub_cmd: str, arg_token: str, repl: REPLProtocol) -> list[tuple[str, Text]]:
     try:
         names = repl.list_rag_database_names()
     except (RAGError, OSError):
@@ -295,7 +292,7 @@ def _complete_arguments(
     root_cmd: str,
     sub_cmd: str,
     arg_token: str,
-    repl: OllamaREPL,
+    repl: REPLProtocol,
     prompt_queue: Sequence[str],
     *,
     on_models_loaded: Callable[[], None] | None = None,
@@ -332,7 +329,7 @@ def _complete_arguments(
 
 def slash_completions(
     text: str,
-    repl: OllamaREPL,
+    repl: REPLProtocol,
     prompt_queue: Sequence[str],
     *,
     on_models_loaded: Callable[[], None] | None = None,
@@ -385,6 +382,56 @@ def _format_file_meta(path: Path) -> str:
         return _("file")
 
 
+def _should_skip_dir(dirname: str, *, show_hidden: bool) -> bool:
+    return dirname in _EXCLUDED_COMPLETION_DIRS or (not show_hidden and dirname.startswith("."))
+
+
+def _matches_prefix(name: str, rel_lower: str, prefix_lower: str) -> bool:
+    return name.lower().startswith(prefix_lower) or rel_lower.startswith(prefix_lower)
+
+
+def _match_subdirs(
+    root_path: Path,
+    dirs: list[str],
+    cwd: Path,
+    prefix_lower: str,
+    *,
+    show_hidden: bool,
+) -> tuple[list[str], list[tuple[str, str]]]:
+    next_dirs: list[str] = []
+    matched: list[tuple[str, str]] = []
+    dir_label = _("dir")
+    for dirname in sorted(dirs):
+        if _should_skip_dir(dirname, show_hidden=show_hidden):
+            continue
+        rel = (root_path / dirname).relative_to(cwd).as_posix() + "/"
+        rel_lower = rel.lower()
+        matches_dir = _matches_prefix(dirname, rel_lower, prefix_lower)
+        if not matches_dir and not prefix_lower.startswith(rel_lower):
+            continue
+        next_dirs.append(dirname)
+        if matches_dir and rel_lower != prefix_lower:
+            matched.append((rel, dir_label))
+    return next_dirs, matched
+
+
+def _iter_matching_files(
+    root_path: Path,
+    files: list[str],
+    cwd: Path,
+    prefix_lower: str,
+    *,
+    show_hidden: bool,
+) -> Iterator[tuple[str, str]]:
+    for filename in sorted(files):
+        if not show_hidden and filename.startswith("."):
+            continue
+        file_path = root_path / filename
+        rel = file_path.relative_to(cwd).as_posix()
+        if _matches_prefix(filename, rel.lower(), prefix_lower):
+            yield rel, _format_file_meta(file_path)
+
+
 def _iter_file_matches(
     search_dir: Path,
     cwd: Path,
@@ -394,25 +441,10 @@ def _iter_file_matches(
 ) -> Iterator[tuple[str, str]]:
     for root, dirs, files in os.walk(search_dir):
         root_path = Path(root)
-        next_dirs: list[str] = []
-        for dirname in sorted(dirs):
-            if dirname in _EXCLUDED_COMPLETION_DIRS or (not show_hidden and dirname.startswith(".")):
-                continue
-            rel = (root_path / dirname).relative_to(cwd).as_posix() + "/"
-            rel_lower = rel.lower()
-            matches_dir = dirname.lower().startswith(prefix_lower) or rel_lower.startswith(prefix_lower)
-            if matches_dir or prefix_lower.startswith(rel_lower):
-                next_dirs.append(dirname)
-                if matches_dir and rel_lower != prefix_lower:
-                    yield rel, _("dir")
+        next_dirs, matched_dirs = _match_subdirs(root_path, dirs, cwd, prefix_lower, show_hidden=show_hidden)
         dirs[:] = next_dirs
-
-        for filename in sorted(files):
-            if not show_hidden and filename.startswith("."):
-                continue
-            rel = (root_path / filename).relative_to(cwd).as_posix()
-            if filename.lower().startswith(prefix_lower) or rel.lower().startswith(prefix_lower):
-                yield rel, _format_file_meta(root_path / filename)
+        yield from matched_dirs
+        yield from _iter_matching_files(root_path, files, cwd, prefix_lower, show_hidden=show_hidden)
 
 
 def file_completions(token: str, max_completions: int = 15) -> Iterator[tuple[str, Text]]:

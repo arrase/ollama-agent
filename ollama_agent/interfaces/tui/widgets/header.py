@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from rich.markup import escape
 from textual.widgets import Static
 
 from ....i18n import _
+from ..protocols import REPLProtocol
 from ..theme import (
     ACCENT_AMBER,
     ACCENT_CORAL,
@@ -20,9 +21,6 @@ from ..theme import (
     FG_SECONDARY,
 )
 
-if TYPE_CHECKING:
-    from ..repl import OllamaREPL
-
 _CTX_PCT_CRITICAL = 90
 _CTX_PCT_WARNING = 75
 _KILO_TOKENS = 1000
@@ -30,7 +28,7 @@ _KILO_TOKENS = 1000
 BRAND_MARKUP = f"[bold {ACCENT_SKY}]◆ ollama-agent[/bold {ACCENT_SKY}]"
 
 
-def get_session_metadata(repl: OllamaREPL) -> tuple[str, str, str | None]:
+def get_session_metadata(repl: REPLProtocol) -> tuple[str, str, str | None]:
     """Return active ``(model_name, reasoning_effort, rag_database)`` for *repl*."""
     ms = repl.runtime.settings.model
     rag_db = repl.active_rag_database
@@ -76,7 +74,7 @@ def _format_context_info(tokens: int, eff_ctx: int, ms_context_window: int | str
 class AgentHeader(Static):
     """Dynamic TUI Header displaying agent status information."""
 
-    def __init__(self, repl: OllamaREPL, **kwargs: Any) -> None:
+    def __init__(self, repl: REPLProtocol, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.repl = repl
 

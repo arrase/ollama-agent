@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import Any, ClassVar
 
 from langgraph.types import Command
 from rich.markup import escape
@@ -27,6 +28,7 @@ from ..clipboard import ClipboardError, copy_to_system_clipboard_async, get_syst
 from ..commands.registry import NO_ARG_COMMANDS, is_immediate_command
 from .commands import _CHAT_SCROLL_ID, run_slash_command
 from .completion import AT_MENTION_RE, file_completions, slash_completions
+from .protocols import REPLProtocol
 from .renderer import _TUIStreamingRenderer
 from .screens import MainScreen
 from .theme import ACCENT_AMBER, ACCENT_CORAL, ACCENT_SKY, ACCENT_STEALTH
@@ -42,12 +44,21 @@ from .widgets import (
     WelcomeBanner,
 )
 
-if TYPE_CHECKING:
-    from .repl import OllamaREPL
-
 _log = logging.getLogger(__name__)
 _AUTOCOMPLETE_LIST_ID = "#autocomplete-list"
 _MENTION_QUOTE_CHARS: frozenset[str] = frozenset(" \t\n()[]{}<>,;'\"")
+
+
+def _build_mention_completion(text: str, match: re.Match[str], option_id: str) -> tuple[str, bool]:
+    start = match.start()
+    prefix_char = "" if text[start] == "@" else text[start]
+    is_dir = option_id.endswith("/")
+    before = f"{text[:start]}{prefix_char}@"
+    if any(ch in _MENTION_QUOTE_CHARS for ch in option_id):
+        replacement = f'"{option_id}' if is_dir else f'"{option_id}" '
+        return before + replacement, is_dir
+    replacement = option_id if is_dir else f"{option_id} "
+    return before + replacement, is_dir
 
 
 class OllamaAgentApp(App[None]):
@@ -63,7 +74,7 @@ class OllamaAgentApp(App[None]):
 
     CSS_PATH = Path(__file__).parent / "repl.tcss"
 
-    def __init__(self, repl: OllamaREPL) -> None:
+    def __init__(self, repl: REPLProtocol) -> None:
         super().__init__()
         self.repl = repl
         self.repl.app = self
@@ -410,21 +421,9 @@ class OllamaAgentApp(App[None]):
             return
 
         inp = self.query_one(ReplInput)
-        text = inp.text
         is_dir = False
-
-        match = AT_MENTION_RE.search(text)
-        if match:
-            start = match.start()
-            prefix_char = text[start] if text[start] != "@" else ""
-            before = text[:start] + prefix_char + "@"
-            is_dir = opt.id.endswith("/")
-            needs_quote = any(ch in _MENTION_QUOTE_CHARS for ch in opt.id)
-            if is_dir:
-                replacement = f'"{opt.id}' if needs_quote else opt.id
-            else:
-                replacement = f'"{opt.id}" ' if needs_quote else f"{opt.id} "
-            inp.text = before + replacement
+        if match := AT_MENTION_RE.search(inp.text):
+            inp.text, is_dir = _build_mention_completion(inp.text, match, opt.id)
         else:
             trailing = "" if opt.id in NO_ARG_COMMANDS else " "
             inp.text = opt.id + trailing

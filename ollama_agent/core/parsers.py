@@ -53,7 +53,9 @@ class ThinkTagParser:
     def _in_code(self) -> bool:
         return self._fence_len > 0 or self._inline_ticks > 0
 
-    def _consume_fence_close(self, text: str, start: int, end: int) -> int | None:
+    def _consume_fence_close(self, text: str, start: int, end: int, *, at_line_start: bool) -> int | None:
+        if not at_line_start or end - start < self._fence_len:
+            return end
         rest_end = end
         while rest_end < len(text) and text[rest_end] in " \t":
             rest_end += 1
@@ -63,6 +65,15 @@ class ThinkTagParser:
         if text[rest_end] == "\n":
             self._fence_len = 0
         return end
+
+    def _open_code(self, text: str, end: int, count: int, *, at_line_start: bool) -> None:
+        if at_line_start and count >= _MIN_FENCE_TICKS:
+            newline_pos = text.find("\n", end)
+            line_rest = text[end:] if newline_pos == -1 else text[end:newline_pos]
+            if "`" not in line_rest:
+                self._fence_len = count
+                return
+        self._inline_ticks = count
 
     def _handle_backticks(self, text: str, start: int) -> int | None:
         end = start
@@ -77,25 +88,12 @@ class ThinkTagParser:
         self._line_start = False
 
         if self._fence_len > 0:
-            if at_line_start and count >= self._fence_len:
-                return self._consume_fence_close(text, start, end)
-            return end
-
+            return self._consume_fence_close(text, start, end, at_line_start=at_line_start)
         if self._inline_ticks > 0:
             if count == self._inline_ticks:
                 self._inline_ticks = 0
             return end
-
-        if at_line_start and count >= _MIN_FENCE_TICKS:
-            newline_pos = text.find("\n", end)
-            line_rest = text[end:] if newline_pos == -1 else text[end:newline_pos]
-            if "`" in line_rest:
-                self._inline_ticks = count
-            else:
-                self._fence_len = count
-            return end
-
-        self._inline_ticks = count
+        self._open_code(text, end, count, at_line_start=at_line_start)
         return end
 
     def _handle_lt(self, text: str, pos: int, out: list[str], deltas: list[tuple[str, str]]) -> int | None:

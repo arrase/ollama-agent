@@ -416,6 +416,7 @@ class TestMainAndCLIDispatch(unittest.TestCase):
     def test_cli_session_export_is_offline_and_exits_nonzero_on_failure(self) -> None:
         parser = create_argument_parser()
         args = parser.parse_args(["session", "export", "sess-123", "-o", "export.md"])
+        settings = Settings()
 
         with (
             patch("ollama_agent.interfaces.commands.dispatch.AgentRuntime") as mock_runtime_cls,
@@ -424,7 +425,7 @@ class TestMainAndCLIDispatch(unittest.TestCase):
                 AsyncMock(return_value=Path("export.md")),
             ) as mock_export,
         ):
-            handle_subcommand(args, Settings())
+            handle_subcommand(args, settings)
             mock_runtime_cls.assert_not_called()
             mock_export.assert_awaited_once_with(ANY, None, "sess-123", output_path="export.md")
 
@@ -436,7 +437,7 @@ class TestMainAndCLIDispatch(unittest.TestCase):
             ) as mock_export_fail,
             pytest.raises(SystemExit) as cm,
         ):
-            handle_subcommand(args, Settings())
+            handle_subcommand(args, settings)
         assert cm.value.code == 1
         mock_export_fail.assert_awaited_once_with(ANY, None, "sess-123", output_path="export.md")
 
@@ -452,11 +453,12 @@ class TestMainAndCLIDispatch(unittest.TestCase):
             handle_subcommand(parser.parse_args(["session", "delete", "session-123"]), settings)
             mock_del.assert_called_once_with(ANY, "session-123")
 
+        args_bogus = parser.parse_args(["session", "delete", "bogus"])
         with (
             patch("ollama_agent.interfaces.commands.dispatch.delete_session", return_value=None) as mock_del_fail,
             pytest.raises(SystemExit) as cm,
         ):
-            handle_subcommand(parser.parse_args(["session", "delete", "bogus"]), settings)
+            handle_subcommand(args_bogus, settings)
         assert cm.value.code == 1
         mock_del_fail.assert_called_once_with(ANY, "bogus")
 

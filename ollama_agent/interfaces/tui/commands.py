@@ -8,7 +8,7 @@ import logging
 import os
 import shlex
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, Protocol, cast
 
 from rich.console import Console
 from rich.markup import escape
@@ -46,13 +46,37 @@ from ..commands.registry import (
     is_immediate_command,
 )
 from ..commands.sessions import export_session, resume_session
+from .protocols import TUIAppProtocol
 from .theme import ACCENT_CORAL, ACCENT_SKY
 from .widgets.messages import AgentResponse, UserMessage
 
-if TYPE_CHECKING:
-    from .app import OllamaAgentApp
-
 __all__ = ["IMMEDIATE_COMMANDS", "_is_immediate_command", "is_immediate_command", "run_slash_command"]
+
+
+class CommandAppProtocol(TUIAppProtocol, Protocol):
+    """App protocol including turn-rendering hooks required by slash commands."""
+
+    def mount_turn_widgets(
+        self, user_text: str, scroll: ScrollableContainer | None = None
+    ) -> tuple[ScrollableContainer, AgentResponse]: ...
+
+    def show_approval_panel(
+        self,
+        interrupt_event: dict[str, Any],
+        scroll: ScrollableContainer,
+        agent_msg: AgentResponse,
+    ) -> None: ...
+
+    async def run_stream(
+        self,
+        prompt: str,
+        scroll: ScrollableContainer,
+        agent_msg: AgentResponse,
+        *,
+        pinned_skills: Sequence[str] = (),
+        manage_generation_slot: bool = True,
+    ) -> None: ...
+
 
 _log = logging.getLogger(__name__)
 _CHAT_SCROLL_ID = "#chat-scroll"
@@ -74,7 +98,7 @@ def _split_command_line(cmd_line: str) -> list[str]:
     return [p[1:-1] if len(p) >= _MIN_QUOTED_LEN and p[0] == p[-1] and p[0] in ("'", '"') else p for p in parts]
 
 
-def _make_command_console(app: OllamaAgentApp, scroll: ScrollableContainer) -> tuple[Console, io.StringIO]:
+def _make_command_console(app: CommandAppProtocol, scroll: ScrollableContainer) -> tuple[Console, io.StringIO]:
     buf = io.StringIO()
     scroll_w = scroll.size.width if scroll.size.width > _MIN_SCROLL_WIDTH else app.size.width
     color_system = cast(
@@ -103,7 +127,7 @@ def _mount_history_messages(scroll: ScrollableContainer, messages: Sequence[Any]
             scroll.mount(AgentResponse(initial_text=content))
 
 
-async def _resume_slash_session(app: OllamaAgentApp, args: list[str], scroll: ScrollableContainer) -> None:
+async def _resume_slash_session(app: CommandAppProtocol, args: list[str], scroll: ScrollableContainer) -> None:
     if len(args) < _MIN_SESSION_RESUME_ARGS:
         usage_msg = escape(_("Usage: /session resume <session_id>"))
         app.show_system_notice(f"[bold {ACCENT_CORAL}]✕ {usage_msg}[/bold {ACCENT_CORAL}]")
@@ -137,7 +161,7 @@ async def _resume_slash_session(app: OllamaAgentApp, args: list[str], scroll: Sc
     app.deferred_scroll()
 
 
-async def _export_slash_session(app: OllamaAgentApp, args: list[str], scroll: ScrollableContainer) -> None:
+async def _export_slash_session(app: CommandAppProtocol, args: list[str], scroll: ScrollableContainer) -> None:
     cmd_console, buf = _make_command_console(app, scroll)
     try:
         out_file = await export_session(
@@ -156,7 +180,9 @@ async def _export_slash_session(app: OllamaAgentApp, args: list[str], scroll: Sc
         app.show_system_notice(Text.from_ansi(buf.getvalue().strip()))
 
 
-async def _handle_slash_session(app: OllamaAgentApp, cmd: str, args: list[str], scroll: ScrollableContainer) -> bool:
+async def _handle_slash_session(
+    app: CommandAppProtocol, cmd: str, args: list[str], scroll: ScrollableContainer
+) -> bool:
     if cmd in (CMD_CLEAR, CMD_NEW) or (cmd == CMD_SESSION and args and args[0] == "new"):
         app.repl.start_new_session()
         await scroll.remove_children()
@@ -181,7 +207,7 @@ async def _handle_slash_session(app: OllamaAgentApp, cmd: str, args: list[str], 
 
 
 async def _run_creator_prompt(
-    app: OllamaAgentApp,
+    app: CommandAppProtocol,
     cmd_line: str,
     prompt_text: str,
     scroll: ScrollableContainer,
@@ -225,7 +251,7 @@ def _parse_task_run_args(sub_args: list[str]) -> tuple[str | None, list[str], bo
 
 
 async def _handle_task_run(
-    app: OllamaAgentApp,
+    app: CommandAppProtocol,
     cmd_line: str,
     sub_args: list[str],
     scroll: ScrollableContainer,
@@ -270,7 +296,9 @@ async def _handle_task_run(
             await app.run_post_stream_cleanup()
 
 
-async def _handle_slash_task(app: OllamaAgentApp, cmd_line: str, args: list[str], scroll: ScrollableContainer) -> bool:
+async def _handle_slash_task(
+    app: CommandAppProtocol, cmd_line: str, args: list[str], scroll: ScrollableContainer
+) -> bool:
     cmd = cmd_line.split(maxsplit=1)[0].lower()
     if cmd != CMD_TASK or not args:
         return False
@@ -292,7 +320,9 @@ async def _handle_slash_task(app: OllamaAgentApp, cmd_line: str, args: list[str]
     return False
 
 
-async def _handle_slash_skill(app: OllamaAgentApp, cmd_line: str, args: list[str], scroll: ScrollableContainer) -> bool:
+async def _handle_slash_skill(
+    app: CommandAppProtocol, cmd_line: str, args: list[str], scroll: ScrollableContainer
+) -> bool:
     cmd = cmd_line.split(maxsplit=1)[0].lower()
     if cmd != CMD_SKILL or not args or args[0] != "create":
         return False
@@ -307,7 +337,7 @@ async def _handle_slash_skill(app: OllamaAgentApp, cmd_line: str, args: list[str
     return True
 
 
-async def _handle_tui_only_command(app: OllamaAgentApp, cmd_line: str, cmd: str, args: list[str]) -> bool:
+async def _handle_tui_only_command(app: CommandAppProtocol, cmd_line: str, cmd: str, args: list[str]) -> bool:
     if cmd == CMD_YOLO:
         app.show_system_output(Text.from_markup(app.repl.apply_yolo(args)), title=cmd_line)
         app.update_mode_ui()
@@ -324,7 +354,7 @@ async def _handle_tui_only_command(app: OllamaAgentApp, cmd_line: str, cmd: str,
 
 
 async def _execute_repl_command(
-    app: OllamaAgentApp,
+    app: CommandAppProtocol,
     cmd_line: str,
     cmd: str,
     args: list[str],
@@ -361,7 +391,7 @@ async def _execute_repl_command(
 
 
 async def _dispatch_slash_command(
-    app: OllamaAgentApp,
+    app: CommandAppProtocol,
     cmd_line: str,
     cmd: str,
     args: list[str],
@@ -386,7 +416,7 @@ async def _dispatch_slash_command(
     await _execute_repl_command(app, cmd_line, cmd, args, scroll)
 
 
-async def run_slash_command(app: OllamaAgentApp, cmd_line: str) -> None:
+async def run_slash_command(app: CommandAppProtocol, cmd_line: str) -> None:
     """Execute a user-typed slash command in the TUI.
 
     Never propagates: a slash command that fails must surface the error in the UI,

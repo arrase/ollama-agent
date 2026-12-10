@@ -42,10 +42,11 @@ async def build_subagents(
     """Convert ``SubAgentSettings`` into dicts for ``create_deep_agent(subagents=...)``."""
     if not subagent_settings:
         return []
+    tasks: list[asyncio.Task[dict[str, Any]]] = []
     try:
         async with asyncio.TaskGroup() as tg:
-            tasks = [
-                tg.create_task(
+            for sa in subagent_settings:
+                task = tg.create_task(
                     _build_spec(
                         sa,
                         model_settings=model_settings,
@@ -58,8 +59,7 @@ async def build_subagents(
                         show_info=show_info,
                     )
                 )
-                for sa in subagent_settings
-            ]
+                tasks.append(task)
     except ExceptionGroup as eg:
         raise eg.exceptions[0] from None
     return [task.result() for task in tasks]

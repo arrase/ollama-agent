@@ -18,6 +18,7 @@ from ...tasks import TasksContext
 from ..commands.dispatch import REPLEnvironment, REPLHandler, build_repl_handlers
 from ..commands.sessions import new_session
 from .app import OllamaAgentApp
+from .protocols import TUIAppProtocol
 from .theme import ACCENT_EMERALD, ACCENT_SKY, ACCENT_STEALTH
 from .widgets.system import format_queue_line
 
@@ -90,7 +91,7 @@ class OllamaREPL:
         self.skills_ctx = SkillsContext(console=self.console)
         self._initial_rag_database = rag_database
         self._rag_ctx: RAGContext | None = None
-        self.app: OllamaAgentApp
+        self.app: TUIAppProtocol
 
     @property
     def active_rag_database(self) -> str | None:

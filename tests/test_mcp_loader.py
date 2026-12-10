@@ -18,21 +18,17 @@ import pytest
 from rich.console import Console
 
 import ollama_agent.mcp as mcp_pkg
-from ollama_agent.mcp import (
-    MCPConfigError,
-    list_mcp_servers,
-    load_main_mcp_tools,
-    load_subagent_mcp_tools,
-    reload_mcp_servers,
-)
-from ollama_agent.mcp.commands import check_mcp_server
+from ollama_agent.mcp.commands import check_mcp_server, list_mcp_servers, reload_mcp_servers
 from ollama_agent.mcp.loader import (
+    MCPConfigError,
     _load_tools_from_connections,
     _mcp_stdio_client,
     _orig_stdio_client,
     _resolve_env,
     build_mcp_connection,
     connect_and_load,
+    load_main_mcp_tools,
+    load_subagent_mcp_tools,
     read_main_config,
 )
 from ollama_agent.settings.config import Settings, SubAgentMCPServer, SubAgentSettings
@@ -50,6 +46,8 @@ class TestMCPLoader(unittest.IsolatedAsyncioTestCase):
             "reload_mcp_servers",
         }
         assert expected.issubset(set(mcp_pkg.__all__))
+        for name in expected:
+            assert hasattr(mcp_pkg, name)
 
     def test_resolve_env_empty(self) -> None:
         assert _resolve_env({}, "srv") == {}
@@ -468,11 +466,12 @@ class TestMCPLoader(unittest.IsolatedAsyncioTestCase):
 
     async def test_list_mcp_servers_invalid_json_reports_error(self) -> None:
         console = Console(file=io.StringIO(), record=True)
+        settings = Settings()
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir) / "mcp.json"
             tmp_path.write_text("{invalid-json", encoding="utf-8")
             with patch("ollama_agent.mcp.loader.MCP_PATH", tmp_path), pytest.raises(MCPConfigError):
-                await list_mcp_servers(console, settings=Settings())
+                await list_mcp_servers(console, settings=settings)
 
     async def test_list_mcp_servers_with_servers_and_subagents(self) -> None:
         console = Console(file=io.StringIO(), record=True, width=160)

@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from rich.markup import escape
 from textual.widgets import Static
 
 from ....i18n import _
+from ..protocols import REPLProtocol
 from ..theme import BORDER_DEFAULT, FG_MUTED, FG_PRIMARY, FG_SECONDARY
 from .header import BRAND_MARKUP, format_rag_badge, get_session_metadata
-
-if TYPE_CHECKING:
-    from ..repl import OllamaREPL
 
 
 def _format_cwd() -> str:
@@ -31,7 +29,7 @@ class WelcomeBanner(Static):
 
     can_focus = False
 
-    def __init__(self, repl: OllamaREPL, **kwargs: Any) -> None:
+    def __init__(self, repl: REPLProtocol, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.repl = repl
 

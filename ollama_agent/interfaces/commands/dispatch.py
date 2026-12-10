@@ -423,7 +423,7 @@ class REPLEnvironment:
             ctx = self.get_rag_ctx()
             prev_db = ctx.rag_manager.current_database
             unload_rag_database(ctx)
-            if ctx.rag_manager.current_database == prev_db:
+            if prev_db is None:
                 return None
             return self._reload_rag_runtime(ctx.rag_manager, prev_db, can_restore_prev=True)
 

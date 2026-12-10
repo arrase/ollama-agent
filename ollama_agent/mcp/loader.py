@@ -23,7 +23,7 @@ from ..settings import MCP_LOG_PATH, MCP_PATH, SubAgentMCPServer
 
 _log = logging.getLogger(__name__)
 _URL_ENV_RE = re.compile(r"\$\{([^}]+)\}")
-_ENV_RE = re.compile(r"\$\{([^}]+)\}|%([A-Za-z_][A-Za-z0-9_]*)%")
+_ENV_RE = re.compile(r"\$\{([^}]+)\}|%([A-Za-z_]\w*)%", re.ASCII)
 _KNOWN_TRANSPORTS = {"sse", "websocket", "http", "streamable_http", "streamable-http"}
 DEFAULT_MCP_TIMEOUT: float = 10.0
 

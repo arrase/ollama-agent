@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 
 from rich.markup import escape
 from rich.text import Text
@@ -13,6 +13,7 @@ from textual.timer import Timer
 from textual.widgets import Collapsible, Markdown, Static
 
 from ....i18n import _
+from ..protocols import TUIAppProtocol
 from ..theme import (
     ACCENT_AMBER,
     ACCENT_CORAL,
@@ -23,9 +24,6 @@ from ..theme import (
     FG_PRIMARY,
     FG_SECONDARY,
 )
-
-if TYPE_CHECKING:
-    from ..app import OllamaAgentApp
 
 _TEXT_FLUSH_INTERVAL = 0.1
 _MIN_THINKING_DURATION_SECS = 0.1
@@ -311,7 +309,7 @@ class AgentResponse(Container):
     def _should_collapse_thinking(self) -> bool:
         if self._collapse_thinking is not None:
             return self._collapse_thinking
-        app = cast("OllamaAgentApp", self.app)
+        app = cast(TUIAppProtocol, self.app)
         return app.repl.runtime.settings.runtime.collapse_thinking
 
     def append_thinking(self, delta: str) -> None:

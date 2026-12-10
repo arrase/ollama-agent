@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from jinja2 import Environment, StrictUndefined
+from jinja2 import Environment, StrictUndefined, select_autoescape
 
 from ..i18n import _
 
@@ -150,8 +150,8 @@ def atomic_write_text(path: Path, text: str) -> None:
             tmp_path.unlink()
 
 
-# Prompts are plain text/Markdown, not HTML.
-_JINJA_ENV = Environment(  # noqa: S701
+_JINJA_ENV = Environment(
+    autoescape=select_autoescape(["html", "xml"]),
     undefined=StrictUndefined,
     trim_blocks=True,
     lstrip_blocks=True,
