@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from rich.console import Console
@@ -10,12 +11,12 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-from ..core import require_text
+from ..core import resolve_from_matches
 from ..i18n import _
 from .manager import SkillInfo, SkillManager
 
 
-class SkillError(Exception):
+class SkillError(RuntimeError):
     """Base exception for skill command failures."""
 
 
@@ -27,11 +28,30 @@ class SkillsContext:
     skill_manager: SkillManager = field(default_factory=SkillManager)
 
     def resolve_skill(self, name: str) -> tuple[str, SkillInfo]:
-        return self.skill_manager.resolve(
+        return resolve_from_matches(
+            self.skill_manager.find_matches,
             name,
             label=_("Skill"),
             error=SkillError,
         )
+
+
+def build_skill_creator_prompt(sub_args: Sequence[str]) -> str:
+    """Build the system instruction prompt for guided interactive skill creation."""
+    info = " ".join(sub_args).strip()
+    if info:
+        return (
+            f"[System Instruction: The user executed '/skill create {info}'. "
+            "Use your 'skill-creator' instructions to guide the user, gather requirements, "
+            "evaluate whether helper scripts in scripts/ are needed, write the SKILL.md and any scripts "
+            "to /skills/<skill-name>/, and confirm when created.]"
+        )
+    return (
+        "[System Instruction: The user executed '/skill create'. "
+        "Use your 'skill-creator' instructions to ask what capability or workflow they want to teach "
+        "the agent, evaluate whether helper scripts are needed, and guide them step-by-step through "
+        "creating the skill in /skills/<skill-name>/.]"
+    )
 
 
 def list_skills(ctx: SkillsContext) -> None:
@@ -62,8 +82,6 @@ def create_skill(
     force: bool = False,
 ) -> None:
     """Create a new skill."""
-    description = require_text(description, _("Description"), SkillError)
-    instructions = require_text(instructions, _("Instructions"), SkillError)
     try:
         created = ctx.skill_manager.create(
             name,

@@ -17,7 +17,7 @@ from ollama_agent.settings import RAGSettings
 
 
 class TestRAGManager(unittest.IsolatedAsyncioTestCase):
-    """Unit tests for RAG manager operations and vector storage."""
+    """Unit and real local-Qdrant integration tests for RAGManager."""
 
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -31,6 +31,7 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
         self.manager = RAGManager(self.settings)
 
     def tearDown(self) -> None:
+        self.manager.unload()
         self.temp_dir.cleanup()
 
     def test_rag_manager_defers_embedder_client(self) -> None:
@@ -67,9 +68,15 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
             self.manager._chunk_text("some text")
 
     def test_chunk_text_long_paragraphs(self) -> None:
-        text = "Sentence 1. Sentence 2. Sentence 3. Sentence 4. Sentence 5. Sentence 6."
+        text = " ".join(f"Token{i:03d}" for i in range(40))
+        assert len(text) > self.settings.chunk_size
+
         chunks = self.manager._chunk_text(text)
-        assert len(chunks) >= 1
+        assert len(chunks) > 1
+        assert all(len(c) <= self.settings.chunk_size for c in chunks)
+        # Adjacent chunks must share overlapping tail/head tokens per chunk_overlap=20.
+        overlap_tokens = set(chunks[0].split()) & set(chunks[1].split())
+        assert overlap_tokens
 
     def test_read_file_encodings(self) -> None:
         # UTF-8
@@ -83,6 +90,28 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
         with pytest.raises(RAGError):
             self.manager._read_file(f_latin)
 
+    def test_read_file_extensionless_and_size_limit(self) -> None:
+        dockerfile = self.rag_dir / "Dockerfile"
+        dockerfile.write_text("FROM python:3.11-slim\n", encoding="utf-8")
+        assert self.manager._read_file(dockerfile) == "FROM python:3.11-slim\n"
+
+        env_example = self.rag_dir / ".env.example"
+        env_example.write_text("API_KEY=changeme\n", encoding="utf-8")
+        assert self.manager._read_file(env_example) == "API_KEY=changeme\n"
+
+        secret_env = self.rag_dir / ".env"
+        secret_env.write_text("API_KEY=real_secret\n", encoding="utf-8")
+        with pytest.raises(RAGError, match="Unsupported file type"):
+            self.manager._read_file(secret_env)
+
+        large_file = self.rag_dir / "big.txt"
+        large_file.write_text("x" * 128, encoding="utf-8")
+        with (
+            patch("ollama_agent.rag.manager.MAX_RAG_FILE_SIZE", 64),
+            pytest.raises(RAGError, match="File too large"),
+        ):
+            self.manager._read_file(large_file)
+
     def test_read_file_unsupported_extension(self) -> None:
         f_bin = self.rag_dir / "test.bin"
         f_bin.write_bytes(b"\x00\x01\x02")
@@ -95,7 +124,6 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
             self.manager._read_file(missing)
 
     def test_database_crud(self) -> None:
-        # Create database
         with patch("ollama_agent.rag.manager.QdrantClient") as mock_qdrant_cls:
             mock_client = MagicMock()
             mock_qdrant_cls.return_value = mock_client
@@ -104,29 +132,22 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
             assert name == "knowledge"
             assert (self.rag_dir / "knowledge").exists()
 
-            # Creating duplicate raises
             with pytest.raises(RAGError):
                 self.manager.create_database("knowledge")
 
-            # List databases
             dbs = self.manager.list_databases()
-            assert len(dbs) == 1
-            assert dbs[0] == {"name": "knowledge", "chunks": None, "active": False}
+            assert dbs == [{"name": "knowledge", "chunks": None, "active": False}]
             assert self.manager.list_database_names() == ["knowledge"]
 
-            # Load database
             self.manager.load_database("knowledge")
             assert self.manager.current_database == "knowledge"
 
-            # Unload database
             self.manager.unload()
             assert self.manager.current_database is None
 
-            # Delete database
             self.manager.delete_database("knowledge")
             assert not (self.rag_dir / "knowledge").exists()
 
-            # Deleting a missing database raises
             with pytest.raises(RAGError):
                 self.manager.delete_database("knowledge")
 
@@ -149,6 +170,21 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
         assert "close" in calls
         assert "rmtree" in calls
         assert calls.index("close") < calls.index("rmtree")
+
+    async def test_aclose_releases_qdrant_and_embedder_clients(self) -> None:
+        mock_qdrant = MagicMock()
+        mock_ollama = AsyncMock()
+        self.manager._client = mock_qdrant
+        self.manager._current_db = "open_db"
+        self.manager._ollama_client = mock_ollama
+
+        await self.manager.aclose()
+
+        mock_qdrant.close.assert_called_once()
+        mock_ollama.close.assert_awaited_once()
+        assert self.manager._client is None
+        assert self.manager.current_database is None
+        assert self.manager._ollama_client is None
 
     async def test_add_file_and_search(self) -> None:
         doc = self.rag_dir / "doc.txt"
@@ -178,18 +214,17 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
                 {
                     "content": "LangChain and LangGraph are framework libraries",
                     "filename": "doc.txt",
+                    "source": str(doc),
+                    "score": 0.92,
                 }
             ]
 
-            # empty query raises RAGError
             with pytest.raises(RAGError):
                 await self.manager.search("   ")
 
-            # top_k <= 0 raises RAGError
             with pytest.raises(RAGError):
                 await self.manager.search("LangGraph", top_k=0)
 
-            # payload is None raises RAGError
             mock_hit_none = MagicMock(payload=None, score=0.5, id="pt1")
             mock_client.query_points.return_value = MagicMock(points=[mock_hit_none])
             with pytest.raises(RAGError):
@@ -199,7 +234,7 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
         self.manager._current_db = "db"
         client = MagicMock()
         hit = MagicMock()
-        hit.payload = {"content": "c"}  # missing filename
+        hit.payload = {"content": "c"}  # missing filename and source
         hit.id = 1
         hit.score = 0.5
         client.query_points.return_value = MagicMock(points=[hit])
@@ -232,6 +267,27 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
                 await self.manager.add_file(str(doc))
             mock_delete.assert_not_called()
 
+    async def test_add_directory_prunes_excluded_dirs_and_indexes_extensionless(self) -> None:
+        sub_dir = self.rag_dir / "project_tree"
+        sub_dir.mkdir()
+        (sub_dir / "app.py").write_text("def run(): return 1", encoding="utf-8")
+        (sub_dir / "Dockerfile").write_text("FROM python:3.11\n", encoding="utf-8")
+        (sub_dir / "Makefile").write_text("test:\n\tpytest\n", encoding="utf-8")
+        for excluded in (".git", ".venv", "node_modules", "__pycache__", "build", "dist", "site"):
+            excluded_dir = sub_dir / excluded
+            excluded_dir.mkdir()
+            (excluded_dir / "ignored.py").write_text("print('never index me')", encoding="utf-8")
+
+        self.manager._client = MagicMock()
+        self.manager._current_db = "prune_db"
+
+        with patch.object(
+            RAGManager, "_get_embeddings", AsyncMock(side_effect=lambda chunks: [[0.1, 0.2, 0.3, 0.4]] * len(chunks))
+        ):
+            res = await self.manager.add_directory(str(sub_dir))
+
+        assert res == {"added": 3, "failed": 0, "skipped": 0, "truncated": False}
+
     async def test_add_directory_and_errors(self) -> None:
         sub_dir = self.rag_dir / "docs_dir"
         sub_dir.mkdir()
@@ -252,24 +308,18 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
             RAGManager, "_get_embeddings", AsyncMock(side_effect=lambda chunks: [[0.1, 0.2, 0.3, 0.4]] * len(chunks))
         ):
             res = await self.manager.add_directory(str(sub_dir))
-            assert res["added"] == 2
-            assert res["skipped"] == 1
-            assert res["failed"] == 1
+            assert res == {"added": 2, "skipped": 1, "failed": 1, "truncated": False}
 
-        # Nonexistent directory raises RAGError
         with pytest.raises(RAGError):
             await self.manager.add_directory(str(self.rag_dir / "nonexistent_dir"))
 
-        # File passed as directory raises RAGError
         with pytest.raises(RAGError):
             await self.manager.add_directory(str(f1))
 
-        # Batch failure during add_directory is isolated per file and reported in counts
         with patch.object(RAGManager, "_get_embeddings", AsyncMock(side_effect=RAGError("Ollama connection failed"))):
             results = await self.manager.add_directory(str(sub_dir))
         assert results["failed"] >= 1
 
-        # Unloaded database error
         self.manager.unload()
         with pytest.raises(RAGError):
             await self.manager.add_file(str(f1))
@@ -279,7 +329,7 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
         await self.manager._delete_source_points(mock_client, "/path/to/file.py")
         mock_client.delete.assert_called_once()
 
-    async def test_get_embeddings_batching(self) -> None:
+    async def test_get_embeddings_batching_and_validation_errors(self) -> None:
         texts = [f"Text chunk {i}" for i in range(250)]
         mock_response = MagicMock(embeddings=[[0.1, 0.2, 0.3, 0.4]] * 100)
         mock_response_rem = MagicMock(embeddings=[[0.1, 0.2, 0.3, 0.4]] * 50)
@@ -294,7 +344,18 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
         assert len(embeddings) == 250
         assert self.manager._ollama_client.embed.call_count == 3
 
-    async def test_add_directory_cap_counts_only_added_and_warns_once(self) -> None:
+        # Wrong vector count
+        self.manager._ollama_client.embed.side_effect = None
+        self.manager._ollama_client.embed.return_value = MagicMock(embeddings=[[0.1, 0.2, 0.3, 0.4]])
+        with pytest.raises(RAGError, match="returned 1 vectors for 2 inputs"):
+            await self.manager._get_embeddings(["a", "b"])
+
+        # Wrong embedding dimension
+        self.manager._ollama_client.embed.return_value = MagicMock(embeddings=[[0.1, 0.2]])
+        with pytest.raises(RAGError, match="dimension mismatch"):
+            await self.manager._get_embeddings(["a"])
+
+    async def test_add_directory_cap_counts_remaining_skipped_and_sets_truncated(self) -> None:
         sub_dir = self.rag_dir / "cap_dir"
         sub_dir.mkdir()
         (sub_dir / "00_ignored.bin").write_bytes(b"\x00\x01")
@@ -312,9 +373,61 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
         ):
             results = await self.manager.add_directory(str(sub_dir))
 
-        assert results["added"] == 1
-        assert results["skipped"] == 1
+        assert results == {"added": 1, "failed": 0, "skipped": 3, "truncated": True}
         mock_warn.assert_called_once()
+
+    async def test_real_qdrant_local_lifecycle_search_threshold_and_delete(self) -> None:
+        """Integration test against real local-mode Qdrant (mocking only Ollama embeddings)."""
+        with tempfile.TemporaryDirectory() as docs_tmp:
+            docs_dir = Path(docs_tmp)
+            alpha_file = docs_dir / "alpha.md"
+            beta_file = docs_dir / "beta.md"
+            alpha_file.write_text("Alpha architecture guide for vector search.", encoding="utf-8")
+            beta_file.write_text("Beta unrelated culinary recipe notes.", encoding="utf-8")
+
+            async def fake_embed(texts: list[str]) -> list[list[float]]:
+                vectors: list[list[float]] = []
+                for text in texts:
+                    if "Alpha" in text or "vector" in text:
+                        vectors.append([1.0, 0.0, 0.0, 0.0])
+                    else:
+                        vectors.append([0.0, 1.0, 0.0, 0.0])
+                return vectors
+
+            await self.manager.acreate_database("real_db")
+            await self.manager.aload_database("real_db")
+            assert self.manager.current_database == "real_db"
+
+            with patch.object(RAGManager, "_get_embeddings", side_effect=fake_embed):
+                add_alpha = await self.manager.add_file(str(alpha_file))
+                assert add_alpha == {"file": str(alpha_file.resolve()), "chunks": 1}
+                await self.manager.add_file(str(beta_file))
+                # Re-indexing alpha_file must replace existing points rather than duplicating them.
+                await self.manager.add_file(str(alpha_file))
+
+                dbs = await self.manager.alist_databases()
+                assert dbs == [{"name": "real_db", "chunks": 2, "active": True}]
+
+                # Default score_threshold=None returns both documents ordered by cosine similarity.
+                hits = await self.manager.search("vector search", top_k=5)
+                assert len(hits) == 2
+                assert hits[0]["filename"] == "alpha.md"
+                assert hits[0]["source"] == str(alpha_file.resolve())
+                assert hits[0]["content"] == "Alpha architecture guide for vector search."
+                assert hits[0]["score"] > 0.99
+                assert hits[1]["filename"] == "beta.md"
+                assert hits[1]["score"] < 0.01
+
+                # Explicit score_threshold filters out orthogonal/low-similarity hits.
+                self.settings.score_threshold = 0.5
+                filtered_hits = await self.manager.search("vector search", top_k=5)
+                assert len(filtered_hits) == 1
+                assert filtered_hits[0]["filename"] == "alpha.md"
+
+            await self.manager.adelete_database("real_db")
+            assert self.manager.current_database is None
+            assert not (self.rag_dir / "real_db").exists()
+            await self.manager.aclose()
 
 
 if __name__ == "__main__":

@@ -1,109 +1,55 @@
 from __future__ import annotations
 
-import tempfile
 import unittest
-from pathlib import Path
 
 import pytest
 
 from ollama_agent.core.resource_manager import (
-    BaseFileStoreManager,
     require_text,
+    resolve_from_matches,
     resolve_unique_match,
 )
 
 
-class ItemNotFoundError(Exception):
+class ItemDomainError(RuntimeError):
     pass
 
 
-class AmbiguousItemError(Exception):
-    pass
-
-
-class ItemValidationError(Exception):
-    pass
-
-
-class DummyFileManager(BaseFileStoreManager[str]):
-    _ext = ".txt"
-    items: dict[str, str]
-
-    def __init__(self, base_dir: Path) -> None:
-        super().__init__(base_dir)
-        self.items = {}
-
-    def get(self, item_id: str) -> str:
-        path = self._path(item_id)
-        if not path.is_file():
-            raise FileNotFoundError(str(path))
-        return path.read_text()
-
-    def find_matches(self, prefix: str) -> list[tuple[str, str]]:
-        if prefix == "invalid!":
-            raise ValueError("Invalid prefix")
-        return [(k, v) for k, v in self.items.items() if k.startswith(prefix)]
-
-    def list_all(self) -> list[tuple[str, str]]:
-        return list(self.items.items())
-
-    def delete(self, item_id: str) -> None:
-        self._path(item_id).unlink()
-
-
-class TestResourceManager(unittest.TestCase):
-    """Unit tests for BaseFileStoreManager."""
-
-    def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.base_path = Path(self.temp_dir.name)
-        self.mgr = DummyFileManager(self.base_path)
-
-    def tearDown(self) -> None:
-        self.temp_dir.cleanup()
-
-    def test_base_dir_created_automatically(self) -> None:
-        sub = self.base_path / "nested" / "dir"
-        DummyFileManager(sub)
-        assert sub.is_dir()
-
-    def test_path_resolution_within_base_dir(self) -> None:
-        resolved = self.mgr._path("test_item")
-        assert resolved == (self.base_path / "test_item.txt").resolve()
+class TestResourceManagerHelpers(unittest.TestCase):
+    """Unit tests for require_text, resolve_unique_match, and resolve_from_matches."""
 
     def test_require_text_valid(self) -> None:
         assert require_text("  hello world  ", "Field", ValueError) == "hello world"
 
     def test_require_text_empty_raises(self) -> None:
-        with pytest.raises(ValueError) as cm:
+        with pytest.raises(ValueError, match="Name cannot be empty"):
             require_text("   ", "Name", ValueError)
-        assert "Name cannot be empty" in str(cm.value)
 
     def test_resolve_unique_match_success(self) -> None:
         match = resolve_unique_match(
             [("id1", "val1")],
             "id1",
             label="Item",
-            error=ItemNotFoundError,
+            error=ItemDomainError,
         )
         assert match == ("id1", "val1")
 
     def test_resolve_unique_match_not_found_raises(self) -> None:
-        with pytest.raises(ItemNotFoundError):
+        with pytest.raises(ItemDomainError, match="Item not found: missing"):
             resolve_unique_match(
                 [],
                 "missing",
                 label="Item",
-                error=ItemNotFoundError,
+                error=ItemDomainError,
             )
 
     def test_resolve_unique_match_ambiguous_raises(self) -> None:
-        with pytest.raises(AmbiguousItemError):
+        with pytest.raises(ItemDomainError, match="Ambiguous prefix: id -> id1, id2"):
             resolve_unique_match(
                 [("id1", "v1"), ("id2", "v2")],
                 "id",
                 label="Item",
-                error=AmbiguousItemError,
+                error=ItemDomainError,
             )
 
     def test_resolve_unique_match_exact_match_takes_precedence(self) -> None:
@@ -111,44 +57,29 @@ class TestResourceManager(unittest.TestCase):
             [("test", "v1"), ("test-all", "v2")],
             "test",
             label="Item",
-            error=AmbiguousItemError,
+            error=ItemDomainError,
         )
         assert match == ("test", "v1")
 
-    def test_manager_resolve_success(self) -> None:
-        self.mgr.items["tool-a"] = "alpha"
-        res = self.mgr.resolve(
-            "tool-a",
-            label="Item",
-            error=ItemNotFoundError,
-        )
-        assert res == ("tool-a", "alpha")
+    def test_resolve_from_matches_success_and_errors(self) -> None:
+        items = {"tool-a": "alpha", "tool-b": "beta"}
 
-    def test_manager_resolve_not_found_raises(self) -> None:
-        with pytest.raises(ItemNotFoundError):
-            self.mgr.resolve(
-                "missing",
-                label="Item",
-                error=ItemNotFoundError,
-            )
+        def finder(prefix: str) -> list[tuple[str, str]]:
+            if prefix == "invalid!":
+                raise ValueError("Invalid prefix")
+            return [(k, v) for k, v in items.items() if k.startswith(prefix)]
 
-    def test_manager_resolve_ambiguous_raises(self) -> None:
-        self.mgr.items["tool-a"] = "alpha"
-        self.mgr.items["tool-b"] = "beta"
-        with pytest.raises(AmbiguousItemError):
-            self.mgr.resolve(
-                "tool",
-                label="Item",
-                error=AmbiguousItemError,
-            )
+        assert resolve_from_matches(finder, "tool-a", label="Item", error=ItemDomainError) == ("tool-a", "alpha")
 
-    def test_manager_resolve_validation_error_raises(self) -> None:
-        with pytest.raises(ItemValidationError):
-            self.mgr.resolve(
-                "invalid!",
-                label="Item",
-                error=ItemValidationError,
-            )
+        with pytest.raises(ItemDomainError, match="Item not found: missing"):
+            resolve_from_matches(finder, "missing", label="Item", error=ItemDomainError)
+
+        with pytest.raises(ItemDomainError, match="Ambiguous prefix"):
+            resolve_from_matches(finder, "tool", label="Item", error=ItemDomainError)
+
+        with pytest.raises(ItemDomainError, match="Invalid prefix") as exc_info:
+            resolve_from_matches(finder, "invalid!", label="Item", error=ItemDomainError)
+        assert isinstance(exc_info.value.__cause__, ValueError)
 
 
 if __name__ == "__main__":

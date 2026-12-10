@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
+import functools
 import os
 import shutil
 import subprocess
 import sys
+import time
+
+_GMEM_MOVEABLE_ZEROINIT = 0x0042
+_CF_UNICODETEXT = 13
+_OPEN_CLIPBOARD_ATTEMPTS = 3
+_OPEN_CLIPBOARD_RETRY_DELAY = 0.02
 
 
 class ClipboardError(Exception):
@@ -35,6 +43,23 @@ def _configure_win32_clipboard(u32: ctypes.CDLL, k32: ctypes.CDLL) -> None:
     k32.GlobalFree.restype = ctypes.c_void_p
 
 
+@functools.lru_cache(maxsize=1)
+def _get_win32_libs() -> tuple[ctypes.CDLL, ctypes.CDLL]:
+    u32: ctypes.CDLL = ctypes.WinDLL("user32")  # type: ignore[attr-defined]
+    k32: ctypes.CDLL = ctypes.WinDLL("kernel32")  # type: ignore[attr-defined]
+    _configure_win32_clipboard(u32, k32)
+    return u32, k32
+
+
+def _open_win32_clipboard(u32: ctypes.CDLL) -> None:
+    for attempt in range(_OPEN_CLIPBOARD_ATTEMPTS):
+        if u32.OpenClipboard(None):
+            return
+        if attempt + 1 < _OPEN_CLIPBOARD_ATTEMPTS:
+            time.sleep(_OPEN_CLIPBOARD_RETRY_DELAY)
+    raise ClipboardError("Could not open the Windows clipboard")
+
+
 def _detect_linux_clipboard_cmd(
     wayland_cmd: list[str],
     xclip_cmd: list[str],
@@ -42,10 +67,11 @@ def _detect_linux_clipboard_cmd(
 ) -> list[str]:
     if (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("WAYLAND_SOCKET")) and shutil.which(wayland_cmd[0]):
         return wayland_cmd
-    if shutil.which("xclip"):
-        return xclip_cmd
-    if shutil.which("xsel"):
-        return xsel_cmd
+    if os.environ.get("DISPLAY"):
+        if shutil.which("xclip"):
+            return xclip_cmd
+        if shutil.which("xsel"):
+            return xsel_cmd
     raise ClipboardError(f"No clipboard command found (install {wayland_cmd[0]}, xclip or xsel)")
 
 
@@ -102,14 +128,12 @@ def _paste_via_command(cmd: list[str]) -> str:
 
 
 def _copy_win32(text: str) -> None:
-    u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32  # type: ignore[attr-defined]
-    _configure_win32_clipboard(u32, k32)
-    if not u32.OpenClipboard(None):
-        raise ClipboardError("Could not open the Windows clipboard")
+    u32, k32 = _get_win32_libs()
+    _open_win32_clipboard(u32)
     try:
         u32.EmptyClipboard()
         encoded = text.encode("utf-16-le") + b"\x00\x00"
-        h_mem = k32.GlobalAlloc(0x0042, len(encoded))
+        h_mem = k32.GlobalAlloc(_GMEM_MOVEABLE_ZEROINIT, len(encoded))
         if not h_mem:
             raise ClipboardError("GlobalAlloc failed")
         if not (p_mem := k32.GlobalLock(h_mem)):
@@ -119,7 +143,7 @@ def _copy_win32(text: str) -> None:
             ctypes.memmove(p_mem, encoded, len(encoded))
         finally:
             k32.GlobalUnlock(h_mem)
-        if not u32.SetClipboardData(13, h_mem):
+        if not u32.SetClipboardData(_CF_UNICODETEXT, h_mem):
             k32.GlobalFree(h_mem)
             raise ClipboardError("SetClipboardData failed while copying to the clipboard")
     finally:
@@ -127,12 +151,10 @@ def _copy_win32(text: str) -> None:
 
 
 def _paste_win32() -> str:
-    u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32  # type: ignore[attr-defined]
-    _configure_win32_clipboard(u32, k32)
-    if not u32.OpenClipboard(None):
-        raise ClipboardError("Could not open the Windows clipboard")
+    u32, k32 = _get_win32_libs()
+    _open_win32_clipboard(u32)
     try:
-        if not (h_mem := u32.GetClipboardData(13)):
+        if not (h_mem := u32.GetClipboardData(_CF_UNICODETEXT)):
             raise ClipboardError("GetClipboardData failed while reading the clipboard")
         if not (p_mem := k32.GlobalLock(h_mem)):
             raise ClipboardError("GlobalLock failed while reading the clipboard")
@@ -176,3 +198,13 @@ def get_system_clipboard() -> str:
     if sys.platform == "win32":
         return _paste_win32()
     raise ClipboardError(f"Unsupported platform: {sys.platform}")
+
+
+async def copy_to_system_clipboard_async(text: str) -> None:
+    """Copy text to the OS system clipboard without blocking the event loop."""
+    await asyncio.to_thread(copy_to_system_clipboard, text)
+
+
+async def get_system_clipboard_async() -> str:
+    """Retrieve text from the OS system clipboard without blocking the event loop."""
+    return await asyncio.to_thread(get_system_clipboard)

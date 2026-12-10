@@ -11,7 +11,7 @@ from typing import Any
 
 import yaml
 
-from ..core import WINDOWS_RESERVED_NAMES, BaseFileStoreManager, atomic_write_text, require_text
+from ..core import WINDOWS_RESERVED_NAMES, atomic_write_text, require_text
 from ..i18n import _
 from ..settings.paths import BUILTIN_SKILLS_DIR, SKILLS_DIR
 
@@ -24,7 +24,7 @@ _MAX_SKILL_DESC_LEN = 1024
 _MAX_SKILL_COMPAT_LEN = 500
 _SKILL_FILENAME = "SKILL.md"
 
-_FRONTMATTER_CLOSE = re.compile(r"^---[ \t]*\r?\n", re.MULTILINE)
+_FRONTMATTER_CLOSE = re.compile(r"^---[ \t]*(?:\r?\n|$)", re.MULTILINE)
 
 
 @dataclass(slots=True)
@@ -136,7 +136,7 @@ def _read_skill(skill_dir: Path) -> SkillInfo:
     return SkillInfo(name=name, description=description, content=raw)
 
 
-class SkillManager(BaseFileStoreManager[SkillInfo]):
+class SkillManager:
     """Manages skills persisted as subdirectories with SKILL.md files."""
 
     def __init__(
@@ -144,7 +144,8 @@ class SkillManager(BaseFileStoreManager[SkillInfo]):
         skills_dir: Path = SKILLS_DIR,
         builtin_skills_dir: Path = BUILTIN_SKILLS_DIR,
     ) -> None:
-        super().__init__(skills_dir)
+        self.base_dir = skills_dir.resolve()
+        self.base_dir.mkdir(parents=True, exist_ok=True)
         self.builtin_dir = builtin_skills_dir.resolve()
 
     def _path(self, item_id: str) -> Path:
@@ -171,16 +172,6 @@ class SkillManager(BaseFileStoreManager[SkillInfo]):
                 except (ValueError, OSError) as exc:
                     logger.warning("Skipping invalid skill %s: %s", d.name, exc)
         return skills
-
-    def get(self, item_id: str) -> SkillInfo:
-        """Load a single skill by name. Raise FileNotFoundError if missing."""
-        user_dir = self._path(item_id)
-        if user_dir.is_dir():
-            return _read_skill(user_dir)
-        builtin_skill_dir = self.builtin_dir / user_dir.name
-        if builtin_skill_dir.is_dir():
-            return _read_skill(builtin_skill_dir)
-        raise FileNotFoundError(str(user_dir))
 
     def find_matches(self, prefix: str) -> list[tuple[str, SkillInfo]]:
         """Return all skills whose name starts with *prefix*."""
@@ -215,8 +206,11 @@ class SkillManager(BaseFileStoreManager[SkillInfo]):
             raise ValueError(_("Skill description exceeds 1024 characters: {path}", path=skill_file))
         clean_inst = require_text(instructions, _("Instructions"), ValueError)
 
-        if skill_dir.exists() and not overwrite:
-            raise FileExistsError(_("Skill already exists: {skill_id}", skill_id=clean_name))
+        if skill_dir.exists():
+            if not skill_dir.is_dir():
+                raise ValueError(_("Skill path exists and is not a directory: {path}", path=skill_dir))
+            if not overwrite:
+                raise FileExistsError(_("Skill already exists: {skill_id}", skill_id=clean_name))
 
         frontmatter = yaml.safe_dump(
             {"name": clean_name, "description": clean_desc},

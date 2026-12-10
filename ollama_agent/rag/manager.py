@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
 import uuid
 from pathlib import Path
@@ -79,12 +80,69 @@ SUPPORTED_RAG_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 
+SUPPORTED_RAG_FILENAMES: frozenset[str] = frozenset(
+    {
+        "dockerfile",
+        "makefile",
+        "readme",
+        "license",
+        "licence",
+        "changelog",
+        "procfile",
+        "justfile",
+        "gemfile",
+        "rakefile",
+        "vagrantfile",
+        "containerfile",
+        "cmakelists.txt",
+        ".env.example",
+        ".gitignore",
+        ".dockerignore",
+        ".editorconfig",
+    }
+)
+
+_EXCLUDED_RAG_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "build",
+        "dist",
+        "site",
+    }
+)
+
 # Bounds a single `add_directory` batch so pointing it at a virtualenv or a data dump
 # cannot embed an unbounded tree.
 MAX_INDEXED_FILES = 2000
+MAX_RAG_FILE_SIZE = 10 * 1024 * 1024
 _EMBEDDING_BATCH_SIZE = 100
 
-_REQUIRED_PAYLOAD_KEYS: frozenset[str] = frozenset({"content", "filename"})
+_REQUIRED_PAYLOAD_KEYS: frozenset[str] = frozenset({"content", "filename", "source"})
+
+
+def _is_supported_rag_file(path: Path) -> bool:
+    """Return whether *path* is an indexable text file by extension or filename."""
+    return path.suffix.lower() in SUPPORTED_RAG_EXTENSIONS or path.name.lower() in SUPPORTED_RAG_FILENAMES
+
+
+def _walk_files(root: Path) -> list[Path]:
+    """Walk *root* deterministically while pruning build/VCS/virtualenv directories."""
+    collected: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _EXCLUDED_RAG_DIRS)
+        base = Path(dirpath)
+        for filename in sorted(filenames):
+            file_path = base / filename
+            if file_path.is_file():
+                collected.append(file_path)
+    return collected
 
 
 class RAGError(RuntimeError):
@@ -156,6 +214,10 @@ class RAGManager:
             )
         return dbs
 
+    async def alist_databases(self) -> list[dict[str, Any]]:
+        """List all available RAG databases without blocking the event loop."""
+        return await asyncio.to_thread(self.list_databases)
+
     def create_database(self, name: str) -> str:
         """Create a new RAG database."""
         name = _validate_name(name)
@@ -187,6 +249,10 @@ class RAGManager:
         logger.info("Created RAG database: %s", name)
         return name
 
+    async def acreate_database(self, name: str) -> str:
+        """Create a new RAG database without blocking the event loop."""
+        return await asyncio.to_thread(self.create_database, name)
+
     def delete_database(self, name: str) -> None:
         """Delete a RAG database."""
         name = _validate_name(name)
@@ -202,6 +268,10 @@ class RAGManager:
         # Remove directory
         shutil.rmtree(db_path)
         logger.info("Deleted RAG database: %s", name)
+
+    async def adelete_database(self, name: str) -> None:
+        """Delete a RAG database without blocking the event loop."""
+        await asyncio.to_thread(self.delete_database, name)
 
     def load_database(self, name: str) -> None:
         """Load a RAG database for use."""
@@ -220,6 +290,10 @@ class RAGManager:
         self._current_db = name
         logger.info("Loaded RAG database: %s", name)
 
+    async def aload_database(self, name: str) -> None:
+        """Load a RAG database without blocking the event loop."""
+        await asyncio.to_thread(self.load_database, name)
+
     def unload(self) -> None:
         """Unload the current database."""
         if self._client is not None:
@@ -229,7 +303,7 @@ class RAGManager:
 
     async def aclose(self) -> None:
         """Release every client owned by this manager."""
-        self.unload()
+        await asyncio.to_thread(self.unload)
         if self._ollama_client is not None:
             await self._ollama_client.close()  # type: ignore[no-untyped-call]
             self._ollama_client = None
@@ -293,16 +367,24 @@ class RAGManager:
         if not path.is_dir():
             raise RAGError(_("Not a directory: {dir_path}", dir_path=dir_path))
 
-        results: dict[str, int] = {"added": 0, "failed": 0, "skipped": 0}
-        files = await asyncio.to_thread(lambda: [p for p in sorted(path.rglob("*")) if p.is_file()])
+        results: dict[str, Any] = {"added": 0, "failed": 0, "skipped": 0, "truncated": False}
+        files = await asyncio.to_thread(_walk_files, path)
 
-        for file_path in files:
-            if file_path.suffix.lower() not in SUPPORTED_RAG_EXTENSIONS:
+        for idx, file_path in enumerate(files):
+            if not _is_supported_rag_file(file_path):
                 results["skipped"] += 1
                 continue
 
             if results["added"] >= MAX_INDEXED_FILES:
-                logger.warning("Reached the %d file cap; skipping the rest of %s", MAX_INDEXED_FILES, path)
+                remaining = len(files) - idx
+                results["skipped"] += remaining
+                results["truncated"] = True
+                logger.warning(
+                    "Reached the %d file cap; skipping %d remaining files in %s",
+                    MAX_INDEXED_FILES,
+                    remaining,
+                    path,
+                )
                 break
 
             # Isolate per-file failures: one bad file (or a transient embedder error)
@@ -337,16 +419,18 @@ class RAGManager:
         # Get query embedding
         query_embedding = (await self._get_embeddings([query]))[0]
 
-        # Prefer stable API across qdrant-client versions
+        query_kwargs: dict[str, Any] = {
+            "collection_name": self.COLLECTION_NAME,
+            "query": query_embedding,
+            "limit": limit,
+            "with_payload": True,
+        }
+        if self.settings.score_threshold is not None:
+            query_kwargs["score_threshold"] = float(self.settings.score_threshold)
+
         # Qdrant local mode is blocking, so it must not run on the event loop.
         try:
-            response = await asyncio.to_thread(
-                client.query_points,
-                collection_name=self.COLLECTION_NAME,
-                query=query_embedding,
-                limit=limit,
-                with_payload=True,
-            )
+            response = await asyncio.to_thread(client.query_points, **query_kwargs)
         except Exception as e:
             raise RAGError(_("Failed to query vector database: {e}", e=e)) from e
 
@@ -368,6 +452,8 @@ class RAGManager:
                 {
                     "content": payload["content"],
                     "filename": payload["filename"],
+                    "source": payload["source"],
+                    "score": float(hit.score),
                 }
             )
         return results
@@ -437,10 +523,20 @@ class RAGManager:
         return splitter.split_text(text)
 
     def _read_file(self, path: Path) -> str:
-        """Read file content as UTF-8."""
-        if path.suffix.lower() not in SUPPORTED_RAG_EXTENSIONS:
+        """Read file content as UTF-8, enforcing supported types and file size limits."""
+        if not _is_supported_rag_file(path):
             raise RAGError(_("Unsupported file type: {file_path}", file_path=path))
         try:
+            file_size = path.stat().st_size
+            if file_size > MAX_RAG_FILE_SIZE:
+                raise RAGError(
+                    _(
+                        "File too large: {file_path} ({file_size} bytes, limit is {max_file_size} bytes)",
+                        file_path=path,
+                        file_size=file_size,
+                        max_file_size=MAX_RAG_FILE_SIZE,
+                    )
+                )
             return path.read_text(encoding="utf-8")
         except UnicodeDecodeError as e:
             raise RAGError(_("Could not decode file: {path}", path=path)) from e

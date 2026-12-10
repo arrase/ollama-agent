@@ -3,27 +3,29 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
-from ..agent import AgentRuntime
+if TYPE_CHECKING:
+    from ..agent import AgentRuntime
 
 
 class StreamingRenderer(ABC):
     """Abstract base class for streaming renderers."""
 
+    _EVENT_HANDLERS: ClassVar[dict[str, str]] = {
+        "text_delta": "on_text_delta",
+        "reasoning_delta": "on_reasoning_delta",
+        "tool_call": "on_tool_call",
+        "tool_output": "on_tool_output",
+        "error": "on_error",
+        "warning": "on_warning",
+    }
+
     def on_event(self, event: dict[str, Any]) -> None:
         """Dispatch event to type-specific handler."""
-        handlers = {
-            "text_delta": self.on_text_delta,
-            "reasoning_delta": self.on_reasoning_delta,
-            "tool_call": self.on_tool_call,
-            "tool_output": self.on_tool_output,
-            "error": self.on_error,
-            "warning": self.on_warning,
-        }
-        handler = handlers.get(event["type"])
-        if handler is not None:
-            handler(event)
+        handler_name = self._EVENT_HANDLERS.get(event["type"])
+        if handler_name is not None:
+            getattr(self, handler_name)(event)
 
     @abstractmethod
     def on_text_delta(self, event: dict[str, Any]) -> None:

@@ -5,11 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from ..core import require_text, resolve_unique_match
 from ..i18n import _
-from .manager import RAGError, RAGManager
+from .manager import MAX_INDEXED_FILES, RAGError, RAGManager
 
 
 @dataclass
@@ -84,9 +85,8 @@ def unload_rag_database(ctx: RAGContext) -> None:
 async def add_rag_file(ctx: RAGContext, file_path: str) -> None:
     """Add a file to the current RAG database."""
     result = await ctx.rag_manager.add_file(file_path)
-    ctx.console.print(
-        f"[green]✓ {_('Added to RAG: {file} ({chunks} chunks)', file=result['file'], chunks=result['chunks'])}[/green]"
-    )
+    msg = _("Added to RAG: {file} ({chunks} chunks)", file=escape(result["file"]), chunks=result["chunks"])
+    ctx.console.print(f"[green]✓ {msg}[/green]")
 
 
 async def add_rag_directory(ctx: RAGContext, dir_path: str) -> None:
@@ -95,13 +95,20 @@ async def add_rag_directory(ctx: RAGContext, dir_path: str) -> None:
     added = result["added"]
     skipped = result["skipped"]
     failed = result["failed"]
+    truncated = result["truncated"]
     msg = _("Added {added} files (skipped: {skipped}, failed: {failed})", added=added, skipped=skipped, failed=failed)
     if failed > 0 and added == 0:
         ctx.console.print(f"[red]✕ {msg}[/red]")
-    elif failed > 0:
+    elif failed > 0 or truncated:
         ctx.console.print(f"[yellow]⚠ {msg}[/yellow]")
     else:
         ctx.console.print(f"[green]✓ {msg}[/green]")
+    if truncated:
+        cap_msg = _(
+            "Indexing stopped at the {limit} file limit; remaining files were skipped.",
+            limit=MAX_INDEXED_FILES,
+        )
+        ctx.console.print(f"[yellow]{cap_msg}[/yellow]")
 
 
 def show_rag_status(ctx: RAGContext) -> None:

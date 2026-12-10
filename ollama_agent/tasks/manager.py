@@ -12,8 +12,6 @@ import yaml
 
 from ..core import (
     DEFAULT_REASONING_EFFORT,
-    BaseFileStoreManager,
-    ReasoningEffortValue,
     atomic_write_text,
     render_prompt_template,
     validate_identifier,
@@ -108,7 +106,7 @@ class Task:
     title: str
     prompt: str
     model: str
-    reasoning_effort: ReasoningEffortValue = DEFAULT_REASONING_EFFORT
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT
     inputs: dict[str, TaskInput] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -155,14 +153,16 @@ class Task:
         return render_prompt_template(self.prompt, context)
 
 
-class TaskManager(BaseFileStoreManager[Task]):
+class TaskManager:
     """Manages task persistence using YAML files."""
 
-    _ext: str = ".yaml"
-    not_found_label: str = "task_id"
-
     def __init__(self, tasks_dir: Path = TASKS_DIR) -> None:
-        super().__init__(tasks_dir)
+        self.base_dir = tasks_dir.resolve()
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+
+    def _path(self, item_id: str) -> Path:
+        valid_id = validate_identifier(item_id, "task_id")
+        return (self.base_dir / f"{valid_id}.yaml").resolve()
 
     def save(self, task_id: str, task: Task, *, overwrite: bool = False) -> str:
         """Save a task and return its ID."""
@@ -187,7 +187,7 @@ class TaskManager(BaseFileStoreManager[Task]):
 
     def find_matches(self, prefix: str) -> list[tuple[str, Task]]:
         """Return all tasks whose id starts with prefix."""
-        prefix = validate_identifier(prefix, self.not_found_label)
+        prefix = validate_identifier(prefix, "task_id")
         return sorted(self._collect_tasks(prefix), key=lambda x: x[0])
 
     def get(self, item_id: str) -> Task:

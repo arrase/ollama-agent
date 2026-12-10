@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sys
 import threading
-from typing import Any
+import time
+from typing import TYPE_CHECKING, Any
 
 from rich.console import Console
 from rich.live import Live
@@ -14,18 +16,24 @@ from rich.markdown import Markdown
 from rich.markup import escape
 from rich.padding import Padding
 
-from ..agent import AgentRuntime
 from ..i18n import _
 from .base import StreamingRenderer
 from .interrupts import (
     InterruptGroup,
     PendingAction,
+    build_approval_options,
     build_decision,
     build_resume_payload,
+    extract_execute_command,
+    parse_custom_reply,
     parse_interrupts,
 )
 
+if TYPE_CHECKING:
+    from ..agent import AgentRuntime
+
 _CANCELLED = object()
+_MARKDOWN_FLUSH_INTERVAL = 0.08
 
 
 class ConsoleStreamingRenderer(StreamingRenderer):
@@ -35,18 +43,33 @@ class ConsoleStreamingRenderer(StreamingRenderer):
         self.console = console
         self.live = Live(console=console, refresh_per_second=10)
         self._text: list[str] = []
+        self._text_dirty = False
+        self._last_render_time = float("-inf")
         self._banner_shown = False
         self._reasoning = False
         self._live_active = False
+
+    def _flush_markdown(self, *, force: bool = False) -> None:
+        if not self._text_dirty:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_render_time) < _MARKDOWN_FLUSH_INTERVAL:
+            return
+        self.live.update(Padding(Markdown("".join(self._text)), (0, 0, 0, 4)))
+        self._last_render_time = now
+        self._text_dirty = False
 
     def _toggle_live(self, *, start: bool) -> None:
         if start and not self._live_active:
             self.live.start()
             self._live_active = True
+            self._last_render_time = float("-inf")
         elif not start and self._live_active:
+            self._flush_markdown(force=True)
             self.live.stop()
             self._live_active = False
             self._text.clear()
+            self._text_dirty = False
 
     def _end_reasoning(self) -> None:
         if self._reasoning:
@@ -60,7 +83,8 @@ class ConsoleStreamingRenderer(StreamingRenderer):
             self._banner_shown = True
         self._toggle_live(start=True)
         self._text.append(event["content"])
-        self.live.update(Padding(Markdown("".join(self._text)), (0, 0, 0, 4)))
+        self._text_dirty = True
+        self._flush_markdown()
 
     def on_reasoning_delta(self, event: dict[str, Any]) -> None:
         content = event["content"]
@@ -91,6 +115,7 @@ class ConsoleStreamingRenderer(StreamingRenderer):
         self.console.print(f"  [yellow]✦ {prefix}{tool_msg}[/yellow]")
 
     def on_tool_output(self, event: dict[str, Any]) -> None:
+        self._end_reasoning()
         self._toggle_live(start=False)
         prefix = self._agent_prefix(event)
         suffix = f" ({_('{output_len} chars', output_len=event['output_len'])})"
@@ -116,18 +141,23 @@ class ConsoleStreamingRenderer(StreamingRenderer):
         loop = asyncio.get_running_loop()
         future: asyncio.Future[str] = loop.create_future()
 
+        def _set_result(value: str) -> None:
+            if not future.done():
+                future.set_result(value)
+
+        def _set_exception(exc: Exception) -> None:
+            if not future.done():
+                future.set_exception(exc)
+
         def _read() -> None:
-            # Every input() failure is forwarded to the awaiting coroutine. KeyboardInterrupt
-            # is listed explicitly instead of catching BaseException, which would also swallow
-            # SystemExit and stop the interpreter from unwinding.
             try:
                 value = input()
             except Exception as exc:  # noqa: BLE001
-                loop.call_soon_threadsafe(future.set_exception, exc)
-            except KeyboardInterrupt as exc:
-                loop.call_soon_threadsafe(future.set_exception, exc)
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_set_exception, exc)
             else:
-                loop.call_soon_threadsafe(future.set_result, value)
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_set_result, value)
 
         threading.Thread(target=_read, daemon=True, name="ollama-agent-approval").start()
         return await future
@@ -138,34 +168,12 @@ class ConsoleStreamingRenderer(StreamingRenderer):
 
     @staticmethod
     def _format_args(action: PendingAction) -> str:
-        if action.name == "execute" and list(action.args) == ["command"]:
-            return f"$ {action.args['command']}"
-        return json.dumps(action.args, ensure_ascii=False, default=str)
-
-    @staticmethod
-    def _available_options(allowed: set[str]) -> tuple[list[str], list[str]]:
-        labels: list[str] = []
-        keys: list[str] = []
-        if "approve" in allowed:
-            labels.append(_("Approve (y)"))
-            keys.append("y")
-        if "edit" in allowed:
-            labels.append(_("Edit (e)"))
-            keys.append("e")
-        if "respond" in allowed:
-            labels.append(_("Respond directly (d)"))
-            keys.append("d")
-        if "reject" in allowed:
-            labels.append(_("Reject (n)"))
-            keys.append("n")
-            labels.append(_("Reject with reason (r)"))
-            keys.append("r")
-        if "approve" in allowed:
-            labels.append(_("Allow Session (a)"))
-            keys.append("a")
-        labels.append(_("Cancel (c)"))
-        keys.append("c")
-        return labels, keys
+        command, extra = extract_execute_command(action)
+        if command is not None and not extra:
+            return f"$ {command}"
+        if command is not None:
+            return f"$ {command} ({json.dumps(extra, ensure_ascii=False, default=str)})"
+        return json.dumps(extra, ensure_ascii=False, default=str)
 
     def _print_action_details(self, action: PendingAction, *, step: int, total: int) -> None:
         progress = f" ({step}/{total})" if total > 1 else ""
@@ -235,11 +243,12 @@ class ConsoleStreamingRenderer(StreamingRenderer):
             return None
 
     async def _prompt_edit_args(self, action: PendingAction) -> dict[str, Any] | None:
-        if action.name == "execute":
+        command, extra = extract_execute_command(action)
+        if command is not None and not extra:
             self.console.print(f"  {_('New command (empty to cancel edit):')} ", end="")
             self.console.file.flush()
             new_cmd = (await self._prompt()).strip()
-            return {**action.args, "command": new_cmd} if new_cmd else None
+            return {"command": new_cmd} if new_cmd else None
 
         current_json = json.dumps(action.args, indent=2, ensure_ascii=False, default=str)
         self.console.print(f"  {_('Current arguments (JSON):')}\n{escape(current_json)}")
@@ -262,21 +271,21 @@ class ConsoleStreamingRenderer(StreamingRenderer):
     async def _resolve_choice(
         self,
         action: PendingAction,
-        choice: str,
+        action_id: str,
         pending_allows: set[str],
     ) -> dict[str, Any] | None:
-        if choice == "a":
+        if action_id == "allow":
             decision = build_decision(action, "allow")
             pending_allows.add(action.name)
             return decision
-        if choice in ("y", "n"):
-            return build_decision(action, "approve" if choice == "y" else "reject")
-        if choice == "r":
+        if action_id in ("approve", "reject"):
+            return build_decision(action, action_id)
+        if action_id == "reject_reason":
             self.console.print(f"  {_('Reason:')} ", end="")
             self.console.file.flush()
             reason = (await self._prompt()).strip()
             return build_decision(action, "reject", reason=reason)
-        if choice == "d":
+        if action_id == "respond":
             return await self._read_respond_decision(action)
         edited = await self._prompt_edit_args(action)
         return build_decision(action, "edit", edited_args=edited) if edited is not None else None
@@ -293,7 +302,10 @@ class ConsoleStreamingRenderer(StreamingRenderer):
             return await self._prompt_respond(action, step=step, total=total)
 
         self._print_action_details(action, step=step, total=total)
-        labels, keys = self._available_options(set(action.allowed_decisions))
+        options = build_approval_options(action)
+        option_by_key = {opt.key: opt for opt in options}
+        labels = [escape(opt.label) for opt in options]
+        keys = [opt.key for opt in options]
         prompt_msg = f"  {_('Choose action:')} {' / '.join(labels)}: "
 
         while True:
@@ -301,13 +313,14 @@ class ConsoleStreamingRenderer(StreamingRenderer):
             self.console.file.flush()
             try:
                 choice = (await self._prompt()).strip().lower()
-                if choice == "c":
-                    return None
-                if choice not in keys:
+                selected = option_by_key.get(choice)
+                if selected is None:
                     invalid_msg = _("Invalid choice. Valid options: {options}", options=", ".join(keys))
                     self.console.print(f"  [red]{invalid_msg}[/red]")
                     continue
-                decision = await self._resolve_choice(action, choice, pending_allows)
+                if selected.action_id == "cancel":
+                    return None
+                decision = await self._resolve_choice(action, selected.action_id, pending_allows)
             except EOFError:
                 return None
             if decision is not None:
@@ -318,14 +331,10 @@ class ConsoleStreamingRenderer(StreamingRenderer):
         self.console.print(f"  {_('Response:')} ", end="")
         self.console.file.flush()
         try:
-            raw = (await self._prompt()).strip()
+            raw = await self._prompt()
         except EOFError:
             return _CANCELLED
-        try:
-            parsed: object = json.loads(raw)
-        except json.JSONDecodeError:
-            return raw
-        return parsed
+        return parse_custom_reply(raw)
 
     async def handle_interrupt(self, event: dict[str, Any], runtime: AgentRuntime) -> dict[str, Any] | None:
         self._toggle_live(start=False)
