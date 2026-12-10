@@ -128,12 +128,9 @@ Even though a subagent's internal token stream and intermediate reasoning remain
 
 === "Interactive REPL (TUI)"
     ```text
-      ⚙ [code-reviewer] task
-      ⚙ [code-reviewer] read_file
-      ✓ [code-reviewer] output received (4120 chars)
-      ⚙ [code-reviewer] grep
-      ✓ [code-reviewer] output received (185 chars)
-      ✓ [code-reviewer] output received (1540 chars)
+    │ ✓ [code-reviewer] task  Review auth module for security issues · 1540 chars · 3.2s
+    │ ✓ [code-reviewer] read_file  src/auth/jwt.py · 4120 chars · 12ms
+    │ ✓ [code-reviewer] grep  verify_token (src/) · 185 chars · 9ms
     ```
 
 === "Command Line (CLI)"

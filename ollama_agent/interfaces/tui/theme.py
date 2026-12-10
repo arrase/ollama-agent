@@ -4,7 +4,6 @@ from __future__ import annotations
 
 BG_CANVAS = "#0d1117"
 FG_PRIMARY = "#e6edf3"
-FG_STRONG = "#f0f6fc"
 FG_SECONDARY = "#8b949e"
 FG_MUTED = "#6e7681"
 BORDER_DEFAULT = "#30363d"

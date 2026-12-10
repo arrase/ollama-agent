@@ -45,7 +45,7 @@ flowchart TD
 | :--- | :--- | :--- |
 | **Primary Use Case** | Deep exploration, pair programming, debugging | Scripts, cron jobs, git hooks, one-off questions |
 | **Session Memory** | Stateful multi-turn history saved to SQLite | Ephemeral single-turn (exits immediately on finish) |
-| **User Interface** | Full TUI with syntax highlighting, modals, & status bar | Standard terminal output (`stdout`), pipe-friendly |
+| **User Interface** | Full TUI with syntax highlighting, docked panels, & status bar | Standard terminal output (`stdout`), pipe-friendly |
 | **Tool Approvals** | Docked bottom approval panel (`y`/`e`/`n`/`r`/`d`/`a`/`c`) | Interactive CLI prompts (aborts in non-TTY unless `-y` / `--yolo`) |
 | **Prompt Queuing** | Submit follow-up prompts while streaming | Not applicable |
 | **Tab Completion** | 3-level completion for commands, models, files | Bash / Zsh shell autocompletion |
@@ -81,8 +81,8 @@ The interactive workspace is organized into four core visual areas:
 3. **Conversation View & Live Activity Timeline**:
    - **Right-Aligned User Turns**: Each submitted prompt renders inside a full-width right-aligned turn band with a blue accent edge, cleanly separating your instructions from agent output.
    - **Left-Aligned Agent Turns & Activity Rail**: Agent responses anchor on the left with a continuous vertical activity rail uniting:
-     - **Collapsible Thinking Blocks**: For reasoning models (such as DeepSeek-R1, Qwen 2.5/3, or Gemma 4), chain-of-thought traces fold into collapsible blocks showing live elapsed duration (e.g., `Thought process · 0.8s`).
-     - **Unified Single-Line Tool Timeline**: Each tool call renders as a single live line transitioning from an amber spinner (`⠋`) to `✓` or `✗`, complete with a concise key argument summary, output size, execution duration, and—when reviewed through HITL—merged `Approved` / `Allowed` / `Edited` tags right on the tool line.
+     - **Collapsible Thinking Blocks**: For reasoning models (such as DeepSeek-R1, Qwen 2.5/3, or Gemma 4), chain-of-thought traces fold into collapsible blocks showing animated progress while reasoning and elapsed duration upon completion (e.g., `Thought process · 0.8s`).
+     - **Unified Single-Line Tool Timeline**: Each tool call renders as a single live line transitioning from an amber spinner (`⠋`) to `✓` or `✗`, complete with a concise key argument summary, output size, execution duration, and—when reviewed through HITL—merged `Approved` / `Allowed for session & approved` / `Edited` tags right on the tool line.
      - **2-Line `ask_user` Q&A Cards**: Interactive clarifying questions preserve both the question and your reply inline (`💬 <question>` followed by `↳ <answer>`).
    - **Refined GitHub Dark Markdown**: Final answers stream in GitHub-flavored Markdown with blue inline code pills, syntax-highlighted code fences, styled blockquotes, bullet/numbered lists, and crisp tables.
 

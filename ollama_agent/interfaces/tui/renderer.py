@@ -82,5 +82,5 @@ class _TUIStreamingRenderer(StreamingRenderer):
 
     def close(self) -> None:
         self._timer.stop()
-        self.widget.finish_generation()
+        self.widget.finish_generation(preserve_active=self.last_interrupt is not None)
         self._do_scroll()

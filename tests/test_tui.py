@@ -1995,6 +1995,88 @@ class TestOllamaAgentApp(unittest.IsolatedAsyncioTestCase):
                     assert input_container.region.x == input_container.styles.margin.left
                     assert input_container.region.width == expected_input_width
 
+    async def test_tool_call_pre_mount_stop_orphan_isolation_and_subagent_resume(self) -> None:
+        repl_mock = make_mock_repl()
+        app = OllamaAgentApp(repl_mock)
+        async with app.run_test() as pilot:
+            chat_scroll, agent_msg = app.mount_turn_widgets("Run subagent")
+
+            # 1. finish_generation() before ToolCallMessage.on_mount() must never leak a spinner timer
+            pre_mount_tool = agent_msg.add_tool_call("read_file", summary="a.py", call_id="c-early")
+            agent_msg.finish_generation()
+            await pilot.pause()
+            assert pre_mount_tool._status == "stopped"
+            assert pre_mount_tool._spinner_timer is None
+            assert "•" in str(pre_mount_tool.render())
+
+            # 2. Orphan complete_tool_call with mismatched call_id must NOT hijack an active outer task
+            outer_task = agent_msg.add_tool_call("task", agent="reviewer", summary="Check PR", call_id="c-task")
+            await pilot.pause()
+            orphan = agent_msg.complete_tool_call(42, agent="helper", name="grep", call_id="c-unknown")
+            await pilot.pause()
+            assert orphan is not outer_task
+            assert outer_task._status == "running"
+            assert outer_task in agent_msg._active_tools
+
+            # 3. Interrupt pause preserves active outer task and resume deduplicates by call_id
+            agent_msg.finish_generation(preserve_active=True)
+            assert outer_task._spinner_timer is None
+            assert outer_task._status == "running"
+            resumed = agent_msg.add_tool_call("task", agent="reviewer", summary="Check PR", call_id="c-task")
+            await pilot.pause()
+            assert resumed is outer_task
+            assert outer_task._spinner_timer is not None
+            assert len(list(agent_msg.query(ToolCallMessage))) == 3
+
+            # 4. Completing outer task finishes cleanly and stale pending approvals clear on finish_generation
+            agent_msg.complete_tool_call(320, agent="reviewer", name="task", call_id="c-task", duration_ms=1200)
+            assert outer_task._status == "ok"
+            agent_msg.add_approval_outcome(
+                variant="approved",
+                tool_name="write_file",
+                arg_summary="stale.txt",
+                outcome_label="Approved",
+            )
+            assert len(agent_msg._pending_approvals) == 1
+            agent_msg.finish_generation()
+            assert agent_msg._pending_approvals == []
+            assert chat_scroll.display
+
+    async def test_approval_panel_edit_outcome_displays_edited_arguments(self) -> None:
+        repl_mock = make_mock_repl()
+        app = OllamaAgentApp(repl_mock)
+        async with app.run_test() as pilot:
+            chat_scroll, agent_msg = app.mount_turn_widgets("Edit command")
+            panel = app.query_one(ApprovalPanel)
+            groups = [
+                InterruptGroup(
+                    interrupt_id="intr-edit",
+                    actions=(
+                        PendingAction(
+                            name="execute",
+                            args={"command": "rm -rf ./tmp"},
+                            allowed_decisions=("approve", "edit", "reject"),
+                        ),
+                    ),
+                )
+            ]
+            with patch.object(app, "_handle_approval_decision", new_callable=AsyncMock):
+                panel.start(groups, scroll=chat_scroll, agent_msg=agent_msg)
+                await pilot.pause()
+                await pilot.press("e")
+                await pilot.pause()
+                inp = panel.query_one("#approval-input", Input)
+                inp.value = "ls -la ./tmp"
+                await pilot.press("enter")
+                await pilot.pause()
+
+            outcomes = list(agent_msg.query(ApprovalOutcomeMessage))
+            assert len(outcomes) == 1
+            rendered = str(outcomes[0].render())
+            assert "ls -la ./tmp" in rendered
+            assert "rm -rf ./tmp" not in rendered
+            assert "Edited" in rendered
+
 
 class TestOllamaREPLUnit(unittest.IsolatedAsyncioTestCase):
     """Unit tests for OllamaREPL helper methods and lifecycle."""

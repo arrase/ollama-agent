@@ -208,7 +208,6 @@ class OllamaAgentApp(App[None]):
             prompt_char.styles.color = ACCENT_SKY
 
         self.query_one(AgentHeader).update_header()
-        self.refresh_welcome()
 
     def _update_queue_ui(self) -> None:
         footer = self.query_one(AgentFooter)

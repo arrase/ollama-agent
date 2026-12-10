@@ -145,7 +145,7 @@ async def _resume_slash_session(app: Any, args: list[str], scroll: ScrollableCon
         agent_msg = AgentResponse()
         await scroll.mount(agent_msg)
         app.show_approval_panel({"type": "interrupt", "interrupts": pending}, scroll, agent_msg)
-    app.sync_welcome(show=not (bool(scroll.children) or bool(pending)))
+    app.sync_welcome(show=not scroll.children)
     app._deferred_scroll()
 
 

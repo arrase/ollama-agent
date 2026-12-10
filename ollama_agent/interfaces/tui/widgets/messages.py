@@ -30,7 +30,9 @@ _MS_PER_SECOND = 1000
 _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 _SPINNER_INTERVAL = 0.1
 
-_OUTCOME_STYLES: dict[str, tuple[str, str]] = {
+OutcomeVariant = Literal["approved", "edited", "rejected", "allowed", "answered", "cancelled", "info"]
+
+_OUTCOME_STYLES: dict[OutcomeVariant, tuple[str, str]] = {
     "approved": (ACCENT_EMERALD, "✓"),
     "edited": (ACCENT_AMBER, "✎"),
     "rejected": (ACCENT_CORAL, "✗"),
@@ -39,7 +41,7 @@ _OUTCOME_STYLES: dict[str, tuple[str, str]] = {
     "cancelled": (ACCENT_CORAL, "✗"),
     "info": (FG_SECONDARY, "•"),
 }
-_MERGEABLE_VARIANTS = frozenset({"approved", "allowed", "edited"})
+_MERGEABLE_VARIANTS: frozenset[OutcomeVariant] = frozenset({"approved", "allowed", "edited"})
 
 
 def _format_duration(duration_ms: int | None) -> str:
@@ -70,9 +72,9 @@ class ApprovalOutcomeMessage(Static):
 
     def __init__(
         self,
-        summary: str,
+        summary: str = "",
         *,
-        variant: str = "info",
+        variant: OutcomeVariant = "info",
         tool_name: str | None = None,
         agent_name: str | None = None,
         arg_summary: str = "",
@@ -80,11 +82,11 @@ class ApprovalOutcomeMessage(Static):
         question: str = "",
         **kwargs: Any,
     ) -> None:
-        self.variant = variant
+        self.variant: OutcomeVariant = variant
         self.tool_name = tool_name
         self.agent_name = agent_name
         self.outcome_label = outcome_label
-        self.mergeable = variant in _MERGEABLE_VARIANTS and tool_name is not None
+        self.mergeable = variant in _MERGEABLE_VARIANTS and tool_name is not None and bool(outcome_label)
 
         prefix = f"[{ACCENT_STEALTH}]{escape(f'[{agent_name}]')}[/{ACCENT_STEALTH}] " if agent_name else ""
         if question:
@@ -93,7 +95,7 @@ class ApprovalOutcomeMessage(Static):
                 f"  [{FG_MUTED}]↳[/{FG_MUTED}] [bold {ACCENT_SKY}]{escape(summary)}[/bold {ACCENT_SKY}]"
             )
         elif tool_name and outcome_label:
-            color, icon = _OUTCOME_STYLES.get(variant, _OUTCOME_STYLES["info"])
+            color, icon = _OUTCOME_STYLES[variant]
             arg_part = f"  [{FG_SECONDARY}]{escape(arg_summary)}[/{FG_SECONDARY}]" if arg_summary else ""
             markup = (
                 f"[bold {color}]{icon}[/bold {color}] {prefix}"
@@ -101,8 +103,8 @@ class ApprovalOutcomeMessage(Static):
                 f"[{FG_MUTED}]·[/{FG_MUTED}] [{color}]{escape(outcome_label)}[/{color}]"
             )
         else:
-            color, icon = _OUTCOME_STYLES.get(variant, _OUTCOME_STYLES["info"])
-            markup = f"[bold {color}]{icon}[/bold {color}] [{color}]{escape(summary)}[/{color}]"
+            color, icon = _OUTCOME_STYLES[variant]
+            markup = f"[bold {color}]{icon}[/bold {color}] {prefix}[{color}]{escape(summary)}[/{color}]"
 
         super().__init__(markup, **kwargs)
         self.add_class("activity-step")
@@ -119,7 +121,7 @@ class ToolCallMessage(Static):
         summary: str = "",
         call_id: str | None = None,
         approval_tag: str = "",
-        approval_variant: str = "approved",
+        approval_variant: OutcomeVariant = "approved",
         **kwargs: Any,
     ) -> None:
         self.tool_name = tool_name
@@ -127,8 +129,8 @@ class ToolCallMessage(Static):
         self.summary = summary
         self.call_id = call_id
         self.approval_tag = approval_tag
-        self.approval_variant = approval_variant
-        self._status: Literal["running", "ok", "error"] = "running"
+        self.approval_variant: OutcomeVariant = approval_variant
+        self._status: Literal["running", "ok", "error", "stopped"] = "running"
         self._output_len: int | None = None
         self._duration_ms: int | None = None
         self._frame = 0
@@ -137,8 +139,7 @@ class ToolCallMessage(Static):
         self.add_class("activity-step")
 
     def on_mount(self) -> None:
-        if self._status == "running":
-            self._spinner_timer = self.set_interval(_SPINNER_INTERVAL, self._tick_spinner)
+        self.resume_spinner()
 
     def on_unmount(self) -> None:
         self.stop_spinner()
@@ -147,10 +148,20 @@ class ToolCallMessage(Static):
         self._frame = (self._frame + 1) % len(_SPINNER_FRAMES)
         self.update(self._format_markup())
 
+    def resume_spinner(self) -> None:
+        if self._status == "running" and self._spinner_timer is None and self.is_attached:
+            self._spinner_timer = self.set_interval(_SPINNER_INTERVAL, self._tick_spinner)
+
     def stop_spinner(self) -> None:
         if self._spinner_timer is not None:
             self._spinner_timer.stop()
             self._spinner_timer = None
+
+    def stop(self) -> None:
+        self.stop_spinner()
+        if self._status == "running":
+            self._status = "stopped"
+            self.update(self._format_markup())
 
     def complete(
         self,
@@ -170,6 +181,8 @@ class ToolCallMessage(Static):
             return f"[{ACCENT_AMBER}]{_SPINNER_FRAMES[self._frame]}[/{ACCENT_AMBER}]", FG_PRIMARY
         if self._status == "ok":
             return f"[{ACCENT_EMERALD}]✓[/{ACCENT_EMERALD}]", FG_PRIMARY
+        if self._status == "stopped":
+            return f"[{FG_MUTED}]•[/{FG_MUTED}]", FG_SECONDARY
         return f"[{ACCENT_CORAL}]✗[/{ACCENT_CORAL}]", ACCENT_CORAL
 
     def _format_markup(self) -> str:
@@ -293,12 +306,20 @@ class AgentResponse(Container):
             self.current_text_widget.update("".join(self._text_chunks))
         self._last_text_update = time.monotonic()
 
-    def finish_generation(self) -> None:
+    def on_unmount(self) -> None:
+        self.finish_generation()
+
+    def finish_generation(self, *, preserve_active: bool = False) -> None:
         self.flush_text()
         self._stop_thinking_animation()
+        if preserve_active:
+            for tool in self._active_tools:
+                tool.stop_spinner()
+            return
         for tool in self._active_tools:
-            tool.stop_spinner()
+            tool.stop()
         self._active_tools.clear()
+        self._pending_approvals.clear()
 
     def _reset_active_stream(self) -> None:
         self.flush_text()
@@ -307,11 +328,12 @@ class AgentResponse(Container):
         self.current_thinking_text = None
         self.current_text_widget = None
 
-    def _consume_pending_approval(self, name: str, agent: str | None) -> tuple[str, str]:
+    def _consume_pending_approval(self, name: str, agent: str | None) -> tuple[str, OutcomeVariant]:
         for idx, outcome in enumerate(self._pending_approvals):
             if outcome.tool_name == name and outcome.agent_name == agent:
                 self._pending_approvals.pop(idx)
-                outcome.remove()
+                if outcome.parent is not None:
+                    outcome.remove()
                 return outcome.outcome_label, outcome.variant
         return "", "approved"
 
@@ -326,11 +348,12 @@ class AgentResponse(Container):
             for idx, widget in enumerate(self._active_tools):
                 if widget.call_id == call_id:
                     return self._active_tools.pop(idx)
+            return None
         for idx in range(len(self._active_tools) - 1, -1, -1):
             widget = self._active_tools[idx]
             if widget.agent_name == agent and (name is None or widget.tool_name == name):
                 return self._active_tools.pop(idx)
-        return self._active_tools.pop() if self._active_tools else None
+        return None
 
     def add_tool_call(
         self,
@@ -342,6 +365,11 @@ class AgentResponse(Container):
     ) -> ToolCallMessage:
         self._reset_active_stream()
         self._has_activity = True
+        if call_id:
+            for existing in self._active_tools:
+                if existing.call_id == call_id:
+                    existing.resume_spinner()
+                    return existing
         approval_tag, approval_variant = self._consume_pending_approval(name, agent)
         widget = ToolCallMessage(
             tool_name=name,
@@ -398,9 +426,9 @@ class AgentResponse(Container):
 
     def add_approval_outcome(
         self,
-        summary: str,
+        summary: str = "",
         *,
-        variant: str = "info",
+        variant: OutcomeVariant = "info",
         tool_name: str | None = None,
         agent_name: str | None = None,
         arg_summary: str = "",

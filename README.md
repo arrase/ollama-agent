@@ -154,7 +154,7 @@ The interactive terminal interface is built with **Textual** and **Rich** to pro
 ## ✨ Key Features
 
 ### 🛡️ Human-in-the-Loop (HITL), YOLO & Stealth Modes
-- **Action Approval Dialog**: Sensitive tool operations (running shell commands, writing/editing files) require keyboard confirmation (`y` approve, `n` reject, `a` allow for session, `c` cancel).
+- **Docked Action Approval Panel**: Sensitive tool operations (running shell commands, writing/editing/deleting files, external MCP tools) pause for keyboard confirmation (`y` approve, `e` edit arguments, `n` reject, `r` reject with reason, `a` allow for session, `c`/`Esc` cancel), and agents can ask inline clarifying questions via `ask_user`.
 - **YOLO Mode (`-y` / `/yolo`)**: Bypass confirmation pauses for fully autonomous agent runs.
 - **Stealth Mode (`-s` / `/stealth`)**: Run conversations in-memory without saving conversation turns or checkpoints to SQLite history.
 

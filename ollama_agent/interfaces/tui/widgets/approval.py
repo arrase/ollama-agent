@@ -27,7 +27,7 @@ from ..theme import (
 )
 from .footer import AgentFooter
 from .input import ReplInput
-from .messages import AgentResponse
+from .messages import AgentResponse, OutcomeVariant
 
 _ApprovalView = Literal["menu", "reject_reason", "edit_command", "edit_json", "respond", "custom"]
 
@@ -48,10 +48,6 @@ class _ReviewStep:
     group_index: int
     action: PendingAction | None = None
     custom_payload: Any = None
-
-
-def _action_prefix(action: PendingAction) -> str:
-    return f"[{action.agent_name}] " if action.agent_name else ""
 
 
 def _format_arg_lines(args: dict[str, Any]) -> list[str]:
@@ -228,9 +224,9 @@ class ApprovalPanel(Container):
         app._clear_approval_state()
 
         if agent_msg is not None:
+            agent_msg.finish_generation()
             if action is not None:
                 agent_msg.add_approval_outcome(
-                    f"{_action_prefix(action)}{action.name} — {_('Cancelled')}",
                     variant="cancelled",
                     tool_name=action.name,
                     agent_name=action.agent_name,
@@ -352,7 +348,7 @@ class ApprovalPanel(Container):
         parts = [f"[bold {ACCENT_SKY}]💬 {_('Agent Question')}{self._progress_suffix()}[/bold {ACCENT_SKY}]"]
         if action.agent_name:
             parts.append(f"[bold {ACCENT_STEALTH}]{escape(f'[{action.agent_name}]')}[/bold {ACCENT_STEALTH}]")
-        question = str(action.args.get("question", "")).strip()
+        question = str(action.args.get("question") or "").strip()
         if not question:
             parts.append(f"[bold {ACCENT_SKY}]{escape(action.name)}[/bold {ACCENT_SKY}]")
         self.query_one(_HEADER_ID, Static).update(" [dim]·[/dim] ".join(parts))
@@ -396,7 +392,7 @@ class ApprovalPanel(Container):
         if action.name == "execute":
             self._open_input_view(
                 "edit_command",
-                value=str(action.args.get("command", "")),
+                value=str(action.args.get("command") or ""),
                 placeholder=_("Edit command — Enter to run, Esc to back"),
                 footer_mode="input",
             )
@@ -418,18 +414,24 @@ class ApprovalPanel(Container):
         decision: dict[str, Any],
         outcome: str,
         *,
-        variant: str,
+        variant: OutcomeVariant,
     ) -> None:
         step = self._current_step()
         self._group_responses[step.group_index].append(decision)
         if self._agent_msg is not None:
-            arg_summary = summarize_tool_args(action.name, action.args)
+            edited = decision.get("edited_action")
+            eff_name = action.name
+            eff_args = action.args
+            if isinstance(edited, dict):
+                if "name" in edited:
+                    eff_name = str(edited["name"])
+                if isinstance(edited.get("args"), dict):
+                    eff_args = edited["args"]
             self._agent_msg.add_approval_outcome(
-                f"{_action_prefix(action)}{action.name} — {outcome}",
                 variant=variant,
-                tool_name=action.name,
+                tool_name=eff_name,
                 agent_name=action.agent_name,
-                arg_summary=arg_summary,
+                arg_summary=summarize_tool_args(eff_name, eff_args),
                 outcome_label=outcome,
             )
         self._advance_or_finish()
@@ -518,11 +520,11 @@ class ApprovalPanel(Container):
                 )
             else:
                 label = (
-                    f"{_action_prefix(action)}{_('Answer:')} {answer}"
+                    f"{_('Answer:')} {answer}"
                     if "question" in action.args
-                    else f"{_action_prefix(action)}{action.name} — {_('Response:')} {answer}"
+                    else f"{action.name} — {_('Response:')} {answer}"
                 )
-                self._agent_msg.add_approval_outcome(label, variant="answered")
+                self._agent_msg.add_approval_outcome(label, variant="answered", agent_name=action.agent_name)
         self._advance_or_finish()
 
     def _submit_custom(self, value: str) -> None:

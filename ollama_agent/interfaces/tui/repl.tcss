@@ -7,6 +7,7 @@ $bg-highlight: #1f3a5f;
 $border-subtle: #21262d;
 $border-rail: #30363d;
 $border-default: #30363d;
+$border-approval: #d29922;
 $fg-primary: #e6edf3;
 $fg-strong: #f0f6fc;
 $fg-secondary: #8b949e;
@@ -340,7 +341,7 @@ ApprovalPanel, #approval-panel {
     height: auto;
     max-height: 50%;
     background: $bg-surface;
-    border: round #d29922;
+    border: round $border-approval;
     margin: 0 2 1 2;
     padding: 0 1;
     layout: vertical;
@@ -356,7 +357,7 @@ ApprovalPanel.question-mode, #approval-panel.question-mode {
 }
 
 .approval-title {
-    color: #d29922;
+    color: $border-approval;
     text-style: bold;
     height: auto;
     margin: 0;
