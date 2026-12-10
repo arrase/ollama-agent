@@ -25,6 +25,7 @@ from ollama_agent.agent.builtin_tools import get_tool_timeout, set_tool_timeout 
 from ollama_agent.i18n import set_locale  # noqa: E402
 from ollama_agent.interfaces.commands.dispatch import REPLEnvironment  # noqa: E402
 from ollama_agent.interfaces.tui import OllamaREPL  # noqa: E402
+from ollama_agent.settings import HITLSettings  # noqa: E402
 
 
 def recording_console() -> Console:
@@ -56,17 +57,25 @@ def make_mock_runtime(**overrides: Any) -> MagicMock:
     runtime._ensure_graph = AsyncMock()
     runtime.reload = AsyncMock()
     runtime.graph.aget_state = AsyncMock(return_value=MagicMock(interrupts=[]))
+
+    def _reset_approvals() -> None:
+        runtime.auto_approved_tools.clear()
+
+    runtime.get_pending_interrupts = AsyncMock(return_value=())
+    runtime.reset_session_approvals = MagicMock(side_effect=_reset_approvals)
     runtime.get_thread_messages = AsyncMock(return_value=[])
     runtime.count_effective_tokens = AsyncMock(return_value=0)
     runtime.settings.model.name = "qwen2.5-coder:32b"
     runtime.settings.model.reasoning_effort = "high"
     runtime.settings.model.context_window = 16384
     runtime.settings.runtime.collapse_thinking = True
+    runtime.settings.hitl = HITLSettings()
     runtime.effective_context_window = 16384
     runtime.thread_id = "session_001"
     runtime.last_context_tokens = 512
     runtime.yolo_mode = False
     runtime.stealth_mode = False
+    runtime.interactive = True
     runtime.auto_approved_tools = set()
     for name, value in overrides.items():
         setattr(runtime, name, value)

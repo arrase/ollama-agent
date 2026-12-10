@@ -173,6 +173,31 @@ mentions:
   max_completions: 200
 
 # ------------------------------------------------------------------------------
+# Human-in-the-Loop (HITL) Approval Policies
+# ------------------------------------------------------------------------------
+hitl:
+  # Per-tool approval overrides (merged over sensitive defaults: execute, write_file, edit_file, delete, and MCP tools).
+  # Values: false (skip approval), true (default: approve/edit/reject), or a list of allowed decisions
+  # from: approve, edit, reject, respond.
+  tools: {}
+  #   delete: ["approve", "reject"]
+  #   read_only_mcp_tool: false
+
+  # Token-prefix allowlist for `execute` commands that can run without prompting.
+  # Commands with shell operators (;, &, |, `, $(, <, >, newlines) always prompt.
+  safe_commands: []
+  #   - "git status"
+  #   - "git diff"
+  #   - "pytest"
+
+  # Virtual route paths that trigger approval before reading or writing.
+  # Patterns MUST target mounted routes: /agent/, /skills/, /tasks/, /system_skills/, /project/
+  interrupt_read_paths: []
+  #   - "/agent/MEMORY.md"
+  interrupt_write_paths: []
+  #   - "/skills/**"
+
+# ------------------------------------------------------------------------------
 # Telemetry & Tracing via LangSmith (Optional)
 # ------------------------------------------------------------------------------
 # langsmith:
@@ -199,6 +224,10 @@ subagents:
         args: ["mcp-server-git"]
         env:
           GIT_PYTHON_REFRESH: "quiet"
+    # Optional per-subagent HITL overrides (merged on top of global hitl.tools)
+    interrupt_on: {}
+    #   execute: ["approve", "reject"]
+    #   git_status: false
 ```
 
 ---
@@ -235,11 +264,15 @@ The following table details every configuration key available in `settings.yaml`
 | **`mentions.max_files`** | `int` | `100` | Maximum number of files attached when using directory mentions (`@src/`). |
 | **`mentions.max_total_size`** | `int` | `10485760` *(10 MB)* | Maximum cumulative payload size across all attached files in a prompt. |
 | **`mentions.max_completions`** | `int` | `200` | Maximum autocompletion candidates displayed in the REPL `@` dropdown. |
+| **`hitl.tools`** | `map[string, bool \| list[string]]` | `{}` | Per-tool HITL approval overrides (`false` to skip, `true` for default decisions, or a non-empty subset of `approve`, `edit`, `reject`, `respond`). |
+| **`hitl.safe_commands`** | `list[string]` | `[]` | Token-prefix allowlist of single shell commands for `execute` that run without approval (commands with shell chaining/redirection tokens still prompt). |
+| **`hitl.interrupt_read_paths`** | `list[string]` | `[]` | Mounted virtual route patterns (`/agent/`, `/skills/`, `/tasks/`, `/system_skills/`, `/project/`) requiring approval before read operations. |
+| **`hitl.interrupt_write_paths`** | `list[string]` | `[]` | Mounted virtual route patterns (`/agent/`, `/skills/`, `/tasks/`, `/system_skills/`, `/project/`) requiring approval before write operations. |
 | **`langsmith.api_key`** | `string` | `""` | Optional LangSmith API key for execution tracing. |
 | **`langsmith.tracing`** | `boolean` | `false` | Enable or disable LangSmith trace export. |
 | **`langsmith.project`** | `string` | `""` | Project name in LangSmith to group traces. |
 | **`langsmith.endpoint`** | `string` | `""` | Optional custom LangSmith API endpoint URL (defaults to official cloud endpoint). |
-| **`subagents`** | `list` | `[]` | List of specialized subagents with custom models, prompts, context limits, and MCP servers. |
+| **`subagents`** | `list` | `[]` | List of specialized subagents with custom models, prompts, context limits, MCP servers, and per-subagent `interrupt_on` HITL overrides. |
 
 ---
 
@@ -402,6 +435,89 @@ ollama-agent -e high -p "Analyze this complex concurrency deadlock issue: @logs/
 
 ---
 
+## Human-in-the-Loop (HITL) Approval Policies
+
+By default, Ollama Agent requires interactive approval before executing sensitive built-in tools—**`execute`**, **`write_file`**, **`edit_file`**, and **`delete`**—as well as any attached **MCP tools**. Each interrupted tool defaults to allowing three decisions: `["approve", "edit", "reject"]`.
+
+You can customize these guardrails globally under the `hitl:` section of `~/.ollama-agent/settings.yaml`, and override them per subagent using `subagents[].interrupt_on`.
+
+### Per-Tool Overrides (`hitl.tools`)
+
+Map any built-in or MCP tool name to one of three values:
+
+* **`false`**: Skip interactive approval for this tool (useful for read-only MCP tools you trust).
+* **`true`**: Require approval with the default allowed decisions (`["approve", "edit", "reject"]`).
+* **`list[string]`**: Require approval with a specific non-empty subset of allowed decisions from `approve`, `edit`, `reject`, and `respond`. When `respond` is the sole decision (`["respond"]`), the UI opens a direct response input; when `respond` is mixed with other decisions (e.g. `["approve", "reject", "respond"]`), the approval menu includes a **Respond directly (`d`)** option.
+
+```yaml
+hitl:
+  tools:
+    delete: ["approve", "reject"]     # Disallow editing delete arguments
+    git_log: false                    # Auto-trust a read-only MCP tool
+    read_file: true                   # Explicitly require approval on a built-in tool
+```
+
+### Safe Shell Command Prefixes (`hitl.safe_commands`)
+
+List safe single-command prefixes for `execute` that may run without interrupting:
+
+```yaml
+hitl:
+  safe_commands:
+    - "git status"
+    - "git diff"
+    - "pytest"
+```
+
+* Prefixes are matched **token-by-token** using shell tokenization (`shlex`), so `"git status"` matches `git status -s` without matching `git status-evil`.
+* Any command containing shell chaining, substitution, or redirection tokens (`;`, `&`, `|`, `` ` ``, `$(`, `<`, `>`, or newlines) is **never** treated as safe and always prompts for approval.
+
+### Path-Based Interrupts (`hitl.interrupt_read_paths` & `hitl.interrupt_write_paths`)
+
+Use `interrupt_read_paths` and `interrupt_write_paths` to enforce `FilesystemPermission(..., mode="interrupt")` on specific files or trees (using exact paths or `/**` suffixes):
+
+```yaml
+hitl:
+  interrupt_read_paths:
+    - "/agent/MEMORY.md"
+  interrupt_write_paths:
+    - "/skills/**"
+    - "/tasks/**"
+```
+
+!!! note "Mounted Virtual Routes, Composition & Dynamic Evaluation"
+    `interrupt_read_paths` and `interrupt_write_paths` **only target mounted virtual routes**: `/agent/`, `/skills/`, `/tasks/`, `/system_skills/`, and `/project/` (where `/project/` is mounted when a project `AGENTS.md` lives in an ancestor directory above the current working directory). Patterns outside these five prefixes are rejected during startup schema validation.
+
+    * **Composing with `hitl.tools`**: Path rules compose with tool-level overrides—for example, setting `write_file: false` under `hitl.tools` together with `interrupt_write_paths: ["/agent/**"]` auto-approves normal workspace writes while still pausing any write targeting `/agent/**`.
+    * **Dynamic runtime behavior**: `interrupt_read_paths` and `interrupt_write_paths` evaluate `yolo_mode` (`-y` / `/yolo`), session-scoped `auto_approved_tools`, and subagent `[<agent_name>]` attribution badges dynamically at runtime without requiring a graph reload.
+    * **Read-only protections**: Read-only `deny` paths (`/system_skills/**`, `/agent/AGENTS.md`, `/project/**`) are always blocked directly without prompting for approval, even when YOLO mode is active.
+
+### Per-Subagent Overrides (`subagents[].interrupt_on`)
+
+Each custom subagent can declare an `interrupt_on` mapping using the exact same `bool | list[string]` schema as `hitl.tools`:
+
+```yaml
+subagents:
+  - name: "code-reviewer"
+    description: "Audits code changes and git history."
+    system_prompt: "You are a senior code reviewer."
+    interrupt_on:
+      git_diff: false                 # Trust read-only git_diff inside this subagent
+      execute: ["approve", "reject"]  # Allow approve/reject only for shell commands
+```
+
+Subagent `interrupt_on` entries are merged on top of global `hitl.tools` (subagent keys take precedence while inheriting all other global overrides and sensitive tool defaults). See [Specialized Subagents](subagents.md#per-subagent-hitl-overrides-interrupt_on) for details.
+
+### Interactive Clarifying Questions (`ask_user`)
+
+In interactive sessions (TUI or TTY CLI), the agent and its subagents also have access to the built-in `ask_user` tool (`allowed_decisions: ["respond"]`) to ask brief clarifying questions when blocked by ambiguity:
+
+* **Interactive mode**: Pauses and prompts for a text answer (blue `Agent Question` prompt in TUI/CLI).
+* **YOLO mode (`-y` / `/yolo on`)**: Never pauses execution; `ask_user` returns an autonomous fallback instructing the agent to proceed with reasonable defaults and state its assumptions.
+* **Non-interactive (non-TTY) sessions**: Omitted from both the tool list and system prompt so piped/CI invocations never stall waiting for input.
+
+---
+
 ## Remote Ollama Servers
 
 You do not need to run Ollama on the same machine as Ollama Agent. If you have a dedicated Linux server or desktop with a powerful GPU on your local network, you can run Ollama Agent locally on your laptop and point it to the remote server.
@@ -478,6 +594,7 @@ If this file does not exist, Ollama Agent generates it automatically using bundl
 * `rag`: RAG settings and vector parameters.
 * `rag_active`: Boolean flag indicating whether a knowledge base is currently mounted.
 * `rag_database`: The name of the active RAG database.
+* `interactive`: Boolean flag indicating whether the session is interactive (controls whether clarifying-question instructions for `ask_user` are included).
 
 ### Sandboxing & Traversal Rules
 
@@ -536,6 +653,12 @@ runtime:
   allow_traversal: false
   builtin_tool_timeout: 60
   collapse_thinking: true
+
+hitl:
+  safe_commands:
+    - "git status"
+    - "git diff"
+    - "pytest"
 ```
 
 ### Recipe 2: Remote High-VRAM GPU Workstation

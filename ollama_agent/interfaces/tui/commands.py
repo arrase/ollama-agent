@@ -45,6 +45,7 @@ from .completion import (
     CMD_TASK,
     CMD_YOLO,
 )
+from .widgets.approval import ApprovalPanel
 from .widgets.footer import AgentFooter
 from .widgets.header import AgentHeader
 from .widgets.messages import AgentResponse, UserMessage
@@ -60,7 +61,6 @@ IMMEDIATE_COMMANDS: frozenset[tuple[str, str]] = frozenset(
         (CMD_QUIT, "*"),
         (CMD_QUEUE, "*"),
         (CMD_YOLO, "*"),
-        (CMD_STEALTH, "*"),
         (CMD_MODEL, ""),
         (CMD_MODEL, "list"),
         (CMD_EFFORT, ""),
@@ -130,6 +130,7 @@ async def _resume_slash_session(app: Any, args: list[str], scroll: ScrollableCon
         return
 
     app.repl.runtime.thread_id = resolved
+    app.repl.runtime.reset_session_approvals()
     await scroll.remove_children()
     messages = await app.repl.runtime.get_thread_messages(resolved)
     app.repl.runtime.last_context_tokens = await app.repl.runtime.count_effective_tokens(resolved)
@@ -138,6 +139,11 @@ async def _resume_slash_session(app: Any, args: list[str], scroll: ScrollableCon
     notice = _("Resumed session: {session_id}", session_id=resumed_label)
     app.show_system_notice(f"[bold #38bdf8]✓ {notice}[/bold #38bdf8]")
     app.query_one(AgentHeader).update_header()
+    pending = await app.repl.runtime.get_pending_interrupts(resolved)
+    if pending:
+        agent_msg = AgentResponse()
+        await scroll.mount(agent_msg)
+        app.show_approval_panel({"type": "interrupt", "interrupts": pending}, scroll, agent_msg)
     app._deferred_scroll()
 
 
@@ -361,6 +367,8 @@ async def _execute_repl_command(
         and is_current(args[1].strip(), app.repl.runtime.thread_id)
         and "✓" in output
     ):
+        if app._is_approval_pending:
+            app.query_one(ApprovalPanel).dismiss()
         app.repl._handle_new_session()
         await scroll.remove_children()
         app.query_one(AgentHeader).update_header()

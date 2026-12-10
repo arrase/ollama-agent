@@ -23,7 +23,7 @@ from textual.widgets.option_list import Option
 from textual.worker import Worker
 
 from ...i18n import _
-from ...streaming import extract_action_requests, stream_agent_events
+from ...streaming import parse_interrupts, stream_agent_events
 from ..clipboard import ClipboardError, copy_to_system_clipboard, get_system_clipboard
 from .commands import _CHAT_SCROLL_ID, _is_immediate_command, run_slash_command
 from .completion import (
@@ -37,10 +37,10 @@ from .widgets import (
     AgentFooter,
     AgentHeader,
     AgentResponse,
+    ApprovalPanel,
     PromptQueueWidget,
     ReplInput,
     SystemOutputWidget,
-    ToolApprovalWidget,
     UserMessage,
 )
 
@@ -67,6 +67,12 @@ class OllamaAgentApp(App[None]):
     _is_approval_pending: bool
 
     def action_cancel_generation(self) -> None:
+        if self._is_approval_pending:
+            panel = self.query_one(ApprovalPanel)
+            if panel.in_subview:
+                panel.handle_escape()
+                return
+
         sys_out = self.query_one(SystemOutputWidget)
         if sys_out.display:
             self.clear_system_output()
@@ -79,10 +85,7 @@ class OllamaAgentApp(App[None]):
         if self._is_generating and self._current_worker is not None:
             self._current_worker.cancel()
         elif self._is_approval_pending:
-            for w in self.query(ToolApprovalWidget):
-                if not w._decided:
-                    w._handle_decision("cancel-btn")
-                    return
+            self.query_one(ApprovalPanel).cancel()
 
     def action_cancel_or_quit(self) -> None:
         if self._is_generating or self._is_approval_pending or self._prompt_queue:
@@ -134,6 +137,7 @@ class OllamaAgentApp(App[None]):
         yield OptionList(id=_AUTOCOMPLETE_LIST_ID.lstrip("#"))
         yield PromptQueueWidget(id="prompt-queue")
         yield SystemOutputWidget(id="system-output")
+        yield ApprovalPanel(id="approval-panel")
         with Container(id="input-container"), Horizontal(id="input-bar"):
             yield Static("❯ ", id="prompt-char")
             yield ReplInput(id="repl-input")
@@ -346,20 +350,37 @@ class OllamaAgentApp(App[None]):
             self._post_stream_cleanup = None
             await cleanup()
 
-    async def cancel_approval(self) -> None:
+    def _clear_approval_state(self) -> None:
         self._is_approval_pending = False
         self.query_one(AgentFooter).set_approval(False)
+
+    async def cancel_approval(self) -> None:
+        self._clear_approval_state()
         self.show_system_notice(f"[bold #f87171]🛑 {_('Approval cancelled.')}[/bold #f87171]")
         self.query_one(ReplInput).focus()
         await self._run_post_stream_cleanup()
         self.query_one(AgentHeader).update_header()
         self._process_next_in_queue()
 
-    async def _handle_approval_decision(
-        self, decisions: list[dict[str, Any]], scroll: ScrollableContainer, agent_msg: AgentResponse
+    def show_approval_panel(
+        self,
+        interrupt_event: dict[str, Any],
+        scroll: ScrollableContainer,
+        agent_msg: AgentResponse,
     ) -> None:
-        self._is_approval_pending = False
-        command: Command[Any] = Command(resume={"decisions": decisions})
+        groups = parse_interrupts(interrupt_event)
+        if not groups:
+            return
+        self.query_one(ApprovalPanel).start(groups, scroll=scroll, agent_msg=agent_msg)
+
+    async def _handle_approval_decision(
+        self,
+        resume_map: dict[str, Any],
+        scroll: ScrollableContainer,
+        agent_msg: AgentResponse,
+    ) -> None:
+        self._clear_approval_state()
+        command: Command[Any] = Command(resume=resume_map)
         await self._run_stream(command, scroll, agent_msg)
 
     async def _run_stream(
@@ -395,17 +416,7 @@ class OllamaAgentApp(App[None]):
                 return
 
             if renderer.last_interrupt is not None:
-                action_requests = extract_action_requests(renderer.last_interrupt)
-                self._is_approval_pending = True
-                footer = self.query_one(AgentFooter)
-                footer.set_approval(True)
-                approval_widget = ToolApprovalWidget(
-                    action_requests=action_requests,
-                    app_ref=self,
-                    scroll=scroll,
-                    agent_msg=agent_msg,
-                )
-                await agent_msg.mount(approval_widget)
+                self.show_approval_panel(renderer.last_interrupt, scroll, agent_msg)
                 self._deferred_scroll()
             else:
                 self.query_one(ReplInput).focus()

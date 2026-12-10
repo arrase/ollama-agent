@@ -13,12 +13,16 @@ from typing import Any, Self
 
 from deepagents import FilesystemPermission, create_deep_agent
 from deepagents.backends import CompositeBackend, FilesystemBackend, LocalShellBackend
+from deepagents.backends.protocol import BackendProtocol
 from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT
 from deepagents.middleware.summarization import create_summarization_tool_middleware
+from langchain.agents.middleware import InterruptOnConfig
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-from langgraph.types import Command
+from langgraph.types import Command, Interrupt, StateSnapshot
 
 from ..core import (
     REASONING_HIDE_VALUES,
@@ -39,6 +43,7 @@ from ..settings import (
     MEMORY_PATH,
     SKILLS_DIR,
     TASKS_DIR,
+    HITLSettings,
     Settings,
     ensure_memory_file,
     find_agents_file,
@@ -47,14 +52,23 @@ from ..settings import (
 )
 from .builtin_tools import (
     BUILTIN_TOOLS,
+    ask_user,
     get_rag_manager,
     get_tool_timeout,
     rag_search,
     set_active_thread_id,
 )
 from .environment import SKILL_ROOTS, environment_block
+from .hitl import (
+    build_fs_interrupt_configs,
+    build_interrupt_config,
+    expand_read_only_patterns,
+    is_ask_user_enabled,
+    is_denied_write_call,
+    is_safe_command,
+)
 from .middleware import LiveMemoryMiddleware, stream_tool_events_mw
-from .subagents import build_interrupt_config, build_subagents
+from .subagents import build_subagents
 
 _log = logging.getLogger(__name__)
 
@@ -77,8 +91,15 @@ def _build_backends_and_memory(
     inherit_env: bool,
     has_global_agents: bool,
     project_agents: Path | None,
-) -> tuple[CompositeBackend, list[str], list[FilesystemPermission], LiveMemoryMiddleware]:
-    """Assemble the agent CompositeBackend, memory sources, write permissions, and LiveMemoryMiddleware."""
+    hitl_settings: HITLSettings,
+) -> tuple[
+    CompositeBackend,
+    list[str],
+    list[FilesystemPermission],
+    LiveMemoryMiddleware,
+    dict[str, InterruptOnConfig],
+]:
+    """Assemble the agent CompositeBackend, memory sources, permissions, LiveMemoryMiddleware, and FS interrupts."""
     cwd = Path.cwd().resolve()
     default_backend = LocalShellBackend(
         root_dir=cwd,
@@ -107,12 +128,15 @@ def _build_backends_and_memory(
             read_only_paths.append("/project/**")
 
     backend = CompositeBackend(default=default_backend, routes=routes, artifacts_root="/agent/artifacts")
-    permissions = [FilesystemPermission(operations=["write"], paths=read_only_paths, mode="deny")]
+    permissions = [
+        FilesystemPermission(operations=["write"], paths=expand_read_only_patterns(read_only_paths), mode="deny"),
+    ]
+    fs_interrupt_configs = build_fs_interrupt_configs(hitl_settings, tuple(routes), backend)
     memory_mw = LiveMemoryMiddleware(backend=backend, sources=memory_sources, add_cache_control=True)
-    return backend, memory_sources, permissions, memory_mw
+    return backend, memory_sources, permissions, memory_mw, fs_interrupt_configs
 
 
-def _prepare_instructions(settings: Settings) -> str:
+def _prepare_instructions(settings: Settings, *, interactive: bool = True) -> str:
     base_instructions = load_instructions()
     rag_mgr = get_rag_manager()
     rag_db_name = rag_mgr.current_database if rag_mgr is not None else None
@@ -123,10 +147,71 @@ def _prepare_instructions(settings: Settings) -> str:
         "model": settings.model,
         "rag_active": rag_db_name is not None,
         "rag_database": rag_db_name or "",
+        "interactive": interactive,
     }
     instructions = render_prompt_template(base_instructions, context)
     os_info = environment_block(include_cwd=True)
     return instructions + os_info
+
+
+def _extract_root_interrupts(ns: tuple[str, ...], mode: str, event: Any) -> tuple[Any, ...]:  # noqa: ANN401
+    if mode == "updates" and not ns and isinstance(event, dict) and "__interrupt__" in event:
+        return tuple(event["__interrupt__"])
+    return ()
+
+
+def _interrupted_action_keys(interrupts: Sequence[Interrupt[Any]]) -> list[tuple[str, Any]]:
+    return [
+        (req["name"], req["args"])
+        for intr in interrupts
+        if isinstance(intr.value, dict) and "action_requests" in intr.value
+        for req in intr.value["action_requests"]
+    ]
+
+
+def _matching_paused_tool_call_ids(
+    messages: Sequence[Any],
+    action_keys: Sequence[tuple[str, Any]],
+) -> set[str]:
+    if not action_keys:
+        return set()
+    answered = {msg.tool_call_id for msg in messages if isinstance(msg, ToolMessage)}
+    return {
+        tc_id
+        for msg in messages
+        if isinstance(msg, AIMessage)
+        for tc in msg.tool_calls
+        if (tc_id := tc["id"]) and tc_id not in answered and (tc["name"], tc["args"]) in action_keys
+    }
+
+
+async def _collect_paused_tool_call_ids(
+    snapshot: StateSnapshot,
+    *,
+    thread_id: str,
+    checkpointer: BaseCheckpointSaver[Any],
+) -> set[str]:
+    ids = _matching_paused_tool_call_ids(
+        snapshot.values.get("messages", ()),
+        _interrupted_action_keys(snapshot.interrupts),
+    )
+    for task in snapshot.tasks:
+        if isinstance(task.state, StateSnapshot):
+            ids.update(
+                await _collect_paused_tool_call_ids(
+                    task.state,
+                    thread_id=thread_id,
+                    checkpointer=checkpointer,
+                )
+            )
+        elif task.interrupts:
+            cp = await checkpointer.aget_tuple(
+                {"configurable": {"thread_id": thread_id, "checkpoint_ns": f"{task.name}:{task.id}"}}
+            )
+            if cp is not None:
+                msgs = cp.checkpoint["channel_values"].get("messages", ())
+                ids.update(_matching_paused_tool_call_ids(msgs, _interrupted_action_keys(task.interrupts)))
+    return ids
 
 
 @dataclass(slots=True)
@@ -137,12 +222,14 @@ class AgentRuntime:
     thread_id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
     yolo_mode: bool = field(default=False)
     stealth_mode: bool = field(default=False)
+    interactive: bool = field(default=True)
     auto_approved_tools: set[str] = field(default_factory=set)
     last_context_tokens: int = field(default=0, init=False)
     effective_context_window: int = field(default=0, init=False)
     effective_model_params: dict[str, tuple[Any, str]] = field(default_factory=dict, init=False)
     model: OllamaChatModel | None = field(default=None, init=False, repr=False)
     graph: Any = field(default=None, init=False, repr=False)
+    _paused_tool_call_ids: set[str] = field(default_factory=set, init=False, repr=False)
     _checkpointer: AsyncSqliteSaver | None = field(default=None, init=False, repr=False)
     _memory_checkpointer: MemorySaver | None = field(default=None, init=False, repr=False)
     _checkpointer_stack: contextlib.AsyncExitStack = field(
@@ -156,6 +243,46 @@ class AgentRuntime:
     async def __aexit__(self, *exc: object) -> None:
         await self.aclose()
 
+    def reset_session_approvals(self) -> None:
+        """Clear per-session auto-approvals and paused interrupt tracking."""
+        self.auto_approved_tools.clear()
+        self._paused_tool_call_ids.clear()
+
+    def _should_interrupt_tool(
+        self,
+        request: Any,  # noqa: ANN401
+        permissions: Sequence[FilesystemPermission],
+        backend: BackendProtocol,
+    ) -> bool:
+        tool_call = request.tool_call
+        tool_call_id = tool_call.get("id")
+        if tool_call_id and tool_call_id in self._paused_tool_call_ids:
+            return True
+        tool_name = tool_call["name"]
+        args = tool_call.get("args", {})
+        if is_denied_write_call(tool_name, args, permissions, backend):
+            return False
+        if self.yolo_mode or tool_name in self.auto_approved_tools:
+            return False
+        if tool_name == "execute" and is_safe_command(
+            str(args.get("command", "")),
+            self.settings.hitl.safe_commands,
+        ):
+            return False
+        if tool_call_id:
+            self._paused_tool_call_ids.add(tool_call_id)
+        return True
+
+    def _should_interrupt_ask_user(self, request: Any) -> bool:  # noqa: ANN401
+        tool_call_id = request.tool_call.get("id")
+        if tool_call_id and tool_call_id in self._paused_tool_call_ids:
+            return True
+        if self.yolo_mode:
+            return False
+        if tool_call_id:
+            self._paused_tool_call_ids.add(tool_call_id)
+        return True
+
     async def reload(self) -> None:
         """Tear down existing resources and rebuild the agent graph.
 
@@ -167,10 +294,22 @@ class AgentRuntime:
 
     async def _build_graph(self) -> Any:  # noqa: ANN401
         ms = self.settings.model
-        instructions = await asyncio.to_thread(_prepare_instructions, self.settings)
+        ask_enabled = is_ask_user_enabled(self.interactive, self.settings.hitl.tools)
+        instructions = await asyncio.to_thread(_prepare_instructions, self.settings, interactive=ask_enabled)
+
+        # The filesystem probes run off the event loop: _build_graph re-runs on every
+        # reload (/model, /effort, /ctx, /rag load) and a cold FS would visibly stall the UI.
+        has_global_agents, project_agents = await asyncio.to_thread(_locate_agents_files)
+        backend, memory_sources, permissions, memory_mw, fs_interrupt_configs = _build_backends_and_memory(
+            allow_traversal=self.settings.runtime.allow_traversal,
+            inherit_env=self.settings.runtime.inherit_env,
+            has_global_agents=has_global_agents,
+            project_agents=project_agents,
+            hitl_settings=self.settings.hitl,
+        )
 
         def should_interrupt_tool(request: Any) -> bool:  # noqa: ANN401
-            return not self.yolo_mode and request.tool_call["name"] not in self.auto_approved_tools
+            return self._should_interrupt_tool(request, permissions, backend)
 
         # TaskGroup (not gather) cancels the siblings when one fails: a bad subagent
         # config must not leave MCP stdio subprocesses starting up in the background.
@@ -196,6 +335,11 @@ class AgentRuntime:
                         self.settings.subagents,
                         model_settings=self.settings.model,
                         should_interrupt_tool=should_interrupt_tool,
+                        should_interrupt_ask_user=self._should_interrupt_ask_user,
+                        hitl_tools=self.settings.hitl.tools,
+                        interactive=self.interactive,
+                        fs_interrupt_configs=fs_interrupt_configs,
+                        paused_tool_call_ids=self._paused_tool_call_ids,
                     )
                 )
         except ExceptionGroup as eg:
@@ -214,21 +358,20 @@ class AgentRuntime:
         self.effective_context_window = model.num_ctx
         self.effective_model_params = model.effective_params
 
-        # The filesystem probes run off the event loop: _build_graph re-runs on every
-        # reload (/model, /effort, /ctx, /rag load) and a cold FS would visibly stall the UI.
-        has_global_agents, project_agents = await asyncio.to_thread(_locate_agents_files)
-        backend, memory_sources, permissions, memory_mw = _build_backends_and_memory(
-            allow_traversal=self.settings.runtime.allow_traversal,
-            inherit_env=self.settings.runtime.inherit_env,
-            has_global_agents=has_global_agents,
-            project_agents=project_agents,
+        interrupt_on = build_interrupt_config(
+            mcp_tools,
+            should_interrupt_tool,
+            should_interrupt_ask_user=self._should_interrupt_ask_user,
+            tool_overrides=self.settings.hitl.tools,
+            include_ask_user=ask_enabled,
+            fs_interrupt_configs=fs_interrupt_configs,
+            paused_tool_call_ids=self._paused_tool_call_ids,
         )
-
-        interrupt_on = build_interrupt_config(mcp_tools, should_interrupt_tool)
 
         rag_mgr = get_rag_manager()
         rag_tools = [rag_search] if rag_mgr and rag_mgr.current_database else []
-        tools: list[Any] = [*BUILTIN_TOOLS, *rag_tools, *mcp_tools]
+        interactive_tools = [ask_user] if ask_enabled else []
+        tools: list[Any] = [*BUILTIN_TOOLS, *interactive_tools, *rag_tools, *mcp_tools]
         for sa_spec in subagents:
             sa_spec["middleware"].append(memory_mw)
         if not any(sa_spec["name"] == "general-purpose" for sa_spec in subagents):
@@ -358,6 +501,9 @@ class AgentRuntime:
         set_active_thread_id(target_thread)
         hide_reasoning = self.settings.model.reasoning_effort.lower() in REASONING_HIDE_VALUES
 
+        if not isinstance(prompt, Command):
+            self._paused_tool_call_ids.clear()
+
         try:
             inputs, mention_warnings = self._prepare_stream_inputs(prompt, pinned_skills=pinned_skills)
         except PromptProcessingError as exc:
@@ -368,22 +514,34 @@ class AgentRuntime:
             yield {"type": "warning", "content": warning}
 
         parser = ThinkTagParser()
+        pending_interrupts: list[Any] = []
         async for ns, mode, event in graph.astream(
             inputs,
             config,
-            stream_mode=["messages", "custom"],
+            stream_mode=["messages", "custom", "updates"],
             subgraphs=True,
         ):
+            pending_interrupts.extend(_extract_root_interrupts(ns, mode, event))
             for result in self._handle_stream_event(ns, mode, event, parser, hide_reasoning=hide_reasoning):
                 yield result
 
         for result in parser.flush(hide_reasoning=hide_reasoning):
             yield result
 
-        # Surface pending interrupts (e.g. awaiting tool approval) after the stream ends.
-        state = await graph.aget_state(config)
+        if pending_interrupts:
+            yield {"type": "interrupt", "interrupts": tuple(pending_interrupts)}
+        else:
+            self._paused_tool_call_ids.clear()
+
+    async def get_pending_interrupts(self, thread_id: str) -> tuple[Interrupt[Any], ...]:
+        """Return pending interrupts for *thread_id* and seed paused tool-call IDs."""
+        graph = await self._ensure_graph()
+        state: StateSnapshot = await graph.aget_state({"configurable": {"thread_id": thread_id}}, subgraphs=True)
         if state.interrupts:
-            yield {"type": "interrupt", "interrupts": state.interrupts}
+            self._paused_tool_call_ids.update(
+                await _collect_paused_tool_call_ids(state, thread_id=thread_id, checkpointer=graph.checkpointer)
+            )
+        return state.interrupts
 
     async def get_thread_messages(self, thread_id: str) -> list[Any]:
         """Return the raw stored messages for a thread (empty when unknown)."""

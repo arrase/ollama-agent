@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from types import MappingProxyType
 from typing import Any
-
-from langchain_core.tools import BaseTool
 
 from ..core import create_ollama_chat_model, ensure_model_supports_tools, render_prompt_template
 from ..i18n import _
@@ -14,23 +13,14 @@ from ..settings import (
     ModelSettings,
     SubAgentSettings,
 )
-from .builtin_tools import BUILTIN_TOOLS, get_rag_manager, rag_search
+from .builtin_tools import BUILTIN_TOOLS, ask_user, get_rag_manager, rag_search
 from .environment import SKILL_ROOTS, environment_block
+from .hitl import build_interrupt_config, is_ask_user_enabled
 from .middleware import stream_tool_events_mw
 
+__all__ = ["build_interrupt_config", "build_subagents"]
 
-def build_interrupt_config(
-    mcp_tools: Sequence[BaseTool],
-    should_interrupt_tool: Callable[[Any], bool],
-) -> dict[str, Any]:
-    """Build the ``interrupt_on`` mapping for sensitive built-in and MCP tools."""
-    return {
-        tool_name: {
-            "allowed_decisions": ["approve", "reject"],
-            "when": should_interrupt_tool,
-        }
-        for tool_name in ("execute", "write_file", "edit_file", *(t.name for t in mcp_tools))
-    }
+_EMPTY_OVERRIDES: Mapping[str, bool | Sequence[str]] = MappingProxyType({})
 
 
 async def build_subagents(
@@ -38,10 +28,24 @@ async def build_subagents(
     *,
     model_settings: ModelSettings,
     should_interrupt_tool: Callable[[Any], bool],
+    should_interrupt_ask_user: Callable[[Any], bool] | None = None,
+    hitl_tools: Mapping[str, bool | Sequence[str]] = _EMPTY_OVERRIDES,
+    interactive: bool = True,
+    fs_interrupt_configs: Mapping[str, Any] | None = None,
+    paused_tool_call_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Convert ``SubAgentSettings`` into dicts for ``create_deep_agent(subagents=...)``."""
     return [
-        await _build_spec(sa, model_settings=model_settings, should_interrupt_tool=should_interrupt_tool)
+        await _build_spec(
+            sa,
+            model_settings=model_settings,
+            should_interrupt_tool=should_interrupt_tool,
+            should_interrupt_ask_user=should_interrupt_ask_user,
+            hitl_tools=hitl_tools,
+            interactive=interactive,
+            fs_interrupt_configs=fs_interrupt_configs,
+            paused_tool_call_ids=paused_tool_call_ids,
+        )
         for sa in subagent_settings
     ]
 
@@ -51,6 +55,11 @@ async def _build_spec(
     *,
     model_settings: ModelSettings,
     should_interrupt_tool: Callable[[Any], bool],
+    should_interrupt_ask_user: Callable[[Any], bool] | None = None,
+    hitl_tools: Mapping[str, bool | Sequence[str]] = _EMPTY_OVERRIDES,
+    interactive: bool = True,
+    fs_interrupt_configs: Mapping[str, Any] | None = None,
+    paused_tool_call_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Build a single subagent spec dict."""
     if not sa.name:
@@ -92,7 +101,18 @@ async def _build_spec(
     tools = await load_subagent_mcp_tools(sa.name, sa.mcp_servers) if sa.mcp_servers else []
     rag_mgr = get_rag_manager()
     rag_tools = [rag_search] if rag_mgr and rag_mgr.current_database else []
-    spec["tools"] = [*BUILTIN_TOOLS, *rag_tools, *tools]
-    spec["interrupt_on"] = build_interrupt_config(tools, should_interrupt_tool)
+    merged_overrides: dict[str, bool | Sequence[str]] = {**hitl_tools, **sa.interrupt_on}
+    ask_enabled = is_ask_user_enabled(interactive, merged_overrides)
+    interactive_tools = [ask_user] if ask_enabled else []
+    spec["tools"] = [*BUILTIN_TOOLS, *interactive_tools, *rag_tools, *tools]
+    spec["interrupt_on"] = build_interrupt_config(
+        tools,
+        should_interrupt_tool,
+        should_interrupt_ask_user=should_interrupt_ask_user,
+        tool_overrides=merged_overrides,
+        include_ask_user=ask_enabled,
+        fs_interrupt_configs=fs_interrupt_configs,
+        paused_tool_call_ids=paused_tool_call_ids,
+    )
 
     return spec

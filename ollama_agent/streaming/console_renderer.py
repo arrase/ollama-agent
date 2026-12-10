@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import threading
 from typing import Any
@@ -16,7 +17,15 @@ from rich.padding import Padding
 from ..agent import AgentRuntime
 from ..i18n import _
 from .base import StreamingRenderer
-from .interrupts import build_approval_decisions, extract_action_requests
+from .interrupts import (
+    InterruptGroup,
+    PendingAction,
+    build_decision,
+    build_resume_payload,
+    parse_interrupts,
+)
+
+_CANCELLED = object()
 
 
 class ConsoleStreamingRenderer(StreamingRenderer):
@@ -123,47 +132,236 @@ class ConsoleStreamingRenderer(StreamingRenderer):
         threading.Thread(target=_read, daemon=True, name="ollama-agent-approval").start()
         return await future
 
-    async def handle_interrupt(self, event: dict[str, Any], runtime: AgentRuntime) -> list[dict[str, Any]] | None:
-        self._toggle_live(start=False)
-        self._end_reasoning()
+    @staticmethod
+    def _count_steps(groups: list[InterruptGroup]) -> int:
+        return sum(1 if g.is_custom else len(g.actions) for g in groups)
 
-        action_requests = extract_action_requests(event)
+    @staticmethod
+    def _format_args(action: PendingAction) -> str:
+        if action.name == "execute" and list(action.args) == ["command"]:
+            return f"$ {action.args['command']}"
+        return json.dumps(action.args, ensure_ascii=False, default=str)
 
-        self.console.print(f"\n  [bold yellow]⚠️ {_('Sensitive Tool Approval Required')}[/bold yellow]")
+    @staticmethod
+    def _available_options(allowed: set[str]) -> tuple[list[str], list[str]]:
+        labels: list[str] = []
+        keys: list[str] = []
+        if "approve" in allowed:
+            labels.append(_("Approve (y)"))
+            keys.append("y")
+        if "edit" in allowed:
+            labels.append(_("Edit (e)"))
+            keys.append("e")
+        if "respond" in allowed:
+            labels.append(_("Respond directly (d)"))
+            keys.append("d")
+        if "reject" in allowed:
+            labels.append(_("Reject (n)"))
+            keys.append("n")
+            labels.append(_("Reject with reason (r)"))
+            keys.append("r")
+        if "approve" in allowed:
+            labels.append(_("Allow Session (a)"))
+            keys.append("a")
+        labels.append(_("Cancel (c)"))
+        keys.append("c")
+        return labels, keys
 
-        for req in action_requests:
-            self.console.print(f"  {_('Tool:')} [bold]{escape(str(req['name']))}[/bold]")
-            self.console.print(f"  {_('Arguments:')} {escape(str(req['args']))}")
+    def _print_action_details(self, action: PendingAction, *, step: int, total: int) -> None:
+        progress = f" ({step}/{total})" if total > 1 else ""
+        badge = f" {escape(f'[{action.agent_name}]')}" if action.agent_name else ""
+        self.console.print(f"\n  [bold yellow]⚠ {_('Sensitive Tool Approval Required')}{progress}{badge}[/bold yellow]")
+        self.console.print(f"  {_('Tool:')} [bold]{escape(action.name)}[/bold]")
+        if action.description:
+            self.console.print(f"  {_('Description')}: {escape(action.description)}")
+        self.console.print(f"  {_('Arguments:')} {escape(self._format_args(action))}")
 
-        if not sys.stdin.isatty():
-            hint = _(
-                "Cannot request tool approval in a non-interactive session. "
-                "Re-run with -y (--yolo) to auto-approve sensitive tools."
-            )
-            self.console.print(f"  [red]❌ {hint}[/red]")
+    def _print_respond_header(self, action: PendingAction, *, step: int, total: int) -> None:
+        progress = f" ({step}/{total})" if total > 1 else ""
+        badge = f" {escape(f'[{action.agent_name}]')}" if action.agent_name else ""
+        self.console.print(f"\n  [bold cyan]💬 {_('Agent Question')}{progress}{badge}[/bold cyan]")
+        if action.description:
+            self.console.print(f"  {escape(action.description)}")
+        question = str(action.args.get("question") or "").strip()
+        if question:
+            self.console.print(f"  {escape(question)}")
+        else:
+            self.console.print(f"  {_('Tool:')} [bold]{escape(action.name)}[/bold]")
+            self.console.print(f"  {_('Arguments:')} {escape(self._format_args(action))}")
+
+    def _print_custom_header(self, payload: object, *, step: int, total: int) -> None:
+        progress = f" ({step}/{total})" if total > 1 else ""
+        self.console.print(f"\n  [bold cyan]💬 {_('Input Required')}{progress}[/bold cyan]")
+        if isinstance(payload, (dict, list)):
+            rendered = json.dumps(payload, indent=2, ensure_ascii=False, default=str)
+        else:
+            rendered = str(payload)
+        self.console.print(f"  {escape(rendered)}")
+
+    def _print_non_tty_abort(self, groups: list[InterruptGroup]) -> None:
+        total = self._count_steps(groups)
+        step = 0
+        for group in groups:
+            if group.is_custom:
+                step += 1
+                self._print_custom_header(group.custom_payload, step=step, total=total)
+                continue
+            for action in group.actions:
+                step += 1
+                if set(action.allowed_decisions) == {"respond"}:
+                    self._print_respond_header(action, step=step, total=total)
+                else:
+                    self._print_action_details(action, step=step, total=total)
+        hint = _(
+            "Cannot request tool approval in a non-interactive session. "
+            "Re-run with -y (--yolo) to auto-approve sensitive tools."
+        )
+        self.console.print(f"  [red]❌ {hint}[/red]")
+
+    async def _read_respond_decision(self, action: PendingAction) -> dict[str, Any]:
+        while True:
+            self.console.print(f"  {_('Answer:')} ", end="")
+            self.console.file.flush()
+            answer = (await self._prompt()).strip()
+            if answer:
+                return build_decision(action, "respond", response_text=answer)
+            self.console.print(f"  [red]{_('Response cannot be empty.')}[/red]")
+
+    async def _prompt_respond(self, action: PendingAction, *, step: int, total: int) -> dict[str, Any] | None:
+        self._print_respond_header(action, step=step, total=total)
+        try:
+            return await self._read_respond_decision(action)
+        except EOFError:
             return None
 
+    async def _prompt_edit_args(self, action: PendingAction) -> dict[str, Any] | None:
+        if action.name == "execute":
+            self.console.print(f"  {_('New command (empty to cancel edit):')} ", end="")
+            self.console.file.flush()
+            new_cmd = (await self._prompt()).strip()
+            return {**action.args, "command": new_cmd} if new_cmd else None
+
+        current_json = json.dumps(action.args, indent=2, ensure_ascii=False, default=str)
+        self.console.print(f"  {_('Current arguments (JSON):')}\n{escape(current_json)}")
         while True:
-            prompt_msg = f"  {_('Choose action: Approve (y) / Reject (n) / Allow Session (a) / Cancel (c): ')}"
+            self.console.print(f"  {_('New arguments as JSON object (empty to cancel edit):')} ", end="")
+            self.console.file.flush()
+            raw = (await self._prompt()).strip()
+            if not raw:
+                return None
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                self.console.print(f"  [red]{escape(_('Invalid JSON: {exc}', exc=str(exc)))}[/red]")
+                continue
+            if not isinstance(parsed, dict):
+                self.console.print(f"  [red]{_('Arguments must be a JSON object.')}[/red]")
+                continue
+            return parsed
+
+    async def _resolve_choice(
+        self,
+        action: PendingAction,
+        choice: str,
+        pending_allows: set[str],
+    ) -> dict[str, Any] | None:
+        if choice == "a":
+            decision = build_decision(action, "allow")
+            pending_allows.add(action.name)
+            return decision
+        if choice in ("y", "n"):
+            return build_decision(action, "approve" if choice == "y" else "reject")
+        if choice == "r":
+            self.console.print(f"  {_('Reason:')} ", end="")
+            self.console.file.flush()
+            reason = (await self._prompt()).strip()
+            return build_decision(action, "reject", reason=reason)
+        if choice == "d":
+            return await self._read_respond_decision(action)
+        edited = await self._prompt_edit_args(action)
+        return build_decision(action, "edit", edited_args=edited) if edited is not None else None
+
+    async def _review_action(
+        self,
+        action: PendingAction,
+        pending_allows: set[str],
+        *,
+        step: int,
+        total: int,
+    ) -> dict[str, Any] | None:
+        if set(action.allowed_decisions) == {"respond"}:
+            return await self._prompt_respond(action, step=step, total=total)
+
+        self._print_action_details(action, step=step, total=total)
+        labels, keys = self._available_options(set(action.allowed_decisions))
+        prompt_msg = f"  {_('Choose action:')} {' / '.join(labels)}: "
+
+        while True:
             self.console.print(prompt_msg, end="")
             self.console.file.flush()
             try:
                 choice = (await self._prompt()).strip().lower()
+                if choice == "c":
+                    return None
+                if choice not in keys:
+                    invalid_msg = _("Invalid choice. Valid options: {options}", options=", ".join(keys))
+                    self.console.print(f"  [red]{invalid_msg}[/red]")
+                    continue
+                decision = await self._resolve_choice(action, choice, pending_allows)
             except EOFError:
-                break
-            if choice == "y":
-                return build_approval_decisions(action_requests, "approve")
-            if choice == "n":
-                return build_approval_decisions(action_requests, "reject")
-            if choice == "a":
-                return build_approval_decisions(action_requests, "allow", runtime=runtime)
-            if choice == "c":
-                break
-            invalid_msg = _("Invalid choice. Please enter 'y', 'n', 'a', or 'c'.")
-            self.console.print(f"  [red]{invalid_msg}[/red]")
+                return None
+            if decision is not None:
+                return decision
 
-        self.console.print(f"  [red]✗ {_('Cancelled')}[/red]\n")
-        return None
+    async def _prompt_custom_interrupt(self, payload: object, *, step: int, total: int) -> object:
+        self._print_custom_header(payload, step=step, total=total)
+        self.console.print(f"  {_('Response:')} ", end="")
+        self.console.file.flush()
+        try:
+            raw = (await self._prompt()).strip()
+        except EOFError:
+            return _CANCELLED
+        try:
+            parsed: object = json.loads(raw)
+        except json.JSONDecodeError:
+            return raw
+        return parsed
+
+    async def handle_interrupt(self, event: dict[str, Any], runtime: AgentRuntime) -> dict[str, Any] | None:
+        self._toggle_live(start=False)
+        self._end_reasoning()
+
+        groups = parse_interrupts(event)
+        if not sys.stdin.isatty():
+            self._print_non_tty_abort(groups)
+            return None
+
+        total = self._count_steps(groups)
+        step = 0
+        pending_allows: set[str] = set()
+        responses: list[list[dict[str, Any]] | Any] = []
+
+        for group in groups:
+            if group.is_custom:
+                step += 1
+                reply = await self._prompt_custom_interrupt(group.custom_payload, step=step, total=total)
+                if reply is _CANCELLED:
+                    self.console.print(f"  [red]✗ {_('Cancelled')}[/red]\n")
+                    return None
+                responses.append(reply)
+            else:
+                group_decisions: list[dict[str, Any]] = []
+                for action in group.actions:
+                    step += 1
+                    decision = await self._review_action(action, pending_allows, step=step, total=total)
+                    if decision is None:
+                        self.console.print(f"  [red]✗ {_('Cancelled')}[/red]\n")
+                        return None
+                    group_decisions.append(decision)
+                responses.append(group_decisions)
+
+        runtime.auto_approved_tools.update(pending_allows)
+        return build_resume_payload(groups, responses)
 
     def close(self) -> None:
         self._end_reasoning()

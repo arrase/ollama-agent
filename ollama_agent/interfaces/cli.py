@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import inspect
+import sys
 
 from rich.console import Console
 from rich.markup import escape
@@ -367,6 +368,7 @@ def run_prompt_session(args: argparse.Namespace, settings: Settings) -> None:
         settings=settings,
         yolo_mode=args.yolo,
         stealth_mode=args.stealth,
+        interactive=sys.stdin.isatty(),
     )
     completed = True
 

@@ -41,9 +41,9 @@ async def stream_agent_events(
                 renderer.on_event(event)
 
             if interrupt_event is not None:
-                decisions = await renderer.handle_interrupt(interrupt_event, runtime)
-                if decisions is not None:
-                    current_prompt = Command(resume={"decisions": decisions})
+                resume_map = await renderer.handle_interrupt(interrupt_event, runtime)
+                if resume_map is not None:
+                    current_prompt = Command(resume=resume_map)
                     current_pinned = ()
                     continue
                 completed = False

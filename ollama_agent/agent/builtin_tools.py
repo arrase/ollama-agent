@@ -100,4 +100,14 @@ async def search_past_conversations(query: str = "", limit: int = 3, session_id:
     return episodic_memory.format_past_conversations_context(results)
 
 
+@tool
+def ask_user(question: str) -> str:
+    """Ask the user a brief clarifying question when blocked by missing requirements or ambiguity."""
+    _ = question
+    return (
+        "Autonomous mode (YOLO) is active: the user cannot be prompted. "
+        "Proceed using reasonable defaults and state any assumptions in your final response."
+    )
+
+
 BUILTIN_TOOLS: list[BaseTool] = [search_past_conversations]

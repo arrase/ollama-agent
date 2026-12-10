@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from importlib import resources
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Self
 
 import yaml
@@ -32,6 +33,30 @@ from .paths import (
 )
 
 _FORBID_EXTRA = ConfigDict(extra="forbid")
+_VALID_DECISIONS = frozenset({"approve", "edit", "reject", "respond"})
+_MOUNTED_ROUTE_PREFIXES = ("/agent/", "/skills/", "/tasks/", "/system_skills/", "/project/")
+
+
+def _validate_interrupt_overrides(overrides: Mapping[str, bool | list[str]], label: str) -> None:
+    for tool_name, rule in overrides.items():
+        if not tool_name.strip():
+            raise ValueError(_("Setting '{label}' cannot contain an empty tool name", label=label))
+        if isinstance(rule, list):
+            if not rule:
+                raise ValueError(
+                    _("Setting '{label}.{tool}' must be a non-empty list of decisions", label=label, tool=tool_name)
+                )
+            invalid = [d for d in rule if d not in _VALID_DECISIONS]
+            if invalid:
+                raise ValueError(
+                    _(
+                        "Invalid decision(s) {invalid} in '{label}.{tool}'",
+                        invalid=invalid,
+                        label=label,
+                        tool=tool_name,
+                    )
+                )
+
 
 # ---------------------------------------------------------------------------
 # Settings dataclasses (CUD-inspired)
@@ -99,6 +124,43 @@ class SubAgentMCPServer:
 
 @with_config(_FORBID_EXTRA)
 @dataclass(slots=True)
+class HITLSettings:
+    """Human-in-the-loop approval policy configuration."""
+
+    tools: dict[StrictStr, StrictBool | list[StrictStr]] = field(default_factory=dict)
+    safe_commands: list[StrictStr] = field(default_factory=list)
+    interrupt_read_paths: list[StrictStr] = field(default_factory=list)
+    interrupt_write_paths: list[StrictStr] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        _validate_interrupt_overrides(self.tools, "hitl.tools")
+        for field_name, patterns in (
+            ("hitl.interrupt_read_paths", self.interrupt_read_paths),
+            ("hitl.interrupt_write_paths", self.interrupt_write_paths),
+        ):
+            for pattern in patterns:
+                if not pattern.startswith(_MOUNTED_ROUTE_PREFIXES):
+                    raise ValueError(
+                        _(
+                            "Setting '{field}' pattern '{pattern}' must target a mounted route ({routes})",
+                            field=field_name,
+                            pattern=pattern,
+                            routes=", ".join(_MOUNTED_ROUTE_PREFIXES),
+                        )
+                    )
+                parts = PurePosixPath(pattern.replace("\\", "/")).parts
+                if ".." in parts or "~" in parts:
+                    raise ValueError(
+                        _(
+                            "Setting '{field}' pattern '{pattern}' cannot contain '..' or '~'",
+                            field=field_name,
+                            pattern=pattern,
+                        )
+                    )
+
+
+@with_config(_FORBID_EXTRA)
+@dataclass(slots=True)
 class SubAgentSettings:
     """A custom subagent with its own model, skills, and MCP servers."""
 
@@ -108,6 +170,11 @@ class SubAgentSettings:
     model: StrictStr = ""
     context_window: StrictInt | StrictStr = 0
     mcp_servers: list[SubAgentMCPServer] = field(default_factory=list)
+    interrupt_on: dict[StrictStr, StrictBool | list[StrictStr]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        label = f"subagents[{self.name}].interrupt_on" if self.name else "subagents[].interrupt_on"
+        _validate_interrupt_overrides(self.interrupt_on, label)
 
 
 @with_config(_FORBID_EXTRA)
@@ -137,6 +204,7 @@ class Settings:
     runtime: RuntimeSettings = field(default_factory=RuntimeSettings)
     rag: RAGSettings = field(default_factory=RAGSettings)
     mentions: MentionSettings = field(default_factory=MentionSettings)
+    hitl: HITLSettings = field(default_factory=HITLSettings)
     subagents: list[SubAgentSettings] = field(default_factory=list)
     langsmith: LangSmithSettings = field(default_factory=LangSmithSettings)
 

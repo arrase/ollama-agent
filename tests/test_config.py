@@ -11,6 +11,7 @@ import pytest
 
 from ollama_agent.core import render_prompt_template
 from ollama_agent.settings.config import (
+    HITLSettings,
     LangSmithSettings,
     ModelSettings,
     RuntimeSettings,
@@ -50,6 +51,11 @@ class TestConfigManagement(unittest.TestCase):
         assert s.rag.default_top_k == 5
         assert s.rag.embedder_model == "embeddinggemma-2:740m"
         assert s.rag.embedding_dims == 768
+        assert s.hitl == HITLSettings()
+        assert s.hitl.tools == {}
+        assert s.hitl.safe_commands == []
+        assert s.hitl.interrupt_read_paths == []
+        assert s.hitl.interrupt_write_paths == []
 
     def test_settings_serialization_cycle(self) -> None:
         original = Settings(
@@ -220,18 +226,26 @@ class TestConfigManagement(unittest.TestCase):
         default_inst = load_instructions(Path(self.temp_dir.name) / "default_inst.md")
         rendered_full_traversal = render_prompt_template(
             default_inst,
-            {"runtime": {"allow_traversal": True}, "rag_active": False},
+            {"runtime": {"allow_traversal": True}, "rag_active": False, "interactive": True},
         )
         assert "You have full access to the host filesystem" in rendered_full_traversal
         assert "operate on a virtual root" not in rendered_full_traversal
+        assert "# CLARIFYING QUESTIONS" in rendered_full_traversal
+        assert "ask_user" in rendered_full_traversal
         assert "# RAG POLICY" not in rendered_full_traversal
 
         rendered_full_sandboxed = render_prompt_template(
             default_inst,
-            {"runtime": {"allow_traversal": False}, "rag_active": True, "rag_database": "test_kb"},
+            {
+                "runtime": {"allow_traversal": False},
+                "rag_active": True,
+                "rag_database": "test_kb",
+                "interactive": False,
+            },
         )
         assert "operate on a virtual root" in rendered_full_sandboxed
         assert "You have full access to the host filesystem" not in rendered_full_sandboxed
+        assert "# CLARIFYING QUESTIONS" not in rendered_full_sandboxed
         assert "# RAG POLICY" in rendered_full_sandboxed
         assert "('test_kb')" in rendered_full_sandboxed
 
@@ -322,6 +336,87 @@ class TestConfigManagement(unittest.TestCase):
             Settings.from_dict({"subagents": ["not-a-dict"]})
         with pytest.raises(ValueError):
             Settings.from_dict({"subagents": [{"name": "coder", "mcp_servers": "invalid"}]})
+
+    def test_hitl_settings_valid_and_serialization(self) -> None:
+        raw = {
+            "hitl": {
+                "tools": {
+                    "write_file": False,
+                    "execute": ["approve", "edit", "reject"],
+                    "delete": ["approve", "reject"],
+                    "custom_tool": True,
+                },
+                "safe_commands": ["git status", "pytest"],
+                "interrupt_read_paths": ["/agent/**", "/project/**"],
+                "interrupt_write_paths": ["/skills/**", "/tasks/**", "/system_skills/**"],
+            }
+        }
+        s = Settings.from_dict(raw)
+        assert s.hitl.tools == {
+            "write_file": False,
+            "execute": ["approve", "edit", "reject"],
+            "delete": ["approve", "reject"],
+            "custom_tool": True,
+        }
+        assert s.hitl.safe_commands == ["git status", "pytest"]
+        assert s.hitl.interrupt_read_paths == ["/agent/**", "/project/**"]
+        assert s.hitl.interrupt_write_paths == ["/skills/**", "/tasks/**", "/system_skills/**"]
+
+        save_settings(s, self.settings_file)
+        loaded = load_settings(self.settings_file)
+        assert loaded.hitl == s.hitl
+
+    def test_hitl_settings_validation_errors(self) -> None:
+        with pytest.raises(ValueError, match="empty tool name"):
+            Settings.from_dict({"hitl": {"tools": {"": True}}})
+        with pytest.raises(ValueError, match="empty tool name"):
+            Settings.from_dict({"hitl": {"tools": {"   ": False}}})
+        with pytest.raises(ValueError, match="non-empty list of decisions"):
+            Settings.from_dict({"hitl": {"tools": {"execute": []}}})
+        with pytest.raises(ValueError, match="Invalid decision"):
+            Settings.from_dict({"hitl": {"tools": {"execute": ["approve", "skip"]}}})
+        with pytest.raises(ValueError, match="mounted route"):
+            Settings.from_dict({"hitl": {"interrupt_read_paths": ["/etc/passwd"]}})
+        with pytest.raises(ValueError, match="mounted route"):
+            Settings.from_dict({"hitl": {"interrupt_write_paths": ["src/**"]}})
+        for bad_pattern in ("/agent/../etc/passwd", "/agent/~", "/agent/~/secret", "/agent\\..\\etc"):
+            with pytest.raises(ValueError, match=r"\.\.|~"):
+                Settings.from_dict({"hitl": {"interrupt_read_paths": [bad_pattern]}})
+            with pytest.raises(ValueError, match=r"\.\.|~"):
+                Settings.from_dict({"hitl": {"interrupt_write_paths": [bad_pattern]}})
+        with pytest.raises(ValueError):
+            Settings.from_dict({"hitl": {"unknown_key": True}})
+
+    def test_subagent_interrupt_on_validation(self) -> None:
+        s = Settings.from_dict(
+            {
+                "subagents": [
+                    {
+                        "name": "worker",
+                        "description": "Runs tools",
+                        "interrupt_on": {
+                            "execute": False,
+                            "write_file": ["approve", "reject"],
+                            "delete": True,
+                        },
+                    }
+                ]
+            }
+        )
+        assert s.subagents[0].interrupt_on == {
+            "execute": False,
+            "write_file": ["approve", "reject"],
+            "delete": True,
+        }
+
+        with pytest.raises(ValueError, match="empty tool name"):
+            SubAgentSettings(name="worker", interrupt_on={"": True})
+        with pytest.raises(ValueError, match="non-empty list of decisions"):
+            SubAgentSettings(name="worker", interrupt_on={"execute": []})
+        with pytest.raises(ValueError, match="Invalid decision"):
+            SubAgentSettings(name="worker", interrupt_on={"execute": ["approve", "bogus"]})
+        with pytest.raises(ValueError, match=r"subagents\[\]\.interrupt_on"):
+            SubAgentSettings(name="", interrupt_on={"execute": ["invalid"]})
 
 
 if __name__ == "__main__":
