@@ -10,20 +10,23 @@ compatible with DeepAgents' ``middleware=`` parameter.
 from __future__ import annotations
 
 import asyncio
+import math
 import time
-from collections.abc import Mapping
 from typing import Any, cast
 
 from deepagents.middleware.memory import MemoryMiddleware, MemoryState, MemoryStateUpdate
 from langchain.agents.middleware import wrap_tool_call
 from langchain_core.messages import ToolMessage
 from langchain_core.runnables import RunnableConfig
+from langgraph.errors import GraphBubbleUp
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
 from ..core import summarize_tool_args
 from ..i18n import _
 from .builtin_tools import get_tool_timeout
+
+_EXECUTE_TIMEOUT_BUFFER_S = 5.0
 
 
 def _compute_output_len(result: object) -> int:
@@ -44,7 +47,21 @@ def _is_tool_error(result: object) -> bool:
         messages = result.update.get("messages")
         if messages and getattr(messages[-1], "status", None) == "error":
             return True
-    return isinstance(result, Mapping) and result.get("success") is False
+    return False
+
+
+def _resolve_tool_timeout(tool_name: str, args: dict[str, Any]) -> int | float:
+    timeout_s: int | float = get_tool_timeout()
+    if tool_name == "execute":
+        requested = args.get("timeout")
+        if (
+            isinstance(requested, (int, float))
+            and not isinstance(requested, bool)
+            and math.isfinite(requested)
+            and requested > 0
+        ):
+            return max(timeout_s, float(requested) + _EXECUTE_TIMEOUT_BUFFER_S)
+    return timeout_s
 
 
 async def _invoke_with_timeout(
@@ -52,11 +69,12 @@ async def _invoke_with_timeout(
     handler: Any,  # noqa: ANN401
     tool_name: str,
     tool_call_id: str,
+    args: dict[str, Any],
 ) -> Any:  # noqa: ANN401
     if tool_name == "task":
         return await handler(request)
 
-    timeout_s = get_tool_timeout()
+    timeout_s = _resolve_tool_timeout(tool_name, args)
     try:
         async with asyncio.timeout(timeout_s) as timer:
             return await handler(request)
@@ -73,13 +91,37 @@ async def _invoke_with_timeout(
         )
 
 
+def _emit_tool_output(
+    request: Any,  # noqa: ANN401
+    *,
+    tool_name: str,
+    tool_call_id: str,
+    agent_name: str | None,
+    output_len: int,
+    started: float,
+    is_error: bool,
+) -> None:
+    out_event: dict[str, Any] = {
+        "type": "tool_output",
+        "name": tool_name,
+        "output_len": output_len,
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "is_error": is_error,
+    }
+    if tool_call_id:
+        out_event["call_id"] = tool_call_id
+    if agent_name:
+        out_event["agent_name"] = agent_name
+    request.runtime.stream_writer(out_event)
+
+
 async def _stream_tool_events(request: Any, handler: Any) -> Any:  # noqa: ANN401
     """Emit tool_call / tool_output events and enforce tool timeout."""
     tool_call = request.tool_call
     tool_name = tool_call["name"]
     tool_call_id = tool_call["id"]
     args = tool_call["args"]
-    if "subagent_type" in args:
+    if tool_name == "task" and "subagent_type" in args:
         agent_name = args["subagent_type"]
     else:
         metadata = request.runtime.config["metadata"]
@@ -96,20 +138,31 @@ async def _stream_tool_events(request: Any, handler: Any) -> Any:  # noqa: ANN40
     request.runtime.stream_writer(event)
 
     started = time.monotonic()
-    result = await _invoke_with_timeout(request, handler, tool_name, tool_call_id)
+    try:
+        result = await _invoke_with_timeout(request, handler, tool_name, tool_call_id, args)
+    except GraphBubbleUp:
+        raise
+    except Exception:
+        _emit_tool_output(
+            request,
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            agent_name=agent_name,
+            output_len=0,
+            started=started,
+            is_error=True,
+        )
+        raise
 
-    out_event: dict[str, Any] = {
-        "type": "tool_output",
-        "name": tool_name,
-        "output_len": _compute_output_len(result),
-        "duration_ms": int((time.monotonic() - started) * 1000),
-        "is_error": _is_tool_error(result),
-    }
-    if tool_call_id:
-        out_event["call_id"] = tool_call_id
-    if agent_name:
-        out_event["agent_name"] = agent_name
-    request.runtime.stream_writer(out_event)
+    _emit_tool_output(
+        request,
+        tool_name=tool_name,
+        tool_call_id=tool_call_id,
+        agent_name=agent_name,
+        output_len=_compute_output_len(result),
+        started=started,
+        is_error=_is_tool_error(result),
+    )
     return result
 
 

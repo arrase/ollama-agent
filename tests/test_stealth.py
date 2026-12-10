@@ -5,6 +5,7 @@ import unittest
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from conftest import patch_build_graph_deps
 from langgraph.checkpoint.memory import MemorySaver
 from rich.console import Console
 
@@ -20,31 +21,21 @@ class TestStealthMode(unittest.IsolatedAsyncioTestCase):
 
     async def test_stealth_checkpointer_selection(self) -> None:
         sqlite_cp = MagicMock()
-        with (
-            patch("ollama_agent.agent.agent.load_instructions", return_value="base"),
-            patch("ollama_agent.agent.agent.ensure_model_supports_tools", AsyncMock()),
-            patch("ollama_agent.agent.agent.create_ollama_chat_model", AsyncMock(return_value=MagicMock(num_ctx=8192))),
-            patch("ollama_agent.agent.agent.create_summarization_tool_middleware", return_value=MagicMock()),
-            patch("ollama_agent.agent.agent.load_main_mcp_tools", AsyncMock(return_value=[])),
-            patch("ollama_agent.agent.agent._ensure_agent_dirs", MagicMock()),
-            patch("ollama_agent.agent.agent._locate_agents_files", MagicMock(return_value=(False, None))),
-            patch("ollama_agent.agent.agent.create_deep_agent") as mock_cda,
-            patch.object(AgentRuntime, "_sqlite_checkpointer", AsyncMock(return_value=sqlite_cp)) as mock_sql_cp,
-        ):
+        with patch_build_graph_deps(sqlite_checkpointer=sqlite_cp) as deps:
             runtime_normal = AgentRuntime(stealth_mode=False)
             await runtime_normal._build_graph()
-            mock_sql_cp.assert_awaited_once()
-            assert mock_cda.call_args.kwargs["checkpointer"] is sqlite_cp
+            deps.sqlite_checkpointer.assert_awaited_once()
+            assert deps.create_deep_agent.call_args.kwargs["checkpointer"] is sqlite_cp
 
-            mock_sql_cp.reset_mock()
+            deps.sqlite_checkpointer.reset_mock()
             runtime_stealth = AgentRuntime(stealth_mode=True)
             await runtime_stealth._build_graph()
-            mock_sql_cp.assert_not_awaited()
-            cp1 = mock_cda.call_args.kwargs["checkpointer"]
+            deps.sqlite_checkpointer.assert_not_awaited()
+            cp1 = deps.create_deep_agent.call_args.kwargs["checkpointer"]
             assert isinstance(cp1, MemorySaver)
 
             await runtime_stealth._build_graph()
-            cp2 = mock_cda.call_args.kwargs["checkpointer"]
+            cp2 = deps.create_deep_agent.call_args.kwargs["checkpointer"]
             assert cp1 is cp2
 
     async def test_handle_stealth_command_toggle_and_values(self) -> None:
@@ -55,34 +46,29 @@ class TestStealthMode(unittest.IsolatedAsyncioTestCase):
         repl.console = console
 
         with patch.object(AgentRuntime, "reload", AsyncMock()) as mock_reload:
-            # Toggle on
             await repl._handle_stealth_cmd([])
             assert runtime.stealth_mode
             mock_reload.assert_awaited_once()
             assert "Stealth mode is now on" in out.getvalue()
 
-            # Toggle off
             mock_reload.reset_mock()
             await repl._handle_stealth_cmd([])
             assert not runtime.stealth_mode
             mock_reload.assert_awaited_once()
             assert "Stealth mode is now off" in out.getvalue()
 
-            # Explicit on (with different truthy values)
             for val in ("on", "true", "yes", "1"):
                 mock_reload.reset_mock()
                 await repl._handle_stealth_cmd([val])
                 assert runtime.stealth_mode
                 mock_reload.assert_awaited_once()
 
-            # Explicit off (with different falsy values)
             for val in ("off", "false", "no", "0"):
                 mock_reload.reset_mock()
                 await repl._handle_stealth_cmd([val])
                 assert not runtime.stealth_mode
                 mock_reload.assert_awaited_once()
 
-            # Invalid argument
             mock_reload.reset_mock()
             out.seek(0)
             out.truncate(0)
@@ -92,7 +78,6 @@ class TestStealthMode(unittest.IsolatedAsyncioTestCase):
             assert "Usage: /stealth [on|off]" in out.getvalue()
 
     def test_queued_command_and_autocomplete(self) -> None:
-        # /stealth swaps the checkpointer and reloads the graph, so it must be queued rather than immediate.
         assert not _is_immediate_command("/stealth")
         assert not _is_immediate_command("/stealth on")
         assert not _is_immediate_command("/stealth off")
@@ -113,7 +98,6 @@ class TestStealthMode(unittest.IsolatedAsyncioTestCase):
         header = AgentHeader(repl=repl)
         header.update = MagicMock()  # type: ignore[method-assign]
 
-        # 1. Normal (both off): active-only pills are hidden
         header.update_header()
         rendered_text = header.update.call_args[0][0]
         assert "YOLO: ON" not in rendered_text
@@ -121,7 +105,6 @@ class TestStealthMode(unittest.IsolatedAsyncioTestCase):
         assert "YOLO" not in rendered_text
         assert "STEALTH" not in rendered_text
 
-        # 2. YOLO on, Stealth off
         runtime.yolo_mode = True
         runtime.stealth_mode = False
         header.update_header()
@@ -130,7 +113,6 @@ class TestStealthMode(unittest.IsolatedAsyncioTestCase):
         assert "STEALTH: ON" not in rendered_text
         assert "STEALTH" not in rendered_text
 
-        # 3. YOLO off, Stealth on
         runtime.yolo_mode = False
         runtime.stealth_mode = True
         header.update_header()
@@ -139,7 +121,6 @@ class TestStealthMode(unittest.IsolatedAsyncioTestCase):
         assert "YOLO" not in rendered_text
         assert "STEALTH: ON" in rendered_text
 
-        # 4. Both on
         runtime.yolo_mode = True
         runtime.stealth_mode = True
         header.update_header()

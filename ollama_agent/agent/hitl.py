@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shlex
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -21,25 +22,39 @@ SENSITIVE_BUILTIN_TOOLS: tuple[str, ...] = ("execute", "write_file", "edit_file"
 DEFAULT_ALLOWED_DECISIONS: tuple[str, ...] = ("approve", "edit", "reject")
 
 _WRITE_TOOLS: frozenset[str] = frozenset({"write_file", "edit_file", "delete"})
-_SHELL_UNSAFE_TOKENS: tuple[str, ...] = (";", "&", "|", "`", "$", "<", ">", "\n", "\r", "\x00")
+_SHELL_RAW_UNSAFE_CHARS: tuple[str, ...] = ("`", "$", "\n", "\r", "\x00")
+_WIN_UNSAFE_CHARS: tuple[str, ...] = ("%", "^", "!")
+_SHELL_OPERATOR_CHARS: frozenset[str] = frozenset(";&|<>()")
+_UNSAFE_FLAGS: frozenset[str] = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete", "--output"})
 
 
-def _split_command(text: str) -> list[str]:
+def _tokenize_command(text: str) -> list[str]:
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
     try:
-        return shlex.split(text)
+        return list(lexer)
     except ValueError:
         return []
 
 
+def _is_unsafe_token(tok: str) -> bool:
+    if tok in _UNSAFE_FLAGS or tok.startswith("--output="):
+        return True
+    return bool(tok) and all(ch in _SHELL_OPERATOR_CHARS for ch in tok)
+
+
 def is_safe_command(command: str, safe_prefixes: Sequence[str]) -> bool:
     """Return True if *command* is a single shell command matching a safe token prefix."""
-    if not command or not safe_prefixes or any(tok in command for tok in _SHELL_UNSAFE_TOKENS):
+    if not command or not safe_prefixes or any(ch in command for ch in _SHELL_RAW_UNSAFE_CHARS):
         return False
-    cmd_tokens = _split_command(command)
-    if not cmd_tokens:
+    if sys.platform == "win32" and any(ch in command for ch in _WIN_UNSAFE_CHARS):
+        return False
+    cmd_tokens = _tokenize_command(command)
+    if not cmd_tokens or any(_is_unsafe_token(tok) for tok in cmd_tokens):
         return False
     for prefix in safe_prefixes:
-        prefix_tokens = _split_command(prefix)
+        prefix_tokens = _tokenize_command(prefix)
         if prefix_tokens and cmd_tokens[: len(prefix_tokens)] == prefix_tokens:
             return True
     return False
@@ -92,9 +107,13 @@ def build_fs_interrupt_configs(
     prefixes = tuple(active_routes)
     rules: list[FilesystemPermission] = []
     if read_paths := [p for p in hitl_settings.interrupt_read_paths if p.startswith(prefixes)]:
-        rules.append(FilesystemPermission(operations=["read"], paths=read_paths, mode="interrupt"))
+        rules.append(
+            FilesystemPermission(operations=["read"], paths=expand_read_only_patterns(read_paths), mode="interrupt")
+        )
     if write_paths := [p for p in hitl_settings.interrupt_write_paths if p.startswith(prefixes)]:
-        rules.append(FilesystemPermission(operations=["write"], paths=write_paths, mode="interrupt"))
+        rules.append(
+            FilesystemPermission(operations=["write"], paths=expand_read_only_patterns(write_paths), mode="interrupt")
+        )
     return _build_interrupt_on_from_permissions(rules, backend)
 
 
@@ -113,7 +132,8 @@ def describe_tool_call(_tool_call: object, _state: object, _runtime: object) -> 
     except RuntimeError:
         return ""
     if "lc_subagent_tool_call_id" in meta and "lc_agent_name" in meta:
-        return f"[{meta['lc_agent_name']}]"
+        name = str(meta["lc_agent_name"]).replace("]", "")
+        return f"[agent:{name}]" if name else ""
     return ""
 
 
@@ -148,7 +168,10 @@ def _apply_tool_overrides(
             if (tool_name == "ask_user" and should_interrupt_ask_user is not None)
             else should_interrupt_tool
         )
-        decisions = list(DEFAULT_ALLOWED_DECISIONS) if rule is True else list(dict.fromkeys(rule))
+        if rule is True:
+            decisions = ["respond"] if tool_name == "ask_user" else list(DEFAULT_ALLOWED_DECISIONS)
+        else:
+            decisions = list(dict.fromkeys(rule))
         config[tool_name] = {
             "allowed_decisions": decisions,
             "when": when_fn,
@@ -163,20 +186,13 @@ def _apply_fs_interrupt_configs(
     paused_tool_call_ids: set[str] | None,
 ) -> None:
     for tool_name, fs_cfg in fs_interrupt_configs.items():
-        if tool_name in config and tool_name in SENSITIVE_BUILTIN_TOOLS:
+        if tool_name in config:
             continue
-        wrapped_when = _wrap_fs_when(fs_cfg["when"], should_interrupt_tool, paused_tool_call_ids)
-        if tool_name not in config:
-            config[tool_name] = {
-                "allowed_decisions": list(DEFAULT_ALLOWED_DECISIONS),
-                "when": wrapped_when,
-                "description": describe_tool_call,
-            }
-        else:
-            config[tool_name] = {
-                **config[tool_name],
-                "when": wrapped_when,
-            }
+        config[tool_name] = {
+            "allowed_decisions": list(DEFAULT_ALLOWED_DECISIONS),
+            "when": _wrap_fs_when(fs_cfg["when"], should_interrupt_tool, paused_tool_call_ids),
+            "description": describe_tool_call,
+        }
 
 
 def build_interrupt_config(

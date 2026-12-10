@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -22,7 +23,7 @@ from ollama_agent.settings.config import (
 
 
 class TestSubAgents(unittest.IsolatedAsyncioTestCase):
-    """Unit tests for subagent building, listing, and Jinja2 templating."""
+    """Unit tests for subagent building, concurrency, listing, and Jinja2 templating."""
 
     async def test_build_subagents_jinja2_rendering(self) -> None:
         ms = ModelSettings(
@@ -45,7 +46,7 @@ class TestSubAgents(unittest.IsolatedAsyncioTestCase):
         ]
         mock_model = MagicMock()
 
-        with patch("ollama_agent.agent.subagents.create_ollama_chat_model", AsyncMock(return_value=mock_model)):
+        with patch("ollama_agent.agent.subagents.build_model_from_settings", AsyncMock(return_value=mock_model)):
             specs = await build_subagents(sa_list, model_settings=ms, should_interrupt_tool=lambda _: True)
             assert len(specs) == 1
             assert specs[0]["name"] == "researcher"
@@ -71,7 +72,7 @@ class TestSubAgents(unittest.IsolatedAsyncioTestCase):
         with pytest.raises(jinja2.UndefinedError):
             await build_subagents(sa_list, model_settings=ms, should_interrupt_tool=lambda _: True)
 
-    async def test_build_subagents_valid(self) -> None:
+    async def test_build_subagents_valid_and_reuses_parent_show_info(self) -> None:
         ms = ModelSettings(name="gemma4:26b", base_url="http://localhost:11434")
         sa_list = [
             SubAgentSettings(
@@ -81,16 +82,22 @@ class TestSubAgents(unittest.IsolatedAsyncioTestCase):
             )
         ]
         mock_model = MagicMock()
+        parent_show = MagicMock(name="parent_show_info")
 
         with patch(
-            "ollama_agent.agent.subagents.create_ollama_chat_model", AsyncMock(return_value=mock_model)
-        ) as mock_create:
-            specs = await build_subagents(sa_list, model_settings=ms, should_interrupt_tool=lambda _: True)
+            "ollama_agent.agent.subagents.build_model_from_settings", AsyncMock(return_value=mock_model)
+        ) as mock_build:
+            specs = await build_subagents(
+                sa_list,
+                model_settings=ms,
+                should_interrupt_tool=lambda _: True,
+                show_info=parent_show,
+            )
             assert len(specs) == 1
             assert specs[0]["name"] == "coder"
             assert specs[0]["description"] == "Writes code"
             assert "You are an expert coder." in specs[0]["system_prompt"]
-            mock_create.assert_awaited_once()
+            mock_build.assert_awaited_once_with(ms, name=None, context_window=None, show_info=parent_show)
 
     async def test_build_subagents_custom_model_and_context(self) -> None:
         ms = ModelSettings(name="default_model:latest", base_url="http://localhost:11434", context_window=8192)
@@ -103,20 +110,65 @@ class TestSubAgents(unittest.IsolatedAsyncioTestCase):
                 context_window=32768,
             )
         ]
-        mock_model = MagicMock()
+        custom_show = MagicMock(name="custom_show_info")
+        mock_model = MagicMock(show_info=custom_show)
+        parent_show = MagicMock(name="parent_show_info")
 
         with (
             patch("ollama_agent.agent.subagents.ensure_model_supports_tools", AsyncMock()) as mock_ensure,
             patch(
-                "ollama_agent.agent.subagents.create_ollama_chat_model", AsyncMock(return_value=mock_model)
-            ) as mock_create,
+                "ollama_agent.agent.subagents.build_model_from_settings", AsyncMock(return_value=mock_model)
+            ) as mock_build,
         ):
-            specs = await build_subagents(sa_list, model_settings=ms, should_interrupt_tool=lambda _: True)
+            specs = await build_subagents(
+                sa_list,
+                model_settings=ms,
+                should_interrupt_tool=lambda _: True,
+                show_info=parent_show,
+            )
             assert len(specs) == 1
-            mock_ensure.assert_awaited_once_with("deepseek-r1:70b", "http://localhost:11434")
-            kwargs = mock_create.call_args.kwargs
-            assert kwargs["model"] == "deepseek-r1:70b"
-            assert kwargs["context_window"] == 32768
+            mock_build.assert_awaited_once_with(
+                ms,
+                name="deepseek-r1:70b",
+                context_window=32768,
+                show_info=None,
+            )
+            mock_ensure.assert_awaited_once_with(
+                "deepseek-r1:70b",
+                "http://localhost:11434",
+                show_info=custom_show,
+            )
+
+    async def test_build_subagents_builds_concurrently_and_preserves_order(self) -> None:
+        ms = ModelSettings(name="gemma4:26b")
+        sa_list = [
+            SubAgentSettings(name="first", description="First", system_prompt="First."),
+            SubAgentSettings(name="second", description="Second", system_prompt="Second."),
+        ]
+        started = asyncio.Event()
+        both_running = False
+
+        async def slow_build(
+            _ms: ModelSettings,
+            *,
+            name: str | None = None,
+            context_window: int | str | None = None,
+            show_info: object = None,
+        ) -> MagicMock:
+            nonlocal both_running
+            _ = name, context_window, show_info
+            if not started.is_set():
+                started.set()
+                await asyncio.sleep(0.02)
+            else:
+                both_running = True
+            return MagicMock()
+
+        with patch("ollama_agent.agent.subagents.build_model_from_settings", side_effect=slow_build):
+            specs = await build_subagents(sa_list, model_settings=ms, should_interrupt_tool=lambda _: True)
+
+        assert both_running is True
+        assert [s["name"] for s in specs] == ["first", "second"]
 
     async def test_build_subagents_with_mcp_servers(self) -> None:
         ms = ModelSettings(name="gemma4:26b")
@@ -133,7 +185,7 @@ class TestSubAgents(unittest.IsolatedAsyncioTestCase):
         mock_tool.name = "git_status"
 
         with (
-            patch("ollama_agent.agent.subagents.create_ollama_chat_model", AsyncMock(return_value=mock_model)),
+            patch("ollama_agent.agent.subagents.build_model_from_settings", AsyncMock(return_value=mock_model)),
             patch(
                 "ollama_agent.agent.subagents.load_subagent_mcp_tools", AsyncMock(return_value=[mock_tool])
             ) as mock_mcp,
@@ -176,7 +228,7 @@ class TestSubAgents(unittest.IsolatedAsyncioTestCase):
         custom_policy = MagicMock(return_value=False)
 
         with (
-            patch("ollama_agent.agent.subagents.create_ollama_chat_model", AsyncMock(return_value=mock_model)),
+            patch("ollama_agent.agent.subagents.build_model_from_settings", AsyncMock(return_value=mock_model)),
             patch("ollama_agent.agent.subagents.load_subagent_mcp_tools", AsyncMock(return_value=[mock_tool])),
         ):
             specs = await build_subagents(sa_list, model_settings=ms, should_interrupt_tool=custom_policy)
@@ -200,7 +252,7 @@ class TestSubAgents(unittest.IsolatedAsyncioTestCase):
         ]
         mock_model = MagicMock()
 
-        with patch("ollama_agent.agent.subagents.create_ollama_chat_model", AsyncMock(return_value=mock_model)):
+        with patch("ollama_agent.agent.subagents.build_model_from_settings", AsyncMock(return_value=mock_model)):
             specs = await build_subagents(sa_list, model_settings=ms, should_interrupt_tool=lambda _: True)
             assert len(specs) == 1
             assert specs[0]["tools"] == [*BUILTIN_TOOLS, ask_user]
@@ -222,7 +274,7 @@ class TestSubAgents(unittest.IsolatedAsyncioTestCase):
         ]
         ask_policy = MagicMock(return_value=True)
 
-        with patch("ollama_agent.agent.subagents.create_ollama_chat_model", AsyncMock(return_value=MagicMock())):
+        with patch("ollama_agent.agent.subagents.build_model_from_settings", AsyncMock(return_value=MagicMock())):
             interactive_specs = await build_subagents(
                 sa_list,
                 model_settings=ms,
@@ -259,7 +311,7 @@ class TestSubAgents(unittest.IsolatedAsyncioTestCase):
             )
         ]
 
-        with patch("ollama_agent.agent.subagents.create_ollama_chat_model", AsyncMock(return_value=MagicMock())):
+        with patch("ollama_agent.agent.subagents.build_model_from_settings", AsyncMock(return_value=MagicMock())):
             specs = await build_subagents(
                 sa_list,
                 model_settings=ms,
@@ -294,8 +346,7 @@ class TestSubAgents(unittest.IsolatedAsyncioTestCase):
             interrupt_on={"ask_user": ["respond"]},
         )
 
-        with patch("ollama_agent.agent.subagents.create_ollama_chat_model", AsyncMock(return_value=MagicMock())):
-            # 1. Global hitl.tools={"ask_user": False} removes ask_user from tools & interrupt_on
+        with patch("ollama_agent.agent.subagents.build_model_from_settings", AsyncMock(return_value=MagicMock())):
             specs_global = await build_subagents(
                 [plain, reenabled_sa],
                 model_settings=ms,
@@ -305,11 +356,9 @@ class TestSubAgents(unittest.IsolatedAsyncioTestCase):
             )
             assert ask_user not in specs_global[0]["tools"]
             assert "ask_user" not in specs_global[0]["interrupt_on"]
-            # Subagent-level override can re-enable ask_user even when globally disabled
             assert ask_user in specs_global[1]["tools"]
             assert specs_global[1]["interrupt_on"]["ask_user"]["allowed_decisions"] == ["respond"]
 
-            # 2. Subagent-level interrupt_on={"ask_user": False} removes ask_user from tools & interrupt_on
             specs_sa = await build_subagents(
                 [disabled_sa],
                 model_settings=ms,
@@ -410,7 +459,7 @@ class TestSubAgents(unittest.IsolatedAsyncioTestCase):
         try:
             with (
                 patch(
-                    "ollama_agent.agent.subagents.create_ollama_chat_model",
+                    "ollama_agent.agent.subagents.build_model_from_settings",
                     AsyncMock(return_value=MagicMock()),
                 ),
                 patch(
