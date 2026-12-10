@@ -15,6 +15,7 @@ from ollama_agent.i18n import (
     SUPPORTED_LOCALES,
     _,
     detect_system_language,
+    get_locale,
     set_locale,
 )
 from ollama_agent.interfaces.cli import create_argument_parser
@@ -70,6 +71,96 @@ class TestI18nDetection(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True), patch("locale.getlocale", return_value=(None, None)):
             assert detect_system_language() == "en"
 
+    def test_detect_posix_precedence_order(self) -> None:
+        # LANGUAGE > LC_ALL > LC_MESSAGES > LANG
+        with (
+            patch.dict(
+                os.environ,
+                {"LANGUAGE": "fr", "LC_ALL": "es_ES.UTF-8", "LC_MESSAGES": "de_DE", "LANG": "it_IT"},
+                clear=True,
+            ),
+            patch("locale.getlocale", return_value=("ja_JP", "UTF-8")),
+        ):
+            assert detect_system_language() == "fr"
+
+        with (
+            patch.dict(os.environ, {"LC_ALL": "es_ES.UTF-8", "LC_MESSAGES": "de_DE", "LANG": "it_IT"}, clear=True),
+            patch("locale.getlocale", return_value=("ja_JP", "UTF-8")),
+        ):
+            assert detect_system_language() == "es"
+
+        with (
+            patch.dict(os.environ, {"LC_MESSAGES": "de_DE", "LANG": "it_IT"}, clear=True),
+            patch("locale.getlocale", return_value=("ja_JP", "UTF-8")),
+        ):
+            assert detect_system_language() == "de"
+
+        with (
+            patch.dict(os.environ, {"LANG": "it_IT.UTF-8"}, clear=True),
+            patch("locale.getlocale", return_value=("ja_JP", "UTF-8")),
+        ):
+            assert detect_system_language() == "it"
+
+    def test_detect_posix_c_locale_stops_fallback(self) -> None:
+        for c_val in ("C", "POSIX", "C.UTF-8"):
+            with (
+                self.subTest(lc_all=c_val),
+                patch.dict(
+                    os.environ,
+                    {"LANGUAGE": "es", "LC_ALL": c_val, "LC_MESSAGES": "de_DE", "LANG": "fr_FR.UTF-8"},
+                    clear=True,
+                ),
+                patch("locale.getlocale", return_value=("ja_JP", "UTF-8")),
+            ):
+                assert detect_system_language() == "en"
+
+        with (
+            patch.dict(os.environ, {"LANG": "C"}, clear=True),
+            patch("locale.getlocale", return_value=("fr_FR", "UTF-8")),
+        ):
+            assert detect_system_language() == "en"
+
+        with (
+            patch.dict(os.environ, {"LC_MESSAGES": "POSIX", "LANG": "es_ES.UTF-8"}, clear=True),
+            patch("locale.getlocale", return_value=("fr_FR", "UTF-8")),
+        ):
+            assert detect_system_language() == "en"
+
+        # Higher-priority LC_ALL overrides LANG=C
+        with (
+            patch.dict(os.environ, {"LC_ALL": "es_ES.UTF-8", "LANG": "C"}, clear=True),
+            patch("locale.getlocale", return_value=(None, None)),
+        ):
+            assert detect_system_language() == "es"
+
+        # LANGUAGE stops at C and skips unsupported entries before supported ones
+        with (
+            patch.dict(os.environ, {"LANGUAGE": "C:es"}, clear=True),
+            patch("locale.getlocale", return_value=("fr_FR", "UTF-8")),
+        ):
+            assert detect_system_language() == "en"
+
+        with (
+            patch.dict(os.environ, {"LANGUAGE": "sv:es"}, clear=True),
+            patch("locale.getlocale", return_value=(None, None)),
+        ):
+            assert detect_system_language() == "es"
+
+    def test_detect_unsupported_higher_priority_does_not_fall_through(self) -> None:
+        cases = [
+            {"LC_ALL": "sv_SE.UTF-8", "LC_MESSAGES": "de_DE.UTF-8", "LANG": "es_ES.UTF-8"},
+            {"LC_MESSAGES": "sv_SE.UTF-8", "LANG": "es_ES.UTF-8"},
+            {"LANG": "sv_SE.UTF-8"},
+            {"LANGUAGE": "sv:fi", "LC_ALL": "es_ES.UTF-8", "LC_MESSAGES": "de_DE.UTF-8", "LANG": "fr_FR.UTF-8"},
+        ]
+        for env in cases:
+            with (
+                self.subTest(env=env),
+                patch.dict(os.environ, env, clear=True),
+                patch("locale.getlocale", return_value=("ja_JP", "UTF-8")),
+            ):
+                assert detect_system_language() == "en"
+
 
 class TestI18nLocaleManagement(unittest.TestCase):
     """Test setting the active locale and translation lookups."""
@@ -79,7 +170,13 @@ class TestI18nLocaleManagement(unittest.TestCase):
 
     def test_set_valid_locale(self) -> None:
         for loc in SUPPORTED_LOCALES:
-            set_locale(loc)
+            with self.subTest(locale=loc):
+                set_locale(loc)
+                assert get_locale() == loc
+                if loc == "en":
+                    assert _("Exit the REPL") == "Exit the REPL"
+                else:
+                    assert _("Exit the REPL") != "Exit the REPL"
 
     def test_set_locale_with_region_suffix(self) -> None:
         set_locale("es_ES.UTF-8")
@@ -103,12 +200,15 @@ class TestI18nLocaleManagement(unittest.TestCase):
             assert _("Exit the REPL") == "Salir del REPL"
 
     def test_failed_locale_load_does_not_corrupt_state(self) -> None:
-        set_locale("en")
+        set_locale("fr")
+        assert get_locale() == "fr"
+        assert _("Exit the REPL") == "Quitter le REPL"
         with patch("ollama_agent.i18n.resources") as res:
             res.files.return_value.joinpath.return_value.read_text.side_effect = OSError("boom")
-            with pytest.raises(ValueError):
+            with pytest.raises(OSError):
                 set_locale("es")
-        assert _("Usage: /model [list | set <model>]") == "Usage: /model [list | set <model>]"
+        assert get_locale() == "fr"
+        assert _("Exit the REPL") == "Quitter le REPL"
 
     def test_translation_lookup_fallback_and_formatting(self) -> None:
         set_locale("es")
@@ -177,7 +277,9 @@ class TestCatalogCompleteness(unittest.TestCase):
             loc_file = locales_dir / f"{loc}.json"
             assert loc_file.exists(), f"{loc}.json must exist"
 
-            loc_data: dict[str, str] = json.loads(loc_file.read_text(encoding="utf-8"))
+            loc_data = json.loads(loc_file.read_text(encoding="utf-8"))
+            assert isinstance(loc_data, dict), f"{loc}.json must contain a JSON object"
+            assert all(isinstance(v, str) for v in loc_data.values()), f"{loc}.json values must all be strings"
 
             # Check key parity with reference catalog (keys are original English strings)
             missing_keys = set(ref_data.keys()) - set(loc_data.keys())

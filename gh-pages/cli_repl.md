@@ -288,13 +288,12 @@ Ollama Agent integrates natively with your operating system's clipboard across m
 
 ## Slash Commands Reference
 
-Slash commands provide complete control over model parameters, persistent sessions, skills, tasks, and system settings directly inside the REPL.
+Slash commands provide complete control over model parameters, persistent sessions, skills, tasks, and system settings directly inside the REPL. Type `/` (or press <kbd>Tab</kbd> on `/`) to browse every available command with its description.
 
 ### General Commands
 
 | Command | Subcommands / Syntax | Description |
 | :--- | :--- | :--- |
-| `/help` | `/help` | Display interactive command help and keyboard shortcut tips (or press <kbd>Tab</kbd> on `/`). |
 | `/clear` | `/clear` | Clear the chat screen, reset session auto-approvals, and start a fresh session (alias for `/new`). |
 | `/new` | `/new` | Start a fresh session with clean context, reset session auto-approvals, and clear the screen. |
 | `/exit` | `/exit` *(alias: `/quit`)* | Exit Ollama Agent cleanly. |

@@ -37,7 +37,10 @@ class TestStreamingParsers(unittest.TestCase):
     def test_streaming_text_edge_cases(self) -> None:
         assert streaming_text(None) == ""
         assert streaming_text(123) == ""
-        assert streaming_text(["foo", "bar"]) == ""
+        assert streaming_text(["foo", "bar"]) == "foobar"
+        assert streaming_text(["Hello ", {"type": "text", "text": "world"}, {"type": "image", "data": "..."}]) == (
+            "Hello world"
+        )
         assert streaming_text([{"text": "foo"}]) == ""
         assert streaming_text([{"type": "text"}]) == ""
 
@@ -104,12 +107,16 @@ class TestStreamingParsers(unittest.TestCase):
         parser = ThinkTagParser()
         c1 = AIMessageChunk(content="<think>secret </th")
         c2 = AIMessageChunk(content="ink>visible")
-        assert parser.process_chunk(c1, hide_reasoning=True) == []
-        assert parser.process_chunk(c2, hide_reasoning=True) == [{"type": "text_delta", "content": "visible"}]
+        events1 = parser.process_chunk(c1, hide_reasoning=True)
+        assert events1 == []
+        events2 = parser.process_chunk(c2, hide_reasoning=True)
+        assert events2 == [{"type": "text_delta", "content": "visible"}]
 
         parser2 = ThinkTagParser()
-        assert parser2.process_chunk(AIMessageChunk(content="<think>trailing </th"), hide_reasoning=True) == []
-        assert parser2.flush(hide_reasoning=True) == []
+        trailing_events = parser2.process_chunk(AIMessageChunk(content="<think>trailing </th"), hide_reasoning=True)
+        assert trailing_events == []
+        flushed = parser2.flush(hide_reasoning=True)
+        assert flushed == []
 
     def test_think_tag_parser_flush(self) -> None:
         parser = ThinkTagParser()
@@ -117,13 +124,149 @@ class TestStreamingParsers(unittest.TestCase):
         flushed = parser.flush(hide_reasoning=False)
         assert flushed == [{"type": "text_delta", "content": "<th"}]
 
+    def test_think_tag_parser_flush_resets_unclosed_think_between_turns(self) -> None:
+        parser = ThinkTagParser()
+        initial_events = parser.process_chunk(AIMessageChunk(content="<think>unclosed reasoning"), hide_reasoning=True)
+        assert initial_events == []
+        assert parser.in_think is True
+        flushed = parser.flush(hide_reasoning=True)
+        assert flushed == []
+        assert parser.in_think is False
+
+        next_events = parser.process_chunk(AIMessageChunk(content="Visible answer"), hide_reasoning=True)
+        assert next_events == [{"type": "text_delta", "content": "Visible answer"}]
+
+    def test_think_tag_parser_ignores_tags_in_inline_code(self) -> None:
+        parser = ThinkTagParser()
+        text = "Use `<think>` and `</think>` or ``<think>`` safely. <think>real</think>Done"
+        deltas = parser.feed(text)
+        assert deltas == [
+            ("text", "Use `<think>` and `</think>` or ``<think>`` safely. "),
+            ("reasoning", "real"),
+            ("text", "Done"),
+        ]
+
+    def test_think_tag_parser_ignores_tags_in_fenced_code_blocks(self) -> None:
+        parser = ThinkTagParser()
+        text = "```xml\n<think>example</think>\n```\n<think>real thought</think>Answer"
+        deltas = parser.feed(text)
+        assert deltas == [
+            ("text", "```xml\n<think>example</think>\n```\n"),
+            ("reasoning", "real thought"),
+            ("text", "Answer"),
+        ]
+
+    def test_think_tag_parser_ignores_close_tag_in_code_inside_think(self) -> None:
+        parser = ThinkTagParser()
+        text = "<think>Avoid outputting `</think>` early.\n```xml\n</think>\n```\nStill thinking</think>Final"
+        deltas = parser.feed(text)
+        assert deltas == [
+            ("reasoning", "Avoid outputting `</think>` early.\n```xml\n</think>\n```\nStill thinking"),
+            ("text", "Final"),
+        ]
+
+    def test_think_tag_parser_chunk_splits_around_code_fences(self) -> None:
+        parser = ThinkTagParser()
+        chunks = [
+            "``",
+            "`xml\n<th",
+            "ink>demo</think>\n``",
+            "`\n<th",
+            "ink>real</think>ok",
+        ]
+        collected: list[tuple[str, str]] = []
+        for chunk in chunks:
+            collected.extend(parser.feed(chunk))
+        merged: list[tuple[str, str]] = []
+        for kind, content in collected:
+            if merged and merged[-1][0] == kind:
+                merged[-1] = (kind, merged[-1][1] + content)
+            else:
+                merged.append((kind, content))
+        assert merged == [
+            ("text", "```xml\n<think>demo</think>\n```\n"),
+            ("reasoning", "real"),
+            ("text", "ok"),
+        ]
+
+    def test_think_tag_parser_unclosed_inline_backtick_resets_on_blank_line(self) -> None:
+        parser = ThinkTagParser()
+        deltas = parser.feed("Stray `tick\n\n<think>recovered</think>ok")
+        assert deltas == [
+            ("text", "Stray `tick\n\n"),
+            ("reasoning", "recovered"),
+            ("text", "ok"),
+        ]
+
     def test_think_tag_parser_process_chunk_empty_text(self) -> None:
         parser = ThinkTagParser()
         chunk_empty = MagicMock(type="ai", content="", additional_kwargs={})
-        assert parser.process_chunk(chunk_empty, hide_reasoning=False) == []
+        empty_events = parser.process_chunk(chunk_empty, hide_reasoning=False)
+        assert empty_events == []
 
         chunk_tool = MagicMock(type="tool", content="call", additional_kwargs={})
-        assert parser.process_chunk(chunk_tool, hide_reasoning=False) == []
+        tool_events = parser.process_chunk(chunk_tool, hide_reasoning=False)
+        assert tool_events == []
+
+    def test_think_tag_parser_one_char_streaming_invariance_and_crlf(self) -> None:
+        def _parse_merged(chunks: list[str]) -> list[tuple[str, str]]:
+            parser = ThinkTagParser()
+            collected: list[tuple[str, str]] = []
+            for chunk in chunks:
+                collected.extend(parser.feed(chunk))
+            for ev in parser.flush(hide_reasoning=False):
+                kind = "reasoning" if ev["type"] == "reasoning_delta" else "text"
+                collected.append((kind, ev["content"]))
+            merged: list[tuple[str, str]] = []
+            for kind, content in collected:
+                if merged and merged[-1][0] == kind:
+                    merged[-1] = (kind, merged[-1][1] + content)
+                else:
+                    merged.append((kind, content))
+            return merged
+
+        samples = [
+            # CORE-05: closing fence with trailing whitespace split across chunks
+            (
+                "```xml\n<think>demo</think>\n```   \n<think>real</think>ok",
+                [
+                    ("text", "```xml\n<think>demo</think>\n```   \n"),
+                    ("reasoning", "real"),
+                    ("text", "ok"),
+                ],
+            ),
+            # CORE-06: inline triple-backtick span at line start
+            (
+                "```<think>```<think>real</think>done",
+                [
+                    ("text", "```<think>```"),
+                    ("reasoning", "real"),
+                    ("text", "done"),
+                ],
+            ),
+            # CORE-07: CRLF fenced code block and CRLF blank line resetting stray backtick
+            (
+                "```xml\r\n<think>demo</think>\r\n``` \r\n<think>real</think>ok",
+                [
+                    ("text", "```xml\r\n<think>demo</think>\r\n``` \r\n"),
+                    ("reasoning", "real"),
+                    ("text", "ok"),
+                ],
+            ),
+            (
+                "Stray `tick\r\n\r\n<think>recovered</think>ok",
+                [
+                    ("text", "Stray `tick\r\n\r\n"),
+                    ("reasoning", "recovered"),
+                    ("text", "ok"),
+                ],
+            ),
+        ]
+
+        for sample, expected in samples:
+            with self.subTest(sample=sample):
+                assert _parse_merged([sample]) == expected
+                assert _parse_merged(list(sample)) == expected
 
 
 if __name__ == "__main__":

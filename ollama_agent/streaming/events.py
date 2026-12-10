@@ -6,15 +6,18 @@ Renderers consume those payloads.
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from langgraph.types import Command
 from rich.console import Console
 
-from ..agent import AgentRuntime
 from .base import StreamingRenderer
 from .console_renderer import ConsoleStreamingRenderer
+
+if TYPE_CHECKING:
+    from ..agent import AgentRuntime
 
 
 async def stream_agent_events(
@@ -31,14 +34,17 @@ async def stream_agent_events(
     try:
         while True:
             interrupt_event: dict[str, Any] | None = None
-            async for event in runtime.run_streamed(current_prompt, pinned_skills=current_pinned):
-                etype = event["type"]
-                if etype == "interrupt":
-                    interrupt_event = event
-                    continue
-                if etype == "error":
-                    completed = False
-                renderer.on_event(event)
+            async with contextlib.aclosing(
+                runtime.run_streamed(current_prompt, pinned_skills=current_pinned)
+            ) as events:
+                async for event in events:
+                    etype = event["type"]
+                    if etype == "interrupt":
+                        interrupt_event = event
+                        continue
+                    if etype == "error":
+                        completed = False
+                    renderer.on_event(event)
 
             if interrupt_event is not None:
                 resume_map = await renderer.handle_interrupt(interrupt_event, runtime)
@@ -54,7 +60,12 @@ async def stream_agent_events(
     return completed
 
 
-async def run_non_interactive(runtime: AgentRuntime, prompt: str | Command[Any]) -> bool:
+async def run_non_interactive(
+    runtime: AgentRuntime,
+    prompt: str | Command[Any],
+    *,
+    console: Console | None = None,
+) -> bool:
     """Stream agent output to the console (non-interactive mode).
 
     Returns whether the run finished completely (no abort, cancellation or error).
@@ -62,5 +73,5 @@ async def run_non_interactive(runtime: AgentRuntime, prompt: str | Command[Any])
     return await stream_agent_events(
         runtime,
         prompt,
-        ConsoleStreamingRenderer(Console()),
+        ConsoleStreamingRenderer(console if console is not None else Console()),
     )

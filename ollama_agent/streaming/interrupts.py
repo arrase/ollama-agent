@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+from ..i18n import _
 
 _DECISION_TYPE_BY_KIND: dict[str, str] = {
     "approve": "approve",
@@ -13,6 +17,17 @@ _DECISION_TYPE_BY_KIND: dict[str, str] = {
     "edit": "edit",
     "respond": "respond",
 }
+_AGENT_BADGE_RE = re.compile(r"^\[agent:([^\]]+)\](?:\s+(.*))?$", re.DOTALL)
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalOption:
+    """Single interactive HITL menu choice shared by CLI and TUI renderers."""
+
+    key: str
+    action_id: str
+    label: str
+    short_label: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,15 +51,54 @@ class InterruptGroup:
     is_custom: bool = False
 
 
+def build_approval_options(action: PendingAction) -> list[ApprovalOption]:
+    """Build canonical HITL approval options in fixed shortcut order (y, e, n, r, d, a, c)."""
+    allowed = set(action.allowed_decisions)
+    options: list[ApprovalOption] = []
+    if "approve" in allowed:
+        options.append(ApprovalOption("y", "approve", _("Approve (y)"), _("approve")))
+    if "edit" in allowed:
+        options.append(ApprovalOption("e", "edit", _("Edit arguments (e)"), _("edit")))
+    if "reject" in allowed:
+        options.append(ApprovalOption("n", "reject", _("Reject (n)"), _("reject")))
+        options.append(ApprovalOption("r", "reject_reason", _("Reject with reason (r)"), _("reason")))
+    if "respond" in allowed:
+        options.append(ApprovalOption("d", "respond", _("Respond directly (d)"), _("respond")))
+    if "approve" in allowed:
+        allow_label = _("Allow '{name}' for session (a)", name=action.name) if action.name else _("Allow Session (a)")
+        options.append(ApprovalOption("a", "allow", allow_label, _("allow")))
+    options.append(ApprovalOption("c", "cancel", _("Cancel (c)"), _("cancel")))
+    return options
+
+
+def extract_execute_command(action: PendingAction) -> tuple[str | None, dict[str, Any]]:
+    """Split an ``execute`` tool's command from any remaining arguments."""
+    if action.name == "execute" and "command" in action.args:
+        extra = {k: v for k, v in action.args.items() if k != "command"}
+        return str(action.args["command"]), extra
+    return None, dict(action.args)
+
+
+def parse_custom_reply(raw: str) -> Any:  # noqa: ANN401
+    """Parse a custom interrupt reply, decoding JSON only for explicit objects or arrays."""
+    stripped = raw.strip()
+    if stripped.startswith(("{", "[")):
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            return stripped
+    return stripped
+
+
 def _parse_description(raw_description: object) -> tuple[str | None, str]:
+    agent_name: str | None = None
     raw_desc = str(raw_description or "").strip()
-    if raw_desc.startswith("[") and raw_desc.endswith("]"):
-        inner = raw_desc[1:-1]
-        if inner and not any(ch.isspace() or ch in "[]" for ch in inner):
-            return inner, ""
+    if (match := _AGENT_BADGE_RE.match(raw_desc)) and (badge_agent := match.group(1).strip()):
+        agent_name = badge_agent
+        raw_desc = (match.group(2) or "").strip()
     if raw_desc.startswith("Tool execution requires approval"):
-        return None, ""
-    return None, raw_desc
+        raw_desc = ""
+    return agent_name, raw_desc
 
 
 def _parse_action_requests(value: Mapping[str, Any]) -> tuple[PendingAction, ...]:
@@ -81,8 +135,7 @@ def parse_interrupts(interrupt_event: Mapping[str, Any]) -> list[InterruptGroup]
     """Unpack a streaming interrupt event into typed groups keyed by interrupt ID."""
     groups: list[InterruptGroup] = []
     for intr in interrupt_event["interrupts"]:
-        raw_id = getattr(intr, "id", "")
-        intr_id = "" if raw_id is None else str(raw_id)
+        intr_id = str(intr.id)
         value = intr.value
         if isinstance(value, Mapping) and "action_requests" in value:
             groups.append(InterruptGroup(interrupt_id=intr_id, actions=_parse_action_requests(value)))

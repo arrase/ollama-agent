@@ -3,8 +3,8 @@
 from .common import (
     DEFAULT_REASONING_EFFORT,
     WINDOWS_RESERVED_NAMES,
-    ReasoningEffortValue,
     atomic_write_text,
+    extract_text,
     is_pinned_skill_message,
     render_prompt_template,
     shorten,
@@ -13,6 +13,7 @@ from .common import (
 )
 from .models import (
     REASONING_HIDE_VALUES,
+    ExtendedShowResponse,
     ModelCapabilityError,
     ModelContextWindowError,
     OllamaChatModel,
@@ -34,8 +35,8 @@ from .prompt_processor import (
     process_prompt_mentions,
 )
 from .resource_manager import (
-    BaseFileStoreManager,
     require_text,
+    resolve_from_matches,
     resolve_unique_match,
 )
 
@@ -43,18 +44,18 @@ __all__ = [
     "DEFAULT_REASONING_EFFORT",
     "REASONING_HIDE_VALUES",
     "WINDOWS_RESERVED_NAMES",
-    "BaseFileStoreManager",
+    "ExtendedShowResponse",
     "ModelCapabilityError",
     "ModelContextWindowError",
     "OllamaChatModel",
     "PromptProcessingError",
-    "ReasoningEffortValue",
     "ThinkTagParser",
     "atomic_write_text",
     "check_ollama_version",
     "create_ollama_async_client",
     "create_ollama_chat_model",
     "ensure_model_supports_tools",
+    "extract_text",
     "get_model_thinking_config",
     "is_pinned_skill_message",
     "model_supports_tools",
@@ -62,6 +63,7 @@ __all__ = [
     "process_prompt_mentions",
     "render_prompt_template",
     "require_text",
+    "resolve_from_matches",
     "resolve_unique_match",
     "shorten",
     "summarize_tool_args",

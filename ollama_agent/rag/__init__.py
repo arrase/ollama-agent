@@ -15,6 +15,11 @@ from .manager import (
     RAGError,
     RAGManager,
 )
+from .session import (
+    get_rag_manager,
+    open_rag_session,
+    set_rag_manager,
+)
 
 __all__ = [
     "RAGContext",
@@ -24,8 +29,11 @@ __all__ = [
     "add_rag_file",
     "create_rag_database",
     "delete_rag_database",
+    "get_rag_manager",
     "list_rag_databases",
     "load_rag_database",
+    "open_rag_session",
+    "set_rag_manager",
     "show_rag_status",
     "unload_rag_database",
 ]

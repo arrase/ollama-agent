@@ -8,16 +8,18 @@ import pytest
 
 from ollama_agent.core.common import DEFAULT_REASONING_EFFORT
 from ollama_agent.core.models import (
+    OLLAMA_CHAT_TIMEOUT,
     OLLAMA_HTTP_TIMEOUT,
     REASONING_HIDE_VALUES,
     REASONING_OFF_VALUES,
     ExtendedShowResponse,
     ModelCapabilityError,
     ModelContextWindowError,
-    _get_model_info,
+    _match_thinking_effort,
     _model_context_length,
     _parse_modelfile_param,
     _parse_num_ctx,
+    _show_model,
     check_ollama_version,
     create_ollama_async_client,
     create_ollama_chat_model,
@@ -26,11 +28,14 @@ from ollama_agent.core.models import (
     get_model_thinking_config,
     get_ollama_version,
     model_supports_tools,
+    parse_context_window_input,
     resolve_context_window,
     resolve_model_parameters,
     resolve_ollama_reasoning,
+    validate_and_normalize_effort,
     validate_reasoning_effort,
 )
+from ollama_agent.settings import ModelSettings, build_model_from_settings
 
 
 class TestModelsLogic(unittest.IsolatedAsyncioTestCase):
@@ -44,12 +49,18 @@ class TestModelsLogic(unittest.IsolatedAsyncioTestCase):
     def test_parse_num_ctx_invalid(self) -> None:
         assert _parse_num_ctx("") is None
         assert _parse_num_ctx("temperature 0.7") is None
+        assert _parse_num_ctx("num_ctx 0") is None
+        assert _parse_num_ctx("num_ctx ²") is None
+        assert _parse_num_ctx("num_ctx 8192", require_prefix=True) is None
+        assert _parse_num_ctx("PARAMETER num_ctx 8192", require_prefix=True) == 8192
 
     def test_model_context_length_extractor(self) -> None:
         info = {
             "llama.context_length": "8192",
             "general.architecture": "llama",
             "qwen.context_length": "32768",
+            "unicode.context_length": "²",
+            "zero.context_length": "0",
         }
         assert _model_context_length(info) == 32768
 
@@ -99,22 +110,35 @@ class TestModelsLogic(unittest.IsolatedAsyncioTestCase):
                 with pytest.raises(ModelCapabilityError):
                     await get_model_capabilities("test-model", "http://localhost:11434")
 
-    def test_get_model_info(self) -> None:
-        response = ExtendedShowResponse.model_validate({"model_info": {"llama.context_length": 4096}})
-        assert _get_model_info(response) == {"llama.context_length": 4096}
+    @patch("ollama_agent.core.models.create_ollama_async_client")
+    async def test_show_model_success_and_error(self, mock_client_factory: MagicMock) -> None:
+        expected = ExtendedShowResponse(model_info={"llama.context_length": 4096}, capabilities=["tools"])
+        mock_client = AsyncMock()
+        mock_client.__aenter__.return_value = mock_client
+        mock_client.__aexit__.return_value = None
+        mock_client._request.return_value = expected
+        mock_client_factory.return_value = mock_client
 
-        response_sdk = ExtendedShowResponse(model_info={"gemma.context_length": 8192})
-        assert _get_model_info(response_sdk) == {"gemma.context_length": 8192}
+        result = await _show_model("llama3:8b", "http://localhost:11434")
+        assert result is expected
+        mock_client._request.assert_awaited_once_with(
+            ExtendedShowResponse,
+            "POST",
+            "/api/show",
+            json={"model": "llama3:8b"},
+        )
 
-        assert _get_model_info(MagicMock(modelinfo=None)) is None
+        mock_client._request.side_effect = httpx.ConnectError("refused")
+        with pytest.raises(ModelCapabilityError, match="Failed to fetch metadata"):
+            await _show_model("llama3:8b", "http://localhost:11434")
 
     @patch("ollama_agent.core.models.get_model_capabilities")
     async def test_model_supports_tools(self, mock_caps: AsyncMock) -> None:
         mock_caps.return_value = {"tools"}
-        assert await model_supports_tools("test-model", "http://localhost:11434")
+        assert await model_supports_tools("test-model", "http://localhost:11434") is True
 
         mock_caps.return_value = set()
-        assert not await model_supports_tools("test-model", "http://localhost:11434")
+        assert await model_supports_tools("test-model", "http://localhost:11434") is False
 
     def test_get_model_thinking_config(self) -> None:
         cfg = {"values": ["low", "high"], "default": "high"}
@@ -126,13 +150,9 @@ class TestModelsLogic(unittest.IsolatedAsyncioTestCase):
         assert get_model_thinking_config(ExtendedShowResponse(model_info={}, thinking="not-a-dict")) is None
         assert get_model_thinking_config(None) is None
 
-    @patch("ollama_agent.core.models.get_model_capabilities")
-    async def test_resolve_ollama_reasoning(self, mock_caps: AsyncMock) -> None:
+    def test_resolve_ollama_reasoning(self) -> None:
         # 1. Non-thinking model
-        mock_caps.return_value = set()
-        res_non = await resolve_ollama_reasoning(
-            "llama3:8b", "high", "http://localhost:11434", show_info=MagicMock(thinking=None, capabilities=[])
-        )
+        res_non = resolve_ollama_reasoning("llama3:8b", "high", show_info=MagicMock(thinking=None, capabilities=[]))
         assert res_non is None
 
         # 2. Model with API-advertised thinking levels: glm-5.3-flash:cloud
@@ -141,27 +161,13 @@ class TestModelsLogic(unittest.IsolatedAsyncioTestCase):
             capabilities=["tools", "thinking"],
         )
         # Exact level match
-        assert (
-            await resolve_ollama_reasoning("glm-5.3-flash:cloud", "max", "http://localhost:11434", show_info=glm_show)
-            == "max"
-        )
-        assert (
-            await resolve_ollama_reasoning("glm-5.3-flash:cloud", "low", "http://localhost:11434", show_info=glm_show)
-            == "low"
-        )
+        assert resolve_ollama_reasoning("glm-5.3-flash:cloud", "max", show_info=glm_show) == "max"
+        assert resolve_ollama_reasoning("glm-5.3-flash:cloud", "low", show_info=glm_show) == "low"
         # "default" uses advertised default without warnings
         with patch("ollama_agent.core.models._log.warning") as mock_warn:
+            assert resolve_ollama_reasoning("glm-5.3-flash:cloud", "default", show_info=glm_show) == "max"
             assert (
-                await resolve_ollama_reasoning(
-                    "glm-5.3-flash:cloud", "default", "http://localhost:11434", show_info=glm_show
-                )
-                == "max"
-            )
-            assert (
-                await resolve_ollama_reasoning(
-                    "glm-5.3-flash:cloud", DEFAULT_REASONING_EFFORT, "http://localhost:11434", show_info=glm_show
-                )
-                == "max"
+                resolve_ollama_reasoning("glm-5.3-flash:cloud", DEFAULT_REASONING_EFFORT, show_info=glm_show) == "max"
             )
             mock_warn.assert_not_called()
 
@@ -169,102 +175,108 @@ class TestModelsLogic(unittest.IsolatedAsyncioTestCase):
         # true/1/enabled/on returns default without warnings
         for activate_val in ("true", "1", "enabled", "on"):
             with patch("ollama_agent.core.models._log.warning") as mock_warn:
-                assert (
-                    await resolve_ollama_reasoning(
-                        "glm-5.3-flash:cloud", activate_val, "http://localhost:11434", show_info=glm_show
-                    )
-                    == "max"
-                )
+                assert resolve_ollama_reasoning("glm-5.3-flash:cloud", activate_val, show_info=glm_show) == "max"
                 mock_warn.assert_not_called()
 
-        # Model with values=None handled safely
-        null_values_show = MagicMock(
-            thinking={"values": None, "default": "low"},
-            capabilities=["tools", "thinking"],
-        )
-        assert (
-            await resolve_ollama_reasoning(
-                "null-val-model", "default", "http://localhost:11434", show_info=null_values_show
+        # Model with values=None or empty values: default uses advertised default, non-default falls back cleanly
+        for empty_vals in (None, []):
+            null_values_show = MagicMock(
+                thinking={"values": empty_vals, "default": "low"},
+                capabilities=["tools", "thinking"],
             )
-            == "low"
-        )
+            assert resolve_ollama_reasoning("null-val-model", "default", show_info=null_values_show) == "low"
+            with patch("ollama_agent.core.models._log.warning") as mock_warn:
+                assert resolve_ollama_reasoning("null-val-model", "high", show_info=null_values_show) == "high"
+                assert resolve_ollama_reasoning("null-val-model", "false", show_info=null_values_show) is False
+                mock_warn.assert_not_called()
 
         # Thinking-only model: attempting "false" or "disabled" warns and falls back to default
         with patch("ollama_agent.core.models._log.warning") as mock_warn:
-            res_glm_dis = await resolve_ollama_reasoning(
-                "glm-5.3-flash:cloud", "false", "http://localhost:11434", show_info=glm_show
-            )
+            res_glm_dis = resolve_ollama_reasoning("glm-5.3-flash:cloud", "false", show_info=glm_show)
             assert res_glm_dis == "max"
             mock_warn.assert_called_once()
             assert "thinking-only" in mock_warn.call_args[0][0]
 
         with patch("ollama_agent.core.models._log.warning") as mock_warn:
-            res_glm_disabled = await resolve_ollama_reasoning(
-                "glm-5.3-flash:cloud", "disabled", "http://localhost:11434", show_info=glm_show
-            )
+            res_glm_disabled = resolve_ollama_reasoning("glm-5.3-flash:cloud", "disabled", show_info=glm_show)
             assert res_glm_disabled == "max"
             mock_warn.assert_called_once()
             assert "thinking-only" in mock_warn.call_args[0][0]
 
         # Unsupported level warns and falls back to default
         with patch("ollama_agent.core.models._log.warning") as mock_warn:
-            res_glm_unsupp = await resolve_ollama_reasoning(
-                "glm-5.3-flash:cloud", "medium", "http://localhost:11434", show_info=glm_show
-            )
+            res_glm_unsupp = resolve_ollama_reasoning("glm-5.3-flash:cloud", "medium", show_info=glm_show)
             assert res_glm_unsupp == "max"
             mock_warn.assert_called_once()
             assert "Allowed values" in mock_warn.call_args[0][0]
 
-    @patch("ollama_agent.core.models.get_model_capabilities")
-    async def test_resolve_ollama_reasoning_variants(self, mock_caps: AsyncMock) -> None:
+    def test_resolve_ollama_reasoning_variants(self) -> None:
         # 3. Model with [False, 'low', 'medium', 'xhigh']: qwen3.8:27b
         qwen_show = MagicMock(
             thinking={"values": [False, "low", "medium", "xhigh"], "default": "medium"},
             capabilities=["tools", "thinking"],
         )
-        assert (
-            await resolve_ollama_reasoning("qwen3.8:27b", "xhigh", "http://localhost:11434", show_info=qwen_show)
-            == "xhigh"
-        )
-        assert (
-            await resolve_ollama_reasoning("qwen3.8:27b", "medium", "http://localhost:11434", show_info=qwen_show)
-            == "medium"
-        )
-        assert not await resolve_ollama_reasoning("qwen3.8:27b", "false", "http://localhost:11434", show_info=qwen_show)
-        assert not await resolve_ollama_reasoning(
-            "qwen3.8:27b", "disabled", "http://localhost:11434", show_info=qwen_show
-        )
-        assert (
-            await resolve_ollama_reasoning("qwen3.8:27b", "default", "http://localhost:11434", show_info=qwen_show)
-            == "medium"
-        )
+        assert resolve_ollama_reasoning("qwen3.8:27b", "xhigh", show_info=qwen_show) == "xhigh"
+        assert resolve_ollama_reasoning("qwen3.8:27b", "medium", show_info=qwen_show) == "medium"
+        assert resolve_ollama_reasoning("qwen3.8:27b", "false", show_info=qwen_show) is False
+        assert resolve_ollama_reasoning("qwen3.8:27b", "disabled", show_info=qwen_show) is False
+        assert resolve_ollama_reasoning("qwen3.8:27b", "default", show_info=qwen_show) == "medium"
 
         # 4. Boolean model: gemma4 with [False, True]
         gemma_show = MagicMock(
             thinking={"values": [False, True], "default": True},
             capabilities=["tools", "thinking"],
         )
-        assert not await resolve_ollama_reasoning("gemma4", "false", "http://localhost:11434", show_info=gemma_show)
-        assert not await resolve_ollama_reasoning("gemma4", "disabled", "http://localhost:11434", show_info=gemma_show)
-        assert await resolve_ollama_reasoning("gemma4", "true", "http://localhost:11434", show_info=gemma_show)
-        assert await resolve_ollama_reasoning("gemma4", "default", "http://localhost:11434", show_info=gemma_show)
+        assert resolve_ollama_reasoning("gemma4", "false", show_info=gemma_show) is False
+        assert resolve_ollama_reasoning("gemma4", "disabled", show_info=gemma_show) is False
+        assert resolve_ollama_reasoning("gemma4", "true", show_info=gemma_show) is True
+        assert resolve_ollama_reasoning("gemma4", "default", show_info=gemma_show) is True
 
-        # 5. Legacy/custom model without thinking dict, but "thinking" capability
-        mock_caps.return_value = {"thinking"}
+        # 5. Model with default=False and string levels: "on"/"true" picks first enabling level, not False
+        opt_in_cfg = {"values": [False, "low", "medium", "high"], "default": False}
+        matched, resolved_val, warn_msg = _match_thinking_effort("on", opt_in_cfg, "opt-in-model")
+        assert matched is True
+        assert resolved_val == "low"
+        assert warn_msg is None
+
+        opt_in_show = MagicMock(thinking=opt_in_cfg, capabilities=["tools", "thinking"])
+        assert resolve_ollama_reasoning("opt-in-model", "true", show_info=opt_in_show) == "low"
+
+        # Model with default=None and string levels picks first enabled value
+        none_default_cfg = {"values": [False, "low"], "default": None}
+        matched_nd, resolved_nd, warn_nd = _match_thinking_effort("on", none_default_cfg, "none-default-model")
+        assert (matched_nd, resolved_nd, warn_nd) == (True, "low", None)
+
+        # Model with no enabled thinking values rejects "on"/"true"
+        disabled_only_cfg = {"values": [False], "default": False}
+        matched_off, resolved_off, warn_off = _match_thinking_effort("on", disabled_only_cfg, "disabled-only")
+        assert matched_off is False
+        assert resolved_off is False
+        assert warn_off is not None
+        assert "Allowed values" in warn_off
+
+        # 6. Legacy/custom model without thinking dict, but "thinking" capability
         legacy_show = MagicMock(thinking=None, capabilities=["thinking"])
-        assert (
-            await resolve_ollama_reasoning("custom-model", "high", "http://localhost:11434", show_info=legacy_show)
-            == "high"
-        )
-        assert not await resolve_ollama_reasoning(
-            "custom-model", "false", "http://localhost:11434", show_info=legacy_show
-        )
-        assert not await resolve_ollama_reasoning(
-            "custom-model", "disabled", "http://localhost:11434", show_info=legacy_show
-        )
-        assert await resolve_ollama_reasoning(
-            "custom-model", "default", "http://localhost:11434", show_info=legacy_show
-        )
+        assert resolve_ollama_reasoning("custom-model", "high", show_info=legacy_show) == "high"
+        assert resolve_ollama_reasoning("custom-model", "false", show_info=legacy_show) is False
+        assert resolve_ollama_reasoning("custom-model", "disabled", show_info=legacy_show) is False
+        assert resolve_ollama_reasoning("custom-model", "default", show_info=legacy_show) is True
+
+    def test_validate_and_normalize_effort_rejects_invalid_tokens_and_unenableable_on(self) -> None:
+        val, msg = validate_and_normalize_effort("high effort; rm -rf", None, "model")
+        assert val is None
+        assert msg is not None
+        assert "Invalid reasoning effort" in msg
+
+        val_empty, msg_empty = validate_and_normalize_effort("   ", None, "model")
+        assert val_empty is None
+        assert msg_empty is not None
+        assert "cannot be empty" in msg_empty
+
+        val_on, msg_on = validate_and_normalize_effort("on", {"values": [False], "default": False}, "disabled-only")
+        assert val_on is None
+        assert msg_on is not None
+        assert "Allowed values" in msg_on
 
     @patch("ollama_agent.core.models.model_supports_tools")
     async def test_ensure_model_supports_tools_raises(self, mock_supports: AsyncMock) -> None:
@@ -282,14 +294,16 @@ class TestModelsLogic(unittest.IsolatedAsyncioTestCase):
 
     def test_resolve_context_window_invalid_explicit_value_raises(self) -> None:
         show_info = MagicMock()
-        with pytest.raises(ModelContextWindowError):
-            resolve_context_window("test-model", 0, show_info=show_info)
+        for invalid in (0, -10, True, False, "invalid", "²", "0"):
+            with self.subTest(value=invalid), pytest.raises(ModelContextWindowError):
+                resolve_context_window("test-model", invalid, show_info=show_info)
 
-        with pytest.raises(ModelContextWindowError):
-            resolve_context_window("test-model", -10, show_info=show_info)
-
-        with pytest.raises(ModelContextWindowError):
-            resolve_context_window("test-model", "invalid", show_info=show_info)
+    def test_parse_context_window_input_rejects_booleans_and_unicode_digits(self) -> None:
+        assert parse_context_window_input("MAX") == "max"
+        assert parse_context_window_input("4096") == 4096
+        for bad in (True, False, 0, -1, "²", "³", "0", "invalid"):
+            with self.subTest(value=bad), pytest.raises(ModelContextWindowError):
+                parse_context_window_input(bad)
 
     def test_resolve_context_window_max(self) -> None:
         show_info = ExtendedShowResponse.model_validate(
@@ -335,7 +349,7 @@ class TestModelsLogic(unittest.IsolatedAsyncioTestCase):
 
     @patch("ollama_agent.core.models._show_model")
     @patch("ollama_agent.core.models.resolve_context_window", MagicMock(return_value=8192))
-    @patch("ollama_agent.core.models.resolve_ollama_reasoning", AsyncMock(return_value=True))
+    @patch("ollama_agent.core.models.resolve_ollama_reasoning", MagicMock(return_value=True))
     async def test_create_ollama_chat_model(self, mock_show: AsyncMock) -> None:
         mock_show.return_value = MagicMock(parameters="", modelfile="")
         model = await create_ollama_chat_model(
@@ -358,6 +372,8 @@ class TestModelsLogic(unittest.IsolatedAsyncioTestCase):
         assert model.repeat_penalty == 1.2
         assert model.min_p == 0.05
         assert model.presence_penalty == 0.5
+        assert model._async_client._client.timeout == OLLAMA_CHAT_TIMEOUT
+        assert model._client._client.timeout == OLLAMA_CHAT_TIMEOUT
 
         params = model._chat_params([])
         options = params["options"]
@@ -368,25 +384,51 @@ class TestModelsLogic(unittest.IsolatedAsyncioTestCase):
         assert options["min_p"] == 0.05
         assert options["presence_penalty"] == 0.5
 
+        await model.aclose()
+        assert model._async_client._client.is_closed
+        assert model._client._client.is_closed
+
+    async def test_ollama_chat_model_aclose_closes_sync_client_on_async_error(self) -> None:
+        show_info = ExtendedShowResponse(model_info={"llama.context_length": 4096}, capabilities=["tools"])
+        model = await create_ollama_chat_model(
+            model="llama3:8b",
+            base_url="http://localhost:11434",
+            context_window=4096,
+            reasoning_effort="default",
+            show_info=show_info,
+        )
+        with (
+            patch.object(model._async_client, "close", AsyncMock(side_effect=RuntimeError("async close failed"))),
+            pytest.raises(RuntimeError, match="async close failed"),
+        ):
+            await model.aclose()
+        assert model._client._client.is_closed
+        await model._async_client.close()
+
     def test_parse_modelfile_param(self) -> None:
         text = "PARAMETER temperature \"0.65\"\nPARAMETER top_p '0.85'\nPARAMETER top_k 30\nrepeat_penalty 1.15"
         assert _parse_modelfile_param(text, "temperature") == "0.65"
         assert _parse_modelfile_param(text, "top_p") == "0.85"
         assert _parse_modelfile_param(text, "top_k") == "30"
         assert _parse_modelfile_param(text, "repeat_penalty") == "1.15"
+        assert _parse_modelfile_param(text, "repeat_penalty", require_prefix=True) is None
         assert _parse_modelfile_param(text, "min_p") is None
         assert _parse_modelfile_param("", "temperature") is None
 
-    def test_extended_show_response(self) -> None:
-        resp = ExtendedShowResponse.model_validate(
-            {
-                "thinking": {"values": ["low", "high", "max"], "default": "max"},
-                "model_info": {},
-                "capabilities": ["tools", "thinking"],
-            }
+    def test_modelfile_uses_last_parameter_directive_and_ignores_bare_system_text(self) -> None:
+        modelfile = (
+            'FROM llama3\nSYSTEM """\ntemperature 9.9\nnum_ctx 1024\n"""\n'
+            "PARAMETER temperature 0.8\nPARAMETER temperature 0.25\n"
+            "PARAMETER num_ctx 4096\nPARAMETER num_ctx 16384\n"
         )
-        assert resp.thinking == {"values": ["low", "high", "max"], "default": "max"}
-        assert resp.capabilities == ["tools", "thinking"]
+        show_info = ExtendedShowResponse(model_info={}, parameters="", modelfile=modelfile)
+        resolved = resolve_model_parameters(show_info=show_info)
+        assert resolved["temperature"] == (0.25, "modelfile")
+        assert resolve_context_window("custom", "max", show_info=show_info) == 16384
+
+        # A bare line in Modelfile without PARAMETER must be ignored completely
+        bare_only = ExtendedShowResponse(model_info={}, parameters="", modelfile='SYSTEM """\ntemperature 0.9\n"""')
+        assert resolve_model_parameters(show_info=bare_only) == {}
 
     def test_resolve_model_parameters_precedence(self) -> None:
         show_info = MagicMock(
@@ -433,7 +475,7 @@ class TestModelsLogic(unittest.IsolatedAsyncioTestCase):
 
     @patch("ollama_agent.core.models._show_model")
     @patch("ollama_agent.core.models.resolve_context_window", MagicMock(return_value=4096))
-    @patch("ollama_agent.core.models.resolve_ollama_reasoning", AsyncMock(return_value=None))
+    @patch("ollama_agent.core.models.resolve_ollama_reasoning", MagicMock(return_value=None))
     async def test_create_ollama_chat_model_resolves_defaults(self, mock_show: AsyncMock) -> None:
         mock_show.return_value = MagicMock(
             parameters="",
@@ -453,6 +495,42 @@ class TestModelsLogic(unittest.IsolatedAsyncioTestCase):
         assert model.presence_penalty is None
         assert model.repeat_penalty is None
         assert model.effective_params == {}
+
+    @patch("ollama_agent.core.models._show_model")
+    async def test_build_model_from_settings_and_show_info_reuse(self, mock_show: AsyncMock) -> None:
+        show_info = ExtendedShowResponse(
+            model_info={"llama.context_length": 32768},
+            parameters="",
+            modelfile="",
+            capabilities=["tools"],
+        )
+        ms = ModelSettings(
+            name="llama3:8b",
+            base_url="http://localhost:11434",
+            context_window=8192,
+            reasoning_effort="default",
+            temperature=0.4,
+            top_p=0.9,
+            top_k=40,
+            min_p=0.1,
+            presence_penalty=0.2,
+            repeat_penalty=1.1,
+        )
+        model = await build_model_from_settings(
+            ms,
+            name="override:latest",
+            context_window="max",
+            show_info=show_info,
+        )
+        mock_show.assert_not_awaited()
+        assert model.model == "override:latest"
+        assert model.num_ctx == 32768
+        assert model.temperature == 0.4
+        assert model.top_p == 0.9
+        assert model.top_k == 40
+        assert model.min_p == 0.1
+        assert model.presence_penalty == 0.2
+        assert model.repeat_penalty == 1.1
 
     @patch("httpx.get")
     def test_get_ollama_version_success(self, mock_get: MagicMock) -> None:
@@ -493,6 +571,10 @@ class TestModelsLogic(unittest.IsolatedAsyncioTestCase):
             get_ollama_version("http://localhost:11434")
         assert "Could not connect to Ollama" in str(cm.value)
 
+    def test_get_ollama_version_invalid_url_raises_capability_error(self) -> None:
+        with pytest.raises(ModelCapabilityError, match="Could not connect to Ollama"):
+            get_ollama_version("http://[invalid-host")
+
     @patch("ollama_agent.core.models.get_ollama_version", return_value="0.34.3")
     def test_check_ollama_version_equal(self, mock_get_ver: MagicMock) -> None:
         version = check_ollama_version("http://localhost:11434")
@@ -505,24 +587,27 @@ class TestModelsLogic(unittest.IsolatedAsyncioTestCase):
         version = check_ollama_version("http://localhost:11434")
         assert version == "0.35.0"
 
-    @patch("ollama_agent.core.models.get_ollama_version", return_value="0.34.2")
-    def test_check_ollama_version_lower_raises(self, mock_get_ver: MagicMock) -> None:
-        del mock_get_ver
-        with pytest.raises(ModelCapabilityError) as cm:
-            check_ollama_version("http://localhost:11434")
-        assert "0.34.2" in str(cm.value)
-        assert "0.34.3" in str(cm.value)
+    def test_check_ollama_version_lower_raises(self) -> None:
+        for old_version in ("0.34.2", "0.10.0"):
+            with (
+                self.subTest(version=old_version),
+                patch("ollama_agent.core.models.get_ollama_version", return_value=old_version),
+                pytest.raises(ModelCapabilityError) as cm,
+            ):
+                check_ollama_version("http://localhost:11434")
+            assert old_version in str(cm.value)
+            assert "0.34.3" in str(cm.value)
 
-    @patch("ollama_agent.core.models.get_ollama_version", return_value="0.10.0")
-    def test_check_ollama_version_much_lower_raises(self, mock_get_ver: MagicMock) -> None:
-        del mock_get_ver
-        with pytest.raises(ModelCapabilityError) as cm:
-            check_ollama_version("http://localhost:11434")
-        assert "0.10.0" in str(cm.value)
-        assert "0.34.3" in str(cm.value)
+    def test_check_ollama_version_invalid_string_raises_capability_error(self) -> None:
+        for bad_version in ("dev-build", "not-a-version"):
+            with (
+                self.subTest(version=bad_version),
+                patch("ollama_agent.core.models.get_ollama_version", return_value=bad_version),
+                pytest.raises(ModelCapabilityError, match="Invalid Ollama version"),
+            ):
+                check_ollama_version("http://localhost:11434")
 
-    @patch("ollama_agent.core.models.get_model_capabilities")
-    async def test_resolve_ollama_reasoning_hide_keeps_thinking_enabled(self, mock_caps: AsyncMock) -> None:
+    def test_resolve_ollama_reasoning_hide_keeps_thinking_enabled(self) -> None:
         assert "hide" not in REASONING_OFF_VALUES
         assert "hide" in REASONING_HIDE_VALUES
 
@@ -531,17 +616,14 @@ class TestModelsLogic(unittest.IsolatedAsyncioTestCase):
             capabilities=["tools", "thinking"],
         )
         with patch("ollama_agent.core.models._log.warning") as mock_warn:
-            res = await resolve_ollama_reasoning("qwen3.8:27b", "hide", "http://localhost:11434", show_info=qwen_show)
+            res = resolve_ollama_reasoning("qwen3.8:27b", "hide", show_info=qwen_show)
             assert res == "medium"
             mock_warn.assert_not_called()
 
-        mock_caps.return_value = {"thinking"}
         legacy_show = MagicMock(thinking=None, capabilities=["thinking"])
         with patch("ollama_agent.core.models._log.warning") as mock_warn:
-            res_legacy = await resolve_ollama_reasoning(
-                "custom-model", "hide", "http://localhost:11434", show_info=legacy_show
-            )
-            assert res_legacy
+            res_legacy = resolve_ollama_reasoning("custom-model", "hide", show_info=legacy_show)
+            assert res_legacy is True
             mock_warn.assert_not_called()
 
 

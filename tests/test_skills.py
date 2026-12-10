@@ -3,11 +3,13 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from deepagents.backends import CompositeBackend, FilesystemBackend
 from deepagents.middleware.skills import SkillMetadata, _list_skills
 
+import ollama_agent.skills as skills_pkg
 from ollama_agent.settings.paths import BUILTIN_SKILLS_DIR
 from ollama_agent.skills.manager import (
     SkillManager,
@@ -27,6 +29,11 @@ class TestSkillsManager(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
+
+    def test_skills_public_exports(self) -> None:
+        assert "validate_skill_name" not in skills_pkg.__all__
+        assert "build_skill_creator_prompt" in skills_pkg.__all__
+        assert not hasattr(SkillManager, "get")
 
     def test_parse_frontmatter_valid(self) -> None:
         text = "---\nname: PDF Reader\ndescription: Reads PDF documents\n---\n\n# Instructions\nFollow these steps."
@@ -53,18 +60,19 @@ class TestSkillsManager(unittest.TestCase):
         meta = _parse_frontmatter(text)
         assert meta["description"] == "uses --- as separator"
 
-    def test_parse_frontmatter_closing_delimiter_at_eof_without_newline_raises(self) -> None:
+    def test_parse_frontmatter_closing_delimiter_at_eof_without_newline(self) -> None:
         text = "---\nname: foo\ndescription: bar\n---"
-        with pytest.raises(ValueError, match="Unclosed YAML frontmatter"):
-            _parse_frontmatter(text)
+        meta = _parse_frontmatter(text)
+        assert meta == {"name": "foo", "description": "bar"}
 
         skill_dir = self.skills_dir / "foo"
         skill_dir.mkdir()
         (skill_dir / "SKILL.md").write_text(text, encoding="utf-8")
-        with pytest.raises(ValueError, match="Unclosed YAML frontmatter"):
-            _read_skill(skill_dir)
+        info = _read_skill(skill_dir)
+        assert info.name == "foo"
+        assert info.description == "bar"
 
-    def test_create_and_get_skill(self) -> None:
+    def test_create_and_find_skill(self) -> None:
         created_id = self.mgr.create(
             "git-helper",
             description="Assists with git commands",
@@ -72,8 +80,9 @@ class TestSkillsManager(unittest.TestCase):
         )
         assert created_id == "git-helper"
 
-        loaded = self.mgr.get("git-helper")
-        assert loaded is not None
+        matches = self.mgr.find_matches("git-helper")
+        assert len(matches) == 1
+        loaded = matches[0][1]
         assert loaded.name == "git-helper"
         assert loaded.description == "Assists with git commands"
         assert "Use git status" in loaded.content
@@ -83,9 +92,35 @@ class TestSkillsManager(unittest.TestCase):
         with pytest.raises(FileExistsError):
             self.mgr.create("s1", description="D1", instructions="I1", overwrite=False)
 
-    def test_get_missing_skill_raises(self) -> None:
-        with pytest.raises(FileNotFoundError):
-            self.mgr.get("nonexistent-skill")
+    def test_create_regular_file_collision_raises_value_error_even_with_overwrite(self) -> None:
+        regular_file = self.skills_dir / "blocking-file"
+        regular_file.write_text("not a skill dir", encoding="utf-8")
+
+        with pytest.raises(ValueError, match="not a directory"):
+            self.mgr.create("blocking-file", description="D", instructions="I", overwrite=False)
+
+        with pytest.raises(ValueError, match="not a directory"):
+            self.mgr.create("blocking-file", description="D", instructions="I", overwrite=True)
+
+        # Must not clobber the existing regular file.
+        assert regular_file.read_text(encoding="utf-8") == "not a skill dir"
+
+    def test_size_limit_guard_on_read_and_create(self) -> None:
+        skill_dir = self.skills_dir / "huge-skill"
+        skill_dir.mkdir()
+        oversized = "---\nname: huge-skill\ndescription: d\n---\n" + "x" * 200
+        (skill_dir / "SKILL.md").write_text(oversized, encoding="utf-8")
+        with (
+            patch("ollama_agent.skills.manager._MAX_SKILL_SIZE", 100),
+            pytest.raises(ValueError, match="exceeds 10 MB"),
+        ):
+            _read_skill(skill_dir)
+
+        with (
+            patch("ollama_agent.skills.manager._MAX_SKILL_SIZE", 100),
+            pytest.raises(ValueError, match="exceeds 10 MB"),
+        ):
+            self.mgr.create("big-create", description="d", instructions="x" * 200)
 
     def test_validate_skill_name_rejects_invalid_names(self) -> None:
         invalid_names = [
@@ -238,8 +273,7 @@ class TestSkillsManager(unittest.TestCase):
         )
         with pytest.raises(ValueError, match=r"Missing SKILL\.md"):
             _read_skill(skill_dir)
-        with pytest.raises(ValueError, match=r"Missing SKILL\.md"):
-            self.mgr.get("custom-skill")
+        assert self.mgr.find_matches("custom-skill") == []
         assert self.mgr.list_all() == []
 
     def test_builtin_skills_present_and_valid(self) -> None:
@@ -249,25 +283,21 @@ class TestSkillsManager(unittest.TestCase):
         assert (BUILTIN_SKILLS_DIR / "memory-consolidator" / "SKILL.md").is_file()
 
         sc = _read_skill(BUILTIN_SKILLS_DIR / "skill-creator")
-        assert sc is not None
         assert sc.name == "skill-creator"
         assert len(sc.description) > 0
         assert "SKILL.md" in sc.content
 
         tc = _read_skill(BUILTIN_SKILLS_DIR / "task-creator")
-        assert tc is not None
         assert tc.name == "task-creator"
         assert len(tc.description) > 0
         assert "task_id" in tc.content
 
         mc = _read_skill(BUILTIN_SKILLS_DIR / "mcp-configurator")
-        assert mc is not None
         assert mc.name == "mcp-configurator"
         assert len(mc.description) > 0
         assert "mcp.json" in mc.content
 
         memc = _read_skill(BUILTIN_SKILLS_DIR / "memory-consolidator")
-        assert memc is not None
         assert memc.name == "memory-consolidator"
         assert len(memc.description) > 0
         assert "MEMORY.md" in memc.content
@@ -285,9 +315,9 @@ class TestSkillsManager(unittest.TestCase):
 
     def test_builtin_skills_loading_and_override(self) -> None:
         mgr_with_builtin = SkillManager(self.skills_dir, builtin_skills_dir=BUILTIN_SKILLS_DIR)
-        all_skills = mgr_with_builtin.list_all()
+        all_skills = dict(mgr_with_builtin.list_all())
         assert len(all_skills) == 4
-        builtin_skill = mgr_with_builtin.get("skill-creator")
+        builtin_skill = all_skills["skill-creator"]
         assert builtin_skill.name == "skill-creator"
         builtin_description = builtin_skill.description
 
@@ -297,7 +327,7 @@ class TestSkillsManager(unittest.TestCase):
             description="Custom user skill creator",
             instructions="Custom instructions",
         )
-        overridden = mgr_with_builtin.get("skill-creator")
+        overridden = dict(mgr_with_builtin.find_matches("skill-creator"))["skill-creator"]
         assert overridden.name == "skill-creator"
         assert overridden.description == "Custom user skill creator"
         assert "Custom instructions" in overridden.content
@@ -325,7 +355,7 @@ class TestSkillsManager(unittest.TestCase):
 
         # Deleting the user override restores the built-in skill
         mgr_with_builtin.delete("skill-creator")
-        restored = mgr_with_builtin.get("skill-creator")
+        restored = dict(mgr_with_builtin.find_matches("skill-creator"))["skill-creator"]
         assert restored.name == "skill-creator"
         assert restored.description == builtin_description
 
@@ -339,6 +369,69 @@ class TestSkillsManager(unittest.TestCase):
         mgr = SkillManager(self.skills_dir, builtin_skills_dir=nonexistent)
         skills = mgr.list_all()
         assert skills == []
+
+    def test_symlink_skill_dir_is_skipped_and_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as external_tmp:
+            external_dir = Path(external_tmp) / "outside-target"
+            external_dir.mkdir()
+            sentinel = external_dir / "keep.txt"
+            sentinel.write_text("do not delete", encoding="utf-8")
+            (external_dir / "SKILL.md").write_text(
+                "---\nname: linked-skill\ndescription: External\n---\nBody\n",
+                encoding="utf-8",
+            )
+
+            link = self.skills_dir / "linked-skill"
+            link.symlink_to(external_dir, target_is_directory=True)
+
+            assert self.mgr.list_all() == []
+            assert self.mgr.find_matches("linked") == []
+
+            for overwrite in (False, True):
+                with pytest.raises(ValueError, match="symlink"):
+                    self.mgr.create("linked-skill", description="D", instructions="I", overwrite=overwrite)
+
+            with pytest.raises(ValueError, match="symlink"):
+                self.mgr.delete("linked-skill")
+
+            assert external_dir.is_dir()
+            assert sentinel.read_text(encoding="utf-8") == "do not delete"
+            assert link.is_symlink()
+
+    def test_dangling_symlink_skill_dir_is_rejected(self) -> None:
+        link = self.skills_dir / "dangling-skill"
+        link.symlink_to(self.skills_dir / "does-not-exist", target_is_directory=True)
+
+        for overwrite in (False, True):
+            with pytest.raises(ValueError, match="symlink"):
+                self.mgr.create("dangling-skill", description="D", instructions="I", overwrite=overwrite)
+
+        with pytest.raises(ValueError, match="symlink"):
+            self.mgr.delete("dangling-skill")
+        assert link.is_symlink()
+
+    def test_symlink_skill_md_is_skipped_and_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as external_tmp:
+            external_file = Path(external_tmp) / "outside.md"
+            external_file.write_text(
+                "---\nname: linked-md\ndescription: External\n---\nBody\n",
+                encoding="utf-8",
+            )
+            skill_dir = self.skills_dir / "linked-md"
+            skill_dir.mkdir()
+            (skill_dir / "SKILL.md").symlink_to(external_file)
+
+            assert self.mgr.list_all() == []
+            assert self.mgr.find_matches("linked") == []
+            with pytest.raises(ValueError, match="symlink"):
+                _read_skill(skill_dir)
+
+        dangling_dir = self.skills_dir / "dangling-md"
+        dangling_dir.mkdir()
+        (dangling_dir / "SKILL.md").symlink_to(self.skills_dir / "does-not-exist.md")
+        assert self.mgr.list_all() == []
+        with pytest.raises(ValueError, match="symlink"):
+            _read_skill(dangling_dir)
 
 
 if __name__ == "__main__":

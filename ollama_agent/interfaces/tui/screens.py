@@ -23,5 +23,7 @@ class MainScreen(Screen[None]):
                 # widget detached mid-drag. Keep observable via logging.
                 _log.warning("Worked around Textual detached-widget selection crash", exc_info=err)
                 self._select_state = None
+                self._selecting = False
+                self._stop_auto_scroll()
                 return
             raise

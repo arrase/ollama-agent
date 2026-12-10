@@ -9,18 +9,18 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from jinja2 import Environment, StrictUndefined, select_autoescape
+from jinja2 import StrictUndefined, select_autoescape
+from jinja2.sandbox import SandboxedEnvironment
 
 from ..i18n import _
 
-ReasoningEffortValue = str
-DEFAULT_REASONING_EFFORT: ReasoningEffortValue = "default"
+DEFAULT_REASONING_EFFORT: str = "default"
 
 
 def extract_text(content: object) -> str:
     """Convert agent payload content into plain text.
 
-    Non-text multimodal blocks (image/audio/video/file) contribute no plain text, so
+    Non-text multimodal blocks (e.g. images) contribute no plain text, so
     a conversation that attached one must still be readable.
     """
     if isinstance(content, str):
@@ -73,7 +73,7 @@ QUICK_PREVIEW_LIMIT = 60
 
 def shorten(text: str) -> str:
     """Collapse newlines and truncate *text* to QUICK_PREVIEW_LIMIT characters with an ellipsis."""
-    flat = text.replace("\n", " ")
+    flat = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     if len(flat) <= QUICK_PREVIEW_LIMIT:
         return flat
     return flat[: QUICK_PREVIEW_LIMIT - 3] + "..."
@@ -151,13 +151,14 @@ def atomic_write_text(path: Path, text: str) -> None:
             tmp_path.unlink()
 
 
+_JINJA_ENV = SandboxedEnvironment(
+    autoescape=select_autoescape(["html", "xml"], default_for_string=False),
+    undefined=StrictUndefined,
+    trim_blocks=True,
+    lstrip_blocks=True,
+)
+
+
 def render_prompt_template(template_str: str, context: dict[str, Any]) -> str:
     """Render a Jinja2 template string with the provided context dictionary."""
-    env = Environment(
-        autoescape=select_autoescape(["html", "xml"]),
-        undefined=StrictUndefined,
-        trim_blocks=True,
-        lstrip_blocks=True,
-    )
-    template = env.from_string(template_str)
-    return template.render(context)
+    return _JINJA_ENV.from_string(template_str).render(context)

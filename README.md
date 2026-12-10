@@ -124,7 +124,7 @@ ollama-agent
 
 ```bash
 # Quick query
-ollama-agent -p "Summarize the key findings in @report.pdf"
+ollama-agent -p "Summarize the key findings in @report.md"
 
 # Autonomous research with YOLO mode (auto-approves tool actions)
 ollama-agent -m "qwen3.8:27b" -e "high" -y -p "Analyze the logs in @/var/log/syslog and report anomalies."
@@ -162,7 +162,7 @@ The interactive terminal interface is built with **Textual** and **Rich** to pro
 Reference local files or folders directly in your prompts with autocompletion:
 - **Single & Quoted Files**: `@src/main.py`, `@"data/financial report.csv"`
 - **Directory Traversal**: `@src` or `@.` (recursively attaches all supported source files).
-- **Multimodal Assets**: Automatically base64-encodes images (`.png`, `.jpg`, `.webp`), audio, video, and documents (`.pdf`, `.pptx`) for vision-enabled models.
+- **Multimodal Assets**: Automatically base64-encodes images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.heic`, `.heif`) for vision-enabled models.
 
 ### 🧠 Project Guidelines & Persistent Memory
 - **Repository & Global Guidelines (`AGENTS.md`)**: Automatically discovered from the working directory up to the git root alongside `~/.ollama-agent/AGENTS.md`, protected as read-only (`FilesystemPermission`), live-reloaded on every turn (`LiveMemoryMiddleware`), and automatically inherited by all subagents (`general-purpose` and custom subagents).

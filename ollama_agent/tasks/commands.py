@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -13,16 +15,15 @@ from rich.markup import escape
 from rich.table import Table
 
 from ..agent import AgentRuntime
-from ..agent.builtin_tools import set_rag_manager
-from ..core import DEFAULT_REASONING_EFFORT, ReasoningEffortValue, check_ollama_version, require_text
+from ..core import DEFAULT_REASONING_EFFORT, check_ollama_version, require_text, resolve_from_matches
 from ..i18n import _
-from ..rag import RAGContext, RAGManager, load_rag_database
+from ..rag import open_rag_session
 from ..settings import Settings
 from ..streaming import run_non_interactive
 from .manager import Task, TaskManager
 
 
-class TaskError(Exception):
+class TaskError(RuntimeError):
     """Base exception for task command failures."""
 
 
@@ -35,11 +36,28 @@ class TasksContext:
     settings: Settings = field(default_factory=Settings)
 
     def resolve_task(self, task_id: str) -> tuple[str, Task]:
-        return self.task_manager.resolve(
+        return resolve_from_matches(
+            self.task_manager.find_matches,
             task_id,
             label=_("Task"),
             error=TaskError,
         )
+
+
+def build_task_creator_prompt(sub_args: Sequence[str]) -> str:
+    """Build the system instruction prompt for guided interactive task creation."""
+    info = " ".join(sub_args).strip()
+    if info:
+        return (
+            f"[System Instruction: The user executed '/task create {info}'. "
+            "Use your 'task-creator' instructions to guide the user or draft the task, "
+            "generate a clear and self-contained YAML task file, and save it in /tasks/<task_id>.yaml.]"
+        )
+    return (
+        "[System Instruction: The user executed '/task create'. "
+        "Use your 'task-creator' instructions to ask what repeatable workflow or prompt "
+        "they want to save as a task, and guide them through creating it in /tasks/<task_id>.yaml.]"
+    )
 
 
 def parse_var_assignments(args: list[str]) -> dict[str, str]:
@@ -104,7 +122,7 @@ def prepare_task_run(
     tid, task = ctx.resolve_task(task_id)
     try:
         rendered_prompt = task.render(variables)
-    except (ValueError, TemplateError) as exc:
+    except (ValueError, TypeError, TemplateError) as exc:
         raise TaskError(str(exc)) from exc
     return tid, task, rendered_prompt
 
@@ -121,7 +139,7 @@ async def run_task(
     preserve_effort: bool = False,
 ) -> None:
     tid, t, rendered_prompt = prepare_task_run(ctx, task_id, variables)
-    check_ollama_version(ctx.settings.model.base_url)
+    await asyncio.to_thread(check_ollama_version, ctx.settings.model.base_url)
     model_settings = ctx.settings.model
     restore_settings = apply_task_settings(
         ctx.settings,
@@ -129,36 +147,30 @@ async def run_task(
         preserve_model=preserve_model,
         preserve_effort=preserve_effort,
     )
-    ctx.console.print(
-        _(
-            "Executing: {title} ({tid})\nPrompt: {prompt}\nModel: {model} | Effort: {effort}",
-            title=escape(t.title),
-            tid=escape(tid),
-            prompt=escape(rendered_prompt),
-            model=escape(model_settings.name),
-            effort=escape(model_settings.reasoning_effort),
-        )
-    )
-    runtime = AgentRuntime(
-        settings=ctx.settings,
-        yolo_mode=yolo,
-        stealth_mode=stealth,
-        interactive=sys.stdin.isatty(),
-    )
-    rag_manager: RAGManager | None = None
     try:
-        async with runtime:
+        ctx.console.print(
+            _(
+                "Executing: {title} ({tid})\nPrompt: {prompt}\nModel: {model} | Effort: {effort}",
+                title=escape(t.title),
+                tid=escape(tid),
+                prompt=escape(rendered_prompt),
+                model=escape(model_settings.name),
+                effort=escape(model_settings.reasoning_effort),
+            )
+        )
+        runtime = AgentRuntime(
+            settings=ctx.settings,
+            yolo_mode=yolo,
+            stealth_mode=stealth,
+            interactive=sys.stdin.isatty(),
+        )
+        async with contextlib.AsyncExitStack() as stack:
+            await stack.enter_async_context(runtime)
             if rag:
-                rag_manager = RAGManager(ctx.settings.rag)
-                rag_ctx = RAGContext(rag_manager=rag_manager, console=ctx.console)
-                set_rag_manager(rag_manager)
-                load_rag_database(rag_ctx, rag)
-            if not await run_non_interactive(runtime, rendered_prompt):
+                await stack.enter_async_context(open_rag_session(ctx.settings, rag, console=ctx.console))
+            if not await run_non_interactive(runtime, rendered_prompt, console=ctx.console):
                 raise TaskError(_("Task execution failed: {tid}", tid=tid))
     finally:
-        if rag_manager is not None:
-            set_rag_manager(None)
-            await rag_manager.aclose()
         restore_settings()
 
 
@@ -175,7 +187,7 @@ def create_task(
     title: str,
     prompt: str,
     model: str,
-    reasoning_effort: ReasoningEffortValue = DEFAULT_REASONING_EFFORT,
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT,
     force: bool = False,
 ) -> None:
     title = require_text(title, _("Title"), TaskError)

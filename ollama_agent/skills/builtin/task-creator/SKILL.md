@@ -45,7 +45,7 @@ Prompts support full Jinja2 templating combined with `@-mentions`:
 - **Variable Substitution**: `{{ target_file }}` interpolates the provided variable value.
 - **Dynamic `@-mentions`**: `@{{ target_file }}` embeds the file content dynamically into prompt context once rendered.
 - **Conditionals**: `{% if strict %}Enforce strict PEP 8 and fail on any warning.{% endif %}` toggles instructions dynamically.
-- **Loops & Filters**: `{% for item in items %}...{% endfor %}` and `{{ branch | default('main') }}`.
+- **Loops & Filters**: `{% for item in items.split(',') %}...{% endfor %}` (for comma-separated string inputs) and `{{ branch | default('main', true) }}` (or YAML `default: "main"` under `inputs:`).
 
 ## Task ID Rules
 - Must contain only letters, numbers, underscores, and hyphens (e.g. `code-review`, `generate-changelog`, `db_migration_check`).

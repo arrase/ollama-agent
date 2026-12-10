@@ -14,12 +14,13 @@ from rich.markup import escape
 
 from ...agent import AgentRuntime
 from ...agent.episodic_memory import HistoryError
+from ...core import ModelCapabilityError, ModelContextWindowError
 from ...i18n import _
-from ...mcp import MCPConfigError
-from ...mcp.commands import list_mcp_servers, reload_mcp_servers
+from ...mcp import MCPConfigError, list_mcp_servers, reload_mcp_servers
 from ...rag import (
     RAGContext,
     RAGError,
+    RAGManager,
     add_rag_directory,
     add_rag_file,
     create_rag_database,
@@ -27,10 +28,17 @@ from ...rag import (
     list_rag_databases,
     load_rag_database,
     show_rag_status,
-    unload_rag_database,
 )
 from ...settings import Settings
-from ...skills import SkillError, SkillsContext, create_skill, delete_skill, list_skills, show_skill
+from ...skills import (
+    SkillError,
+    SkillManager,
+    SkillsContext,
+    create_skill,
+    delete_skill,
+    list_skills,
+    show_skill,
+)
 from ...tasks import (
     TaskError,
     TasksContext,
@@ -40,7 +48,8 @@ from ...tasks import (
     parse_var_assignments,
     run_task,
 )
-from .models import list_models, list_subagents, set_model
+from .agents import list_subagents
+from .models import list_models, set_model
 from .params import (
     set_context_window,
     set_effort,
@@ -49,6 +58,18 @@ from .params import (
     show_effort,
     show_model_params,
 )
+from .registry import (
+    CMD_AGENTS,
+    CMD_CONTEXT,
+    CMD_EFFORT,
+    CMD_MCP,
+    CMD_MODEL,
+    CMD_PARAMS,
+    CMD_RAG,
+    CMD_SESSION,
+    CMD_SKILL,
+    CMD_TASK,
+)
 from .sessions import (
     delete_session,
     export_session,
@@ -56,9 +77,16 @@ from .sessions import (
     search_sessions,
 )
 
-CLIHandler = Callable[[], Any]
 REPLHandler = Callable[[list[str]], object]
-DOMAIN_ERRORS = (SkillError, TaskError, RAGError, HistoryError, MCPConfigError)
+DOMAIN_ERRORS = (
+    SkillError,
+    TaskError,
+    RAGError,
+    HistoryError,
+    MCPConfigError,
+    ModelCapabilityError,
+    ModelContextWindowError,
+)
 _MIN_SUBCMD_VALUE_ARGS = 2
 _MIN_PARAMS_SET_ARGS = 3
 
@@ -70,52 +98,66 @@ async def safe_call(
     *args: Any,
     console: Console,
     **kwargs: Any,
-) -> None:
-    """Call *fn*(*args, **kwargs), awaiting if necessary.
+) -> Any:  # noqa: ANN401
+    """Call *fn*(*args, **kwargs), awaiting if necessary, and return its result.
 
-    Domain errors (SkillError, TaskError, RAGError, HistoryError, MCPConfigError)
-    carry the full user-facing message and are reported here exactly once;
-    raisers print nothing themselves. Unexpected errors are also reported rather
-    than propagated: a slash command must never take the TUI down with a traceback.
+    Domain errors carry the full user-facing message and are reported here
+    exactly once; raisers print nothing themselves. Unexpected errors are also
+    reported rather than propagated: a slash command must never take the TUI
+    down with a traceback. Returns ``None`` when an error was caught.
     """
     try:
         result = fn(*args, **kwargs)
         if inspect.isawaitable(result):
-            await result
+            return await result
     except DOMAIN_ERRORS as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
+        return None
     # A command must never crash the caller.
     except Exception as exc:  # noqa: BLE001
         _log.exception("Unhandled error in command %r", fn.__name__)
         console.print(f"[red]{escape(_('Command failed: {exc}', exc=exc))}[/red]")
+        return None
+    else:
+        return result
 
 
-async def _cli_export_session(
-    console: Console,
-    settings: Settings,
-    session_id: str,
-    output_path: str | None,
-) -> None:
-    async with AgentRuntime(settings=settings) as runtime:
-        await export_session(console, runtime, session_id, output_path=output_path)
+async def _best_effort_unload(mgr: RAGManager) -> None:
+    try:
+        await mgr.aunload()
+    except Exception:  # noqa: BLE001
+        _log.exception("Failed to unload RAG manager during reload rollback")
 
 
-def build_cli_handlers(
-    args: argparse.Namespace,
-    *,
-    task_ctx: TasksContext,
-    rag_ctx: RAGContext | None,
-    skills_ctx: SkillsContext,
-    settings: Settings,
-) -> dict[tuple[str, str], CLIHandler]:
-    """Map parsed CLI subcommands to their synchronous or async handler functions."""
-    console = task_ctx.console
+async def _rollback_rag_manager(mgr: RAGManager, prev_db: str | None, *, can_restore_prev: bool) -> None:
+    if can_restore_prev and prev_db is not None:
+        try:
+            await mgr.aload_database(prev_db)
+        except Exception:  # noqa: BLE001
+            _log.exception("Failed to restore RAG database %r during reload rollback", prev_db)
+            await _best_effort_unload(mgr)
+        return
+    await _best_effort_unload(mgr)
 
-    def _get_rag_ctx() -> RAGContext:
-        assert rag_ctx is not None  # noqa: S101
-        return rag_ctx
 
-    async def task_run() -> None:
+async def _dispatch_task_cli(args: argparse.Namespace, console: Console, settings: Settings) -> None:
+    task_ctx = TasksContext(console=console, settings=settings)
+    sub = args.subcommand
+    if sub == "list":
+        list_tasks(task_ctx)
+    elif sub == "delete":
+        delete_task(task_ctx, args.task_id)
+    elif sub == "create":
+        create_task(
+            task_ctx,
+            args.task_id,
+            title=args.title,
+            prompt=args.task_prompt,
+            model=args.task_model,
+            reasoning_effort=args.task_effort,
+            force=args.force,
+        )
+    elif sub == "run":
         raw_vars = list(args.vars) + list(args.flag_vars)
         variables = parse_var_assignments(raw_vars)
         await run_task(
@@ -129,59 +171,82 @@ def build_cli_handlers(
             preserve_effort=bool(args.effort),
         )
 
-    async def rag_add() -> None:
-        ctx = _get_rag_ctx()
-        load_rag_database(ctx, args.database)
-        if args.dir:
-            await add_rag_directory(ctx, args.path)
-            return
-        await add_rag_file(ctx, args.path)
 
-    return {
-        ("task", "list"): lambda: list_tasks(task_ctx),
-        ("task", "delete"): lambda: delete_task(task_ctx, args.task_id),
-        ("task", "run"): task_run,
-        ("task", "create"): lambda: create_task(
-            task_ctx,
-            args.task_id,
-            title=args.title,
-            prompt=args.task_prompt,
-            model=args.task_model,
-            reasoning_effort=args.task_effort,
-            force=args.force,
-        ),
-        ("rag", "list"): lambda: list_rag_databases(_get_rag_ctx()),
-        ("rag", "create"): lambda: create_rag_database(_get_rag_ctx(), args.name),
-        ("rag", "delete"): lambda: delete_rag_database(_get_rag_ctx(), args.name),
-        ("rag", "add"): rag_add,
-        ("skill", "list"): lambda: list_skills(skills_ctx),
-        ("skill", "show"): lambda: show_skill(skills_ctx, args.name),
-        ("skill", "delete"): lambda: delete_skill(skills_ctx, args.name),
-        ("skill", "create"): lambda: create_skill(
+async def _dispatch_rag_cli(args: argparse.Namespace, console: Console, settings: Settings) -> bool | None:
+    rag_manager = RAGManager(settings.rag)
+    rag_ctx = RAGContext(console=console, rag_manager=rag_manager)
+    try:
+        sub = args.subcommand
+        if sub == "list":
+            await list_rag_databases(rag_ctx)
+        elif sub == "create":
+            await create_rag_database(rag_ctx, args.name)
+        elif sub == "delete":
+            await delete_rag_database(rag_ctx, args.name)
+        elif sub == "add":
+            await load_rag_database(rag_ctx, args.database)
+            if args.dir:
+                return await add_rag_directory(rag_ctx, args.path)
+            await add_rag_file(rag_ctx, args.path)
+    finally:
+        await rag_manager.aclose()
+    return None
+
+
+def _dispatch_skill_cli(args: argparse.Namespace, console: Console) -> None:
+    skills_ctx = SkillsContext(console=console, skill_manager=SkillManager())
+    sub = args.subcommand
+    if sub == "list":
+        list_skills(skills_ctx)
+    elif sub == "show":
+        show_skill(skills_ctx, args.name)
+    elif sub == "delete":
+        delete_skill(skills_ctx, args.name)
+    elif sub == "create":
+        create_skill(
             skills_ctx,
             args.name,
             description=args.description,
             instructions=args.instructions,
             force=args.force,
-        ),
-        ("session", "list"): lambda: list_sessions(console),
-        ("session", "search"): lambda: search_sessions(console, args.query),
-        ("session", "delete"): lambda: delete_session(console, args.session_id),
-        ("session", "export"): lambda: _cli_export_session(
-            console,
-            settings,
-            args.session_id,
-            output_path=args.output,
-        ),
-        ("mcp", "list"): lambda: list_mcp_servers(
-            console,
-            settings=settings,
-        ),
-        ("agents", "list"): lambda: list_subagents(
-            console,
-            settings=settings,
-        ),
-    }
+        )
+
+
+async def _dispatch_session_cli(args: argparse.Namespace, console: Console) -> bool | None:
+    sub = args.subcommand
+    if sub == "list":
+        list_sessions(console)
+        return None
+    if sub == "search":
+        search_sessions(console, args.query)
+        return None
+    if sub == "delete":
+        return delete_session(console, args.session_id) is not None
+    if sub == "export":
+        return (await export_session(console, None, args.session_id, output_path=args.output)) is not None
+    return None
+
+
+async def dispatch_cli_subcommand(
+    args: argparse.Namespace,
+    console: Console,
+    settings: Settings,
+) -> bool | None:
+    """Execute a parsed CLI subcommand, lazily creating only the context it needs."""
+    cmd = args.command
+    if cmd == "task":
+        await _dispatch_task_cli(args, console, settings)
+    elif cmd == "rag":
+        return await _dispatch_rag_cli(args, console, settings)
+    elif cmd == "skill":
+        _dispatch_skill_cli(args, console)
+    elif cmd == "session":
+        return await _dispatch_session_cli(args, console)
+    elif cmd == "mcp":
+        await list_mcp_servers(console, settings=settings)
+    elif cmd == "agents":
+        list_subagents(console, settings=settings)
+    return None
 
 
 @dataclass(slots=True)
@@ -191,9 +256,6 @@ class REPLEnvironment:
     skills_ctx: SkillsContext
     get_rag_ctx: Callable[[], RAGContext]
     console: Console
-    handle_yolo: Callable[[list[str]], object]
-    handle_stealth: Callable[[list[str]], object]
-    handle_queue: Callable[[list[str]], object]
 
     # ── Argument-parsing helpers ─────────────────────────────────────────
     # Every handler follows the same "missing argument" / "unknown subcommand"
@@ -218,9 +280,12 @@ class REPLEnvironment:
         on_show: Callable[[], object],
         on_switch: Callable[[str], object],
     ) -> object:
-        if not args or args[0] == "list":
+        if not args:
             return on_show()
-        if args[0] == "set":
+        sub = args[0].lower()
+        if sub == "list":
+            return on_show()
+        if sub == "set":
             val = self._require_arg(args, 1, usage)
             return on_switch(val) if val is not None else None
         if len(args) == 1:
@@ -231,17 +296,18 @@ class REPLEnvironment:
     # ── Handlers ─────────────────────────────────────────────────────────
 
     def handle_agents(self, args: list[str]) -> object:
-        if not args or args[0] == "list":
+        if not args or args[0].lower() == "list":
             list_subagents(self.console, settings=self.runtime.settings)
             return None
         self._error(_("Unknown agents subcommand '{sub}'. Usage: /agents [list]", sub=args[0]))
         return None
 
     def handle_mcp(self, args: list[str]) -> object:
-        if not args or args[0] in ("list", "status"):
+        sub = args[0].lower() if args else "list"
+        if sub in ("list", "status"):
             return list_mcp_servers(self.console, settings=self.runtime.settings)
-        if args[0] == "reload":
-            return reload_mcp_servers(self.console, runtime=self.runtime)
+        if sub == "reload":
+            return reload_mcp_servers(self.console, lambda: self.runtime.reload(refresh_subagents=True))
         self._error(_("Unknown mcp subcommand '{sub}'. Usage: /mcp [list | reload]", sub=args[0]))
         return None
 
@@ -260,7 +326,7 @@ class REPLEnvironment:
     def handle_effort(self, args: list[str]) -> object:
         return self._dispatch_switch(
             args,
-            usage=_("Usage: /effort [set <level>]"),
+            usage=_("Usage: /effort [list | set <level>]"),
             on_show=lambda: show_effort(self.console, self.runtime),
             on_switch=lambda effort: set_effort(self.console, effort, runtime=self.runtime),
         )
@@ -268,16 +334,17 @@ class REPLEnvironment:
     def handle_context(self, args: list[str]) -> object:
         return self._dispatch_switch(
             args,
-            usage=_("Usage: /context [set <size>]"),
+            usage=_("Usage: /context [list | set <size>]"),
             on_show=lambda: show_context_window(self.console, self.runtime),
             on_switch=lambda size: set_context_window(self.console, size, runtime=self.runtime),
         )
 
     def handle_params(self, args: list[str]) -> object:
-        if not args or args[0] == "list":
+        sub = args[0].lower() if args else "list"
+        if sub == "list":
             show_model_params(self.console, self.runtime)
             return None
-        if args[0] == "set":
+        if sub == "set":
             if len(args) < _MIN_PARAMS_SET_ARGS:
                 self.console.print(
                     f"[red]{escape(_('Usage: /params set <parameter> <value>'))}[/red]\n"
@@ -289,34 +356,40 @@ class REPLEnvironment:
         return None
 
     def handle_task(self, args: list[str]) -> object:
-        if not args or args[0] == "list":
+        sub = args[0].lower() if args else "list"
+        if sub == "list":
             list_tasks(self.task_ctx)
             return None
-        if args[0] == "delete":
+        if sub == "delete":
             task_id = self._require_arg(args, 1, _("Usage: /task delete <id>"))
             if task_id is not None:
                 delete_task(self.task_ctx, task_id)
             return None
-        self._error(_("Unknown task subcommand '{sub}'. Usage: /task [list | delete <id>]", sub=args[0]))
+        self._error(
+            _("Unknown task subcommand '{sub}'. Usage: /task [list | create | run <id> | delete <id>]", sub=args[0])
+        )
         return None
 
     def handle_skill(self, args: list[str]) -> object:
-        if not args or args[0] == "list":
+        sub = args[0].lower() if args else "list"
+        if sub == "list":
             list_skills(self.skills_ctx)
             return None
-        if args[0] in ("show", "delete"):
-            action = args[0]
-            usage = _("Usage: /skill show <name>") if action == "show" else _("Usage: /skill delete <name>")
+        if sub in ("show", "delete"):
+            usage = _("Usage: /skill show <name>") if sub == "show" else _("Usage: /skill delete <name>")
             name = self._require_arg(args, 1, usage)
             if name is None:
                 return None
-            if action == "show":
+            if sub == "show":
                 show_skill(self.skills_ctx, name)
             else:
                 delete_skill(self.skills_ctx, name)
             return None
         self._error(
-            _("Unknown skill subcommand '{sub}'. Usage: /skill [list | show <name> | delete <name>]", sub=args[0])
+            _(
+                "Unknown skill subcommand '{sub}'. Usage: /skill [list | show <name> | create | delete <name>]",
+                sub=args[0],
+            )
         )
         return None
 
@@ -324,8 +397,16 @@ class REPLEnvironment:
         # "--dir" is accepted in leading or trailing position (as documented by the
         # usage string). Quote-stripping the joined path is deliberately avoided so a
         # path containing quotes is passed through verbatim.
-        is_dir = "--dir" in sub_args
-        paths = [a for a in sub_args if a != "--dir"]
+        is_dir = False
+        paths: list[str] = []
+        for arg in sub_args:
+            if arg == "--dir":
+                is_dir = True
+            elif arg.startswith("-"):
+                self._error(_("Usage: /rag add <path> [--dir]"))
+                return None
+            else:
+                paths.append(arg)
         if not paths:
             self._error(_("Usage: /rag add <path> [--dir]"))
             return None
@@ -334,31 +415,68 @@ class REPLEnvironment:
             return add_rag_directory(self.get_rag_ctx(), target_path)
         return add_rag_file(self.get_rag_ctx(), target_path)
 
+    async def _reload_rag_runtime(
+        self,
+        mgr: RAGManager,
+        prev_db: str | None,
+        *,
+        can_restore_prev: bool,
+    ) -> None:
+        try:
+            await self.runtime.reload()
+        except BaseException:
+            await _rollback_rag_manager(mgr, prev_db, can_restore_prev=can_restore_prev)
+            raise
+
+    async def _handle_rag_unload(self) -> None:
+        ctx = self.get_rag_ctx()
+        prev_db = ctx.rag_manager.current_database
+        if prev_db is None:
+            ctx.console.print(f"[yellow]{_('No RAG database is currently loaded.')}[/yellow]")
+            return
+        await ctx.rag_manager.aunload()
+        await self._reload_rag_runtime(ctx.rag_manager, prev_db, can_restore_prev=True)
+        ctx.console.print(f"[green]✓ {escape(_('Unloaded RAG database: {name}', name=prev_db))}[/green]")
+
+    async def _handle_rag_load(self, name: str) -> None:
+        ctx = self.get_rag_ctx()
+        prev_db = ctx.rag_manager.current_database
+        full_name = await ctx.aresolve_database(name)
+        if full_name != prev_db:
+            await ctx.rag_manager.aload_database(full_name)
+            await self._reload_rag_runtime(ctx.rag_manager, prev_db, can_restore_prev=True)
+        ctx.console.print(f"[green]✓ {escape(_('Loaded RAG database: {full_name}', full_name=full_name))}[/green]")
+
+    async def _handle_rag_delete(self, name: str) -> None:
+        ctx = self.get_rag_ctx()
+        prev_db = ctx.rag_manager.current_database
+        full_name = await ctx.aresolve_database(name)
+        await ctx.rag_manager.adelete_database(full_name)
+        ctx.console.print(f"[green]✓ {escape(_('Deleted RAG database: {full_name}', full_name=full_name))}[/green]")
+        if full_name == prev_db:
+            await self._reload_rag_runtime(ctx.rag_manager, prev_db, can_restore_prev=False)
+
     def _handle_rag_reload_sub(self, sub: str, args: list[str]) -> object:
         if sub == "unload":
-            unload_rag_database(self.get_rag_ctx())
-            return self.runtime.reload()
+            return self._handle_rag_unload()
         usage = _("Usage: /rag delete <name>") if sub == "delete" else _("Usage: /rag load <name>")
         name = self._require_arg(args, 1, usage)
         if name is None:
             return None
-        action = delete_rag_database if sub == "delete" else load_rag_database
-        action(self.get_rag_ctx(), name)
-        return self.runtime.reload()
+        if sub == "delete":
+            return self._handle_rag_delete(name)
+        return self._handle_rag_load(name)
 
     def handle_rag(self, args: list[str]) -> object:
-        if not args or args[0] == "status":
+        sub = args[0].lower() if args else "status"
+        if sub == "status":
             show_rag_status(self.get_rag_ctx())
             return None
-        sub = args[0]
         if sub == "list":
-            list_rag_databases(self.get_rag_ctx())
-            return None
+            return list_rag_databases(self.get_rag_ctx())
         if sub == "create":
             name = self._require_arg(args, 1, _("Usage: /rag create <name>"))
-            if name is not None:
-                create_rag_database(self.get_rag_ctx(), name)
-            return None
+            return create_rag_database(self.get_rag_ctx(), name) if name is not None else None
         if sub in ("delete", "load", "unload"):
             return self._handle_rag_reload_sub(sub, args)
         if sub == "add":
@@ -366,16 +484,16 @@ class REPLEnvironment:
         self._error(
             _(
                 "Unknown rag subcommand '{sub}'. Usage: /rag [status | list | create | delete | load | unload | add]",
-                sub=sub,
+                sub=args[0],
             )
         )
         return None
 
     def handle_session(self, args: list[str]) -> object:
-        if not args or args[0] == "list":
+        sub = args[0].lower() if args else "list"
+        if sub == "list":
             list_sessions(self.console, current_thread_id=self.runtime.thread_id)
             return None
-        sub = args[0]
         if sub == "search":
             if len(args) < _MIN_SUBCMD_VALUE_ARGS:
                 self._error(_("Usage: /session search <query>"))
@@ -388,11 +506,15 @@ class REPLEnvironment:
             return None
         if sub == "delete":
             session_id = self._require_arg(args, 1, _("Usage: /session delete <session_id>"))
-            if session_id is not None:
-                delete_session(self.console, session_id)
-            return None
+            if session_id is None:
+                return None
+            return delete_session(self.console, session_id)
         self._error(
-            _("Unknown session subcommand '{sub}'. Usage: /session [list | search <query> | delete <id>]", sub=sub)
+            _(
+                "Unknown session subcommand '{sub}'. "
+                "Usage: /session [list | new | resume <id> | search <query> | delete <id> | export <id>]",
+                sub=args[0],
+            )
         )
         return None
 
@@ -401,21 +523,19 @@ def build_repl_handlers(env: REPLEnvironment) -> dict[str, REPLHandler]:
     """Build the REPL command registry for unified slash commands.
 
     Only commands not intercepted inline by the TUI app are registered
-    (/exit, /quit, /clear, /new, /session new|resume|switch|export,
-    /task create|run and /skill create are handled by OllamaAgentApp).
+    (/exit, /quit, /yolo, /stealth, /queue, /clear, /new,
+    /session new|resume|switch|export, /task create|run, and /skill create
+    are handled directly by the TUI).
     """
     return {
-        "/queue": env.handle_queue,
-        "/yolo": env.handle_yolo,
-        "/stealth": env.handle_stealth,
-        "/session": env.handle_session,
-        "/model": env.handle_model,
-        "/effort": env.handle_effort,
-        "/context": env.handle_context,
-        "/params": env.handle_params,
-        "/task": env.handle_task,
-        "/skill": env.handle_skill,
-        "/rag": env.handle_rag,
-        "/mcp": env.handle_mcp,
-        "/agents": env.handle_agents,
+        CMD_SESSION: env.handle_session,
+        CMD_MODEL: env.handle_model,
+        CMD_EFFORT: env.handle_effort,
+        CMD_CONTEXT: env.handle_context,
+        CMD_PARAMS: env.handle_params,
+        CMD_TASK: env.handle_task,
+        CMD_SKILL: env.handle_skill,
+        CMD_RAG: env.handle_rag,
+        CMD_MCP: env.handle_mcp,
+        CMD_AGENTS: env.handle_agents,
     }

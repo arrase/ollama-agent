@@ -11,14 +11,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from langchain_core.messages import RemoveMessage
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Overwrite
 
-from ..core.common import extract_text, is_pinned_skill_message
+from ..core import extract_text, is_pinned_skill_message
 from ..i18n import _
 from ..settings.paths import HISTORY_DB_PATH
 
-_serializer = JsonPlusSerializer()
+_serializer = JsonPlusSerializer(allowed_msgpack_modules=None)
 _READ_DB_ERR_MSG = "Failed to read history database {db_path}: {e}"
 
 
@@ -31,7 +33,7 @@ def connect_history(db_path: Path, *, read_only: bool = True) -> Iterator[sqlite
     """Open the history database as a context manager that closes on exit."""
     try:
         if read_only:
-            conn = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
+            conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
         else:
             conn = sqlite3.connect(str(db_path))
     except sqlite3.Error as e:
@@ -43,11 +45,11 @@ def connect_history(db_path: Path, *, read_only: bool = True) -> Iterator[sqlite
 
 
 def format_iso_timestamp(ts: str) -> str:
-    """Format ISO timestamp into a human-readable UTC string (YYYY-MM-DD HH:MM UTC)."""
+    """Format ISO timestamp into a human-readable string (UTC when timezone-aware)."""
     dt = datetime.fromisoformat(ts)
     if dt.tzinfo is not None:
-        dt = dt.astimezone(UTC)
-    return dt.strftime("%Y-%m-%d %H:%M UTC")
+        return dt.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    return dt.strftime("%Y-%m-%d %H:%M")
 
 
 def _unwrap_messages(raw: object) -> tuple[list[Any], bool]:
@@ -63,7 +65,7 @@ def _deserialize_messages(typ: str, val: bytes) -> tuple[list[Any], bool]:
         msg_list, is_overwrite = _unwrap_messages(_serializer.loads_typed((typ, val)))
         for msg in msg_list:
             _ = msg.type, msg.content, msg.id
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+    except (ValueError, KeyError, TypeError, AttributeError, NotImplementedError) as exc:
         raise ValueError(str(exc)) from exc
     return msg_list, is_overwrite
 
@@ -72,8 +74,48 @@ def _deserialize_checkpoint_ts(typ: str, chk: bytes) -> str:
     try:
         c = _serializer.loads_typed((typ, chk))
         return format_iso_timestamp(str(c["ts"]))
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+    except (ValueError, KeyError, TypeError, AttributeError, NotImplementedError) as exc:
         raise ValueError(str(exc)) from exc
+
+
+def _remove_message_by_id(
+    messages: list[Any],
+    id_to_index: dict[str, int],
+    msg_id: str | None,
+) -> None:
+    if msg_id == REMOVE_ALL_MESSAGES:
+        messages.clear()
+        id_to_index.clear()
+        return
+    if msg_id and msg_id in id_to_index:
+        del messages[id_to_index[msg_id]]
+        id_to_index.clear()
+        for idx, existing in enumerate(messages):
+            if existing.id:
+                id_to_index[existing.id] = idx
+
+
+def _apply_message_write(
+    messages: list[Any],
+    id_to_index: dict[str, int],
+    typ: str,
+    val: bytes,
+) -> None:
+    msg_list, is_overwrite = _deserialize_messages(typ, val)
+    if is_overwrite:
+        messages.clear()
+        id_to_index.clear()
+    for msg in msg_list:
+        msg_id = msg.id
+        if isinstance(msg, RemoveMessage):
+            _remove_message_by_id(messages, id_to_index, msg_id)
+            continue
+        if msg_id and msg_id in id_to_index:
+            messages[id_to_index[msg_id]] = msg
+            continue
+        if msg_id:
+            id_to_index[msg_id] = len(messages)
+        messages.append(msg)
 
 
 def load_past_user_prompts(db_path: Path = HISTORY_DB_PATH) -> list[str]:
@@ -86,7 +128,9 @@ def load_past_user_prompts(db_path: Path = HISTORY_DB_PATH) -> list[str]:
     try:
         with connect_history(db_path) as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT type, value FROM writes WHERE channel = 'messages' ORDER BY rowid ASC")
+            cursor.execute(
+                "SELECT type, value FROM writes WHERE channel = 'messages' AND checkpoint_ns = '' ORDER BY rowid ASC"
+            )
             for typ, val in cursor.fetchall():
                 msg_list, _is_overwrite = _deserialize_messages(typ, val)
                 for msg in msg_list:
@@ -100,32 +144,52 @@ def load_past_user_prompts(db_path: Path = HISTORY_DB_PATH) -> list[str]:
     return prompts
 
 
-def _read_session_timestamps(cursor: sqlite3.Cursor) -> list[tuple[str, str]]:
+def read_session_timestamps(cursor: sqlite3.Cursor) -> list[tuple[str, str]]:
+    """Return ``(thread_id, formatted_ts)`` for the latest root checkpoint of each thread."""
     cursor.execute(
         "SELECT thread_id, type, checkpoint FROM checkpoints "
-        "WHERE rowid IN (SELECT MAX(rowid) FROM checkpoints GROUP BY thread_id) "
+        "WHERE checkpoint_ns = '' "
+        "AND rowid IN (SELECT MAX(rowid) FROM checkpoints WHERE checkpoint_ns = '' GROUP BY thread_id) "
         "ORDER BY rowid ASC"
     )
     return [(tid, _deserialize_checkpoint_ts(typ, chk)) for tid, typ, chk in cursor.fetchall()]
 
 
+def _read_thread_messages(cursor: sqlite3.Cursor, thread_id: str) -> list[Any]:
+    messages: list[Any] = []
+    id_to_index: dict[str, int] = {}
+    cursor.execute(
+        "SELECT type, value FROM writes "
+        "WHERE thread_id = ? AND channel = 'messages' AND checkpoint_ns = '' "
+        "ORDER BY rowid ASC",
+        (thread_id,),
+    )
+    for typ, val in cursor.fetchall():
+        _apply_message_write(messages, id_to_index, typ, val)
+    return messages
+
+
+def load_thread_messages(thread_id: str, db_path: Path = HISTORY_DB_PATH) -> list[Any]:
+    """Load root-graph messages for a single *thread_id* from SQLite history."""
+    if not db_path.exists():
+        return []
+    try:
+        with connect_history(db_path) as conn:
+            return _read_thread_messages(conn.cursor(), thread_id)
+    except (sqlite3.Error, OSError, ValueError) as e:
+        raise HistoryError(_(_READ_DB_ERR_MSG, db_path=db_path, e=e)) from e
+
+
 def _read_history_messages(cursor: sqlite3.Cursor, exclude_thread_id: str) -> defaultdict[str, list[Any]]:
     thread_messages: defaultdict[str, list[Any]] = defaultdict(list)
-    seen_ids: defaultdict[str, set[str]] = defaultdict(set)
-    cursor.execute("SELECT thread_id, type, value FROM writes WHERE channel = 'messages' ORDER BY rowid ASC")
+    id_indices: defaultdict[str, dict[str, int]] = defaultdict(dict)
+    cursor.execute(
+        "SELECT thread_id, type, value FROM writes WHERE channel = 'messages' AND checkpoint_ns = '' ORDER BY rowid ASC"
+    )
     for tid, typ, val in cursor.fetchall():
-        if exclude_thread_id and tid.startswith(exclude_thread_id):
+        if exclude_thread_id and tid == exclude_thread_id:
             continue
-        msg_list, is_overwrite = _deserialize_messages(typ, val)
-        if is_overwrite:
-            thread_messages[tid].clear()
-            seen_ids[tid].clear()
-        for msg in msg_list:
-            if msg.id in seen_ids[tid]:
-                continue
-            if msg.id:
-                seen_ids[tid].add(msg.id)
-            thread_messages[tid].append(msg)
+        _apply_message_write(thread_messages[tid], id_indices[tid], typ, val)
     return thread_messages
 
 
@@ -145,8 +209,8 @@ def load_past_conversations(
             cursor = conn.cursor()
             thread_timestamps = {
                 tid: ts
-                for tid, ts in _read_session_timestamps(cursor)
-                if not (exclude_thread_id and tid.startswith(exclude_thread_id))
+                for tid, ts in read_session_timestamps(cursor)
+                if not (exclude_thread_id and tid == exclude_thread_id)
             }
             thread_messages = _read_history_messages(cursor, exclude_thread_id)
     except (sqlite3.Error, OSError, ValueError) as e:
@@ -157,7 +221,6 @@ def load_past_conversations(
         if tid in thread_timestamps:
             formatted_ts = thread_timestamps[tid]
             conversations[tid] = {
-                "timestamp": formatted_ts,
                 "formatted_date": formatted_ts,
                 "messages": msgs,
             }
@@ -196,31 +259,56 @@ def _extract_dialogue(msgs: list[Any]) -> list[tuple[str, str]]:
     return dialogue
 
 
-_DATE_TERM_RE = re.compile(r"^[\d:/\-.]+$")
+_DATE_TERM_RE = re.compile(r"^(?:\d{4}(?:-\d{2}(?:-\d{2})?)?|\d{2}:\d{2})$")
+_MAX_MSG_HITS_BONUS = 4
 
 
-def _score_conversation(data: dict[str, Any], terms: list[str]) -> tuple[int, list[str]]:
+def _compile_term_patterns(terms: list[str]) -> list[tuple[str, re.Pattern[str]]]:
+    return [(t, re.compile(rf"(?<!\w){re.escape(t)}(?!\w)")) for t in terms]
+
+
+def _match_message_terms(
+    lower_text: str,
+    term_patterns: list[tuple[str, re.Pattern[str]]],
+    matched_terms: set[str],
+    word_hit_terms: set[str],
+) -> bool:
+    matched = False
+    for term, word_re in term_patterns:
+        if term in lower_text:
+            matched = True
+            matched_terms.add(term)
+            if word_re.search(lower_text):
+                word_hit_terms.add(term)
+    return matched
+
+
+def _score_conversation(
+    data: dict[str, Any],
+    term_patterns: list[tuple[str, re.Pattern[str]]],
+) -> tuple[int, list[str]]:
     dialogue = _extract_dialogue(data["messages"])
-
     snippets: list[str] = []
-    # Date search is a supported feature, so the formatted date still counts -- but only
-    # for date-shaped terms, and as a substring. Scoring every term against
-    # "2026-08-20 10:00 UTC" with .count() would score every session for a query like
-    # "20" or "utc" and drown out real content matches.
     formatted_date = data["formatted_date"].lower()
-    match_count = sum(1 for t in terms if _DATE_TERM_RE.match(t) and t in formatted_date)
+    date_hits = {term for term, _ in term_patterns if _DATE_TERM_RE.match(term) and term in formatted_date}
+    matched_terms: set[str] = set(date_hits)
+    word_hit_terms: set[str] = set(date_hits)
+    msg_hits = 0
 
     for role, text in dialogue:
-        term_hits = sum(text.lower().count(t) for t in terms)
-        if term_hits > 0:
-            match_count += term_hits
+        if _match_message_terms(text.lower(), term_patterns, matched_terms, word_hit_terms):
+            msg_hits += 1
             if len(snippets) < _MAX_SNIPPETS_PER_SESSION:
                 snippets.append(_format_snippet(role, text))
 
-    if match_count > 0 and not snippets:
+    if not matched_terms:
+        return 0, []
+
+    if not snippets:
         snippets = [_format_snippet(r, t) for r, t in dialogue[:2]]
 
-    return match_count, snippets
+    score = len(matched_terms) * 10 + len(word_hit_terms) * 5 + min(msg_hits, _MAX_MSG_HITS_BONUS)
+    return score, snippets
 
 
 def search_past_conversations_in_db(
@@ -230,28 +318,28 @@ def search_past_conversations_in_db(
     limit: int = 3,
 ) -> list[dict[str, Any]]:
     """Search messages across past conversation sessions matching query keywords."""
-    terms = [t.lower() for t in query.split()]
+    terms = list(dict.fromkeys(t.lower() for t in query.split()))
     if not terms:
         return []
 
+    term_patterns = _compile_term_patterns(terms)
     conversations = load_past_conversations(db_path, exclude_thread_id=exclude_thread_id)
     scored_results: list[dict[str, Any]] = []
 
     for tid, data in conversations.items():
-        match_count, snippets = _score_conversation(data, terms)
-        if match_count > 0:
+        score, snippets = _score_conversation(data, term_patterns)
+        if score > 0:
             scored_results.append(
                 {
                     "thread_id": tid,
-                    "score": match_count,
-                    "timestamp": data["timestamp"],
+                    "score": score,
                     "formatted_date": data["formatted_date"],
                     "snippets": snippets,
                     "total_messages": len(data["messages"]),
                 }
             )
 
-    scored_results.sort(key=lambda item: (item["score"], item["timestamp"]), reverse=True)
+    scored_results.sort(key=lambda item: (item["score"], item["formatted_date"]), reverse=True)
     return scored_results[:limit]
 
 
@@ -278,17 +366,29 @@ def get_past_conversation_transcript(
     exclude_thread_id: str = "",
 ) -> str:
     """Return the full dialogue transcript for a past conversation session by ID or prefix."""
-    conversations = load_past_conversations(db_path, exclude_thread_id=exclude_thread_id)
-    resolved, err = resolve_session_id(session_id, conversations)
-    if resolved is None:
-        return err
+    if not db_path.exists():
+        return resolve_session_id(session_id, ())[1]
 
-    data = conversations[resolved]
+    try:
+        with connect_history(db_path) as conn:
+            cursor = conn.cursor()
+            thread_timestamps = {
+                tid: ts
+                for tid, ts in read_session_timestamps(cursor)
+                if not (exclude_thread_id and tid == exclude_thread_id)
+            }
+            resolved, err = resolve_session_id(session_id, thread_timestamps)
+            if resolved is None:
+                return err
+            messages = _read_thread_messages(cursor, resolved)
+    except (sqlite3.Error, OSError, ValueError) as e:
+        raise HistoryError(_(_READ_DB_ERR_MSG, db_path=db_path, e=e)) from e
+
     lines = [
-        f"### {_('Session')} ({resolved[:8]}) - [{_('Date:')} {data['formatted_date']}]"
-        f" - [{_('Total messages:')} {len(data['messages'])}]"
+        f"### {_('Session')} ({resolved[:8]}) - [{_('Date:')} {thread_timestamps[resolved]}]"
+        f" - [{_('Total messages:')} {len(messages)}]"
     ]
-    lines.extend(f"[{_role_label(role)}]: {text}" for role, text in _extract_dialogue(data["messages"]))
+    lines.extend(f"[{_role_label(role)}]: {text}" for role, text in _extract_dialogue(messages))
     return "\n".join(lines)
 
 

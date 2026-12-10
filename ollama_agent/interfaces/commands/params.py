@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-
-import ollama
 from rich import box
 from rich.console import Console
 from rich.markup import escape
@@ -18,28 +15,17 @@ from ...core import (
     validate_and_normalize_effort,
 )
 from ...i18n import _
-from ...settings import save_settings
+from ...settings import validate_sampling_param
+from .models import apply_runtime_change
 
-VALID_SAMPLING_PARAMS: dict[str, type] = {
-    "temperature": float,
-    "top_p": float,
-    "top_k": int,
-    "min_p": float,
-    "presence_penalty": float,
-    "repeat_penalty": float,
-    "repetition_penalty": float,
-}
-
-# Ollama accepts no meaningful value outside these ranges; accepting e.g.
-# `temperature 99` would be persisted to settings.yaml and sent on every request.
-SAMPLING_PARAM_BOUNDS: dict[str, tuple[float, float]] = {
-    "temperature": (0.0, 2.0),
-    "top_p": (0.0, 1.0),
-    "top_k": (0.0, 100_000.0),
-    "min_p": (0.0, 1.0),
-    "presence_penalty": (-2.0, 2.0),
-    "repeat_penalty": (0.0, 2.0),
-}
+__all__ = [
+    "set_context_window",
+    "set_effort",
+    "set_model_param",
+    "show_context_window",
+    "show_effort",
+    "show_model_params",
+]
 
 
 def show_effort(console: Console, runtime: AgentRuntime) -> None:
@@ -57,7 +43,8 @@ def show_effort(console: Console, runtime: AgentRuntime) -> None:
             "Current reasoning effort: {effort} (model: {model})\nUsage: /effort <level> | default",
             effort=effort_display,
             model=model,
-        )
+        ),
+        markup=False,
     )
     if thinking_cfg and "values" in thinking_cfg and "default" in thinking_cfg:
         console.print(
@@ -65,7 +52,8 @@ def show_effort(console: Console, runtime: AgentRuntime) -> None:
                 "Model thinking controls: {values} (default: {default})",
                 values=thinking_cfg["values"],
                 default=thinking_cfg["default"],
-            )
+            ),
+            markup=False,
         )
 
 
@@ -89,21 +77,20 @@ async def set_effort(
         console.print(f"[yellow]{escape(already_msg)}[/yellow]")
         return
 
-    try:
-        await runtime.set_reasoning_effort(norm_effort)
-        switched_msg = _(
+    await apply_runtime_change(
+        console,
+        lambda: runtime.set_reasoning_effort(norm_effort),
+        on_success=lambda: _(
             "Switched reasoning effort from {current} to {norm_effort}\nConversation preserved. Continue chatting.",
             current=current,
             norm_effort=norm_effort,
-        )
-        console.print(f"[green]✓ {escape(switched_msg)}[/green]")
-    except (ollama.ResponseError, OSError, ValueError) as exc:
-        failed_msg = _(
+        ),
+        on_error=lambda exc: _(
             "Failed to switch reasoning effort to '{norm_effort}': {exc}",
             norm_effort=norm_effort,
             exc=exc,
-        )
-        console.print(f"[red]{escape(failed_msg)}[/red]")
+        ),
+    )
 
 
 def show_context_window(console: Console, runtime: AgentRuntime) -> None:
@@ -119,7 +106,8 @@ def show_context_window(console: Console, runtime: AgentRuntime) -> None:
                 ctx=ctx,
                 effective=effective,
                 model=model,
-            )
+            ),
+            markup=False,
         )
     else:
         console.print(
@@ -128,7 +116,8 @@ def show_context_window(console: Console, runtime: AgentRuntime) -> None:
                 "Usage: /context <size|max> (e.g. 8192, 16384, 32768, max)",
                 ctx=ctx,
                 model=model,
-            )
+            ),
+            markup=False,
         )
 
 
@@ -151,20 +140,22 @@ async def set_context_window(
         console.print(f"[yellow]{escape(already_msg)}[/yellow]")
         return
 
-    try:
-        await runtime.set_context_window(val)
+    def _success_msg() -> str:
         eff = runtime.effective_context_window
         eff_info = f" ({eff} {_('tokens')})" if eff and str(eff) != str(val) else ""
-        switched_msg = _(
+        return _(
             "Switched context window from {current} to {val}{eff_info}\nConversation preserved. Continue chatting.",
             current=current,
             val=val,
             eff_info=eff_info,
         )
-        console.print(f"[green]✓ {escape(switched_msg)}[/green]")
-    except (ollama.ResponseError, OSError, ValueError, ModelContextWindowError) as exc:
-        failed_msg = _("Failed to switch context window to '{val}': {exc}", val=val, exc=exc)
-        console.print(f"[red]{escape(failed_msg)}[/red]")
+
+    await apply_runtime_change(
+        console,
+        lambda: runtime.set_context_window(val),
+        on_success=_success_msg,
+        on_error=lambda exc: _("Failed to switch context window to '{val}': {exc}", val=val, exc=exc),
+    )
 
 
 def show_model_params(console: Console, runtime: AgentRuntime) -> None:
@@ -208,47 +199,19 @@ async def set_model_param(
     runtime: AgentRuntime,
 ) -> None:
     """Set a model sampling parameter for the active session and save to settings."""
-    norm_name = param_name.lower().strip()
-    if norm_name == "repetition_penalty":
-        norm_name = "repeat_penalty"
-
-    if norm_name not in VALID_SAMPLING_PARAMS:
-        valid_list = ", ".join(sorted(p for p in VALID_SAMPLING_PARAMS if p != "repetition_penalty"))
-        unknown_msg = _(
-            "Unknown parameter '{param_name}'. Valid parameters: {valid_list}",
-            param_name=param_name,
-            valid_list=valid_list,
-        )
-        console.print(f"[red]{escape(unknown_msg)}[/red]")
-        return
-
-    expected_type = VALID_SAMPLING_PARAMS[norm_name]
     try:
-        val = expected_type(value_str)
-    except ValueError:
-        type_name = "integer" if expected_type is int else "float"
-        invalid_msg = _(
-            "Invalid value '{value_str}' for '{norm_name}'. Expected {type_name}.",
-            value_str=value_str,
-            norm_name=norm_name,
-            type_name=type_name,
-        )
-        console.print(f"[red]{escape(invalid_msg)}[/red]")
+        norm_name, val = validate_sampling_param(param_name, value_str)
+    except ValueError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
         return
 
-    low, high = SAMPLING_PARAM_BOUNDS[norm_name]
-    if not (low <= val <= high):
-        out_of_range = _(
-            "'{norm_name}' must be between {low} and {high}.",
+    await apply_runtime_change(
+        console,
+        lambda: runtime.set_model_param(norm_name, val),
+        on_success=lambda: _(
+            "Set {norm_name} to {val}\nModel reloaded with updated parameters.",
             norm_name=norm_name,
-            low=low,
-            high=high,
-        )
-        console.print(f"[red]{escape(out_of_range)}[/red]")
-        return
-
-    setattr(runtime.settings.model, norm_name, val)
-    await asyncio.to_thread(save_settings, runtime.settings)
-    await runtime.reload()
-    success_msg = _("Set {norm_name} to {val}\nModel reloaded with updated parameters.", norm_name=norm_name, val=val)
-    console.print(f"[green]✓ {escape(success_msg)}[/green]")
+            val=val,
+        ),
+        on_error=lambda exc: _("Error: {exc}", exc=exc),
+    )

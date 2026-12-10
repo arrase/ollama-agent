@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 import sqlite3
 import uuid
 from pathlib import Path
@@ -16,27 +18,23 @@ from rich.table import Table
 from ...agent import AgentRuntime
 from ...agent.episodic_memory import (
     HistoryError,
-    _read_session_timestamps,
     connect_history,
+    load_thread_messages,
+    read_session_timestamps,
     resolve_session_id,
     search_past_conversations_in_db,
 )
-from ...core.common import extract_text, is_pinned_skill_message
+from ...core.common import atomic_write_text, extract_text, is_pinned_skill_message
 from ...i18n import _
 from ...settings.paths import HISTORY_DB_PATH
 
 _MAX_SNIPPET_LEN = 120
+_BACKTICK_RUN_RE = re.compile(r"`+")
 
 
 def is_current(thread_id: str, current_thread_id: str) -> bool:
-    """Return whether *thread_id* is the current session (exact match or bidirectional prefix match)."""
-    if not thread_id or not current_thread_id:
-        return False
-    return (
-        thread_id == current_thread_id
-        or thread_id.startswith(current_thread_id)
-        or current_thread_id.startswith(thread_id)
-    )
+    """Return whether *thread_id* matches the active session ID exactly."""
+    return bool(thread_id) and thread_id == current_thread_id
 
 
 def new_session(runtime: AgentRuntime) -> str:
@@ -56,9 +54,10 @@ def get_available_sessions(db_path: Path = HISTORY_DB_PATH) -> list[dict[str, An
     try:
         with connect_history(db_path) as conn:
             cursor = conn.cursor()
-            timestamps = dict(_read_session_timestamps(cursor))
+            timestamps = dict(read_session_timestamps(cursor))
             cursor.execute(
-                "SELECT thread_id, COUNT(*) as steps FROM checkpoints GROUP BY thread_id ORDER BY MAX(rowid) DESC"
+                "SELECT thread_id, COUNT(*) as steps FROM checkpoints "
+                "WHERE checkpoint_ns = '' GROUP BY thread_id ORDER BY MAX(rowid) DESC"
             )
             rows = cursor.fetchall()
             return [
@@ -96,7 +95,7 @@ def list_sessions(
         steps = str(s["steps"])
         is_current_session = is_current(tid, current_thread_id)
         marker = f"[green]◀ {_('current')}[/green]" if is_current_session else ""
-        table.add_row(tid, ts, steps, marker)
+        table.add_row(escape(tid), escape(ts), steps, marker)
 
     console.print(table)
     console.print(f"[dim]{_('Use /session resume <id> to switch to a previous session.')}[/dim]")
@@ -132,12 +131,12 @@ def delete_session(
     console: Console,
     target_id: str,
     db_path: Path = HISTORY_DB_PATH,
-) -> bool:
-    """Delete a session from the SQLite checkpoint database."""
+) -> str | None:
+    """Delete a session from the SQLite checkpoint database, returning the deleted thread ID."""
     sessions = get_available_sessions(db_path)
     resolved = _resolve_or_report_session(console, target_id, sessions)
     if resolved is None:
-        return False
+        return None
 
     try:
         with connect_history(db_path, read_only=False) as conn:
@@ -150,9 +149,15 @@ def delete_session(
     except (sqlite3.Error, OSError, HistoryError) as exc:
         failed_msg = _("Failed to delete session '{resolved}': {exc}", resolved=resolved, exc=exc)
         console.print(f"[red]{escape(failed_msg)}[/red]")
-        return False
+        return None
     else:
-        return True
+        return resolved
+
+
+def _markdown_fence(text: str) -> str:
+    """Return a backtick fence strictly longer than any backtick run in *text* (min 3)."""
+    longest = max((len(match.group(0)) for match in _BACKTICK_RUN_RE.finditer(text)), default=0)
+    return "`" * max(3, longest + 1)
 
 
 def _format_assistant_message(msg: Any, content: str, asst_label: str) -> list[str]:  # noqa: ANN401
@@ -163,7 +168,8 @@ def _format_assistant_message(msg: Any, content: str, asst_label: str) -> list[s
         tool_call_hdr = _("Tool: {name}", name=tc["name"])
         tc_args = tc["args"]
         args_str = json.dumps(tc_args, indent=2, ensure_ascii=False) if isinstance(tc_args, dict) else str(tc_args)
-        lines.extend([f"### ⚙ {tool_call_hdr}", "```json", args_str, "```", ""])
+        fence = _markdown_fence(args_str)
+        lines.extend([f"### ⚙ {tool_call_hdr}", f"{fence}json", args_str, fence, ""])
     return lines
 
 
@@ -189,25 +195,31 @@ def _format_exported_messages(messages: list[Any], export_title: str) -> list[st
         elif role == "tool":
             name = msg.name
             tool_hdr = _("Tool: {name}", name=name)
-            lines.extend([f"### ⚙ {tool_hdr}", "```", content, "```", ""])
+            fence = _markdown_fence(content)
+            lines.extend([f"### ⚙ {tool_hdr}", fence, content, fence, ""])
 
     return lines
 
 
 async def export_session(
     console: Console,
-    runtime: AgentRuntime,
+    runtime: AgentRuntime | None,
     target_id: str,
     output_path: str | None = None,
     db_path: Path = HISTORY_DB_PATH,
 ) -> Path | None:
     """Export conversation messages from a session to a Markdown file."""
-    sessions = get_available_sessions(db_path)
-    resolved = _resolve_or_report_session(console, target_id, sessions)
-    if resolved is None:
-        return None
-
-    messages = await runtime.get_thread_messages(resolved)
+    clean_target = target_id.strip()
+    if runtime is not None and runtime.stealth_mode and clean_target == runtime.thread_id:
+        resolved = runtime.thread_id
+        messages = await runtime.get_thread_messages(resolved)
+    else:
+        sessions = await asyncio.to_thread(get_available_sessions, db_path)
+        resolved_id = _resolve_or_report_session(console, target_id, sessions)
+        if resolved_id is None:
+            return None
+        resolved = resolved_id
+        messages = await asyncio.to_thread(load_thread_messages, resolved, db_path)
 
     if not messages:
         no_msgs = _("No messages found for session '{resolved}'.", resolved=resolved)
@@ -217,19 +229,20 @@ async def export_session(
     export_title = _("Session Export: {resolved}", resolved=resolved)
     lines = _format_exported_messages(messages, export_title)
 
-    target_file = Path(output_path).expanduser().resolve() if output_path else Path.cwd() / f"session_{resolved[:8]}.md"
+    target_display: str | Path = output_path or f"session_{resolved[:8]}.md"
     try:
-        # mkdir must be inside the handler: a path whose parent cannot be created
-        # raises OSError/PermissionError rather than propagating to the TUI.
-        target_file.parent.mkdir(parents=True, exist_ok=True)
-        target_file.write_text("\n".join(lines), encoding="utf-8")
-        exported_msg = _("Session exported to: {target_file}", target_file=target_file)
-        console.print(f"[green]✓ {escape(exported_msg)}[/green]")
-    except OSError as exc:
-        failed_export = _("Failed to export session to {target_file}: {exc}", target_file=target_file, exc=exc)
+        target_file = (
+            Path(output_path).expanduser().resolve() if output_path else Path.cwd() / f"session_{resolved[:8]}.md"
+        )
+        target_display = target_file
+        await asyncio.to_thread(atomic_write_text, target_file, "\n".join(lines))
+    except (OSError, RuntimeError, ValueError) as exc:
+        failed_export = _("Failed to export session to {target_file}: {exc}", target_file=target_display, exc=exc)
         console.print(f"[red]{escape(failed_export)}[/red]")
         return None
     else:
+        exported_msg = _("Session exported to: {target_file}", target_file=target_file)
+        console.print(f"[green]✓ {escape(exported_msg)}[/green]")
         return target_file
 
 
@@ -266,15 +279,15 @@ def search_sessions(
     for item in results:
         tid = item["thread_id"]
         is_current_session = is_current(tid, current_thread_id)
-        tid_display = f"{tid[:8]}" + (f" [green]◀ {_('current')}[/green]" if is_current_session else "")
-        ts_display = item["formatted_date"]
+        tid_display = f"{escape(tid[:8])}" + (f" [green]◀ {_('current')}[/green]" if is_current_session else "")
+        ts_display = escape(item["formatted_date"])
         score_display = str(item["score"])
         cleaned_snippets = []
         for s in item["snippets"][:2]:
             single = " ".join(s.split())
             if len(single) > _MAX_SNIPPET_LEN:
                 single = f"{single[: _MAX_SNIPPET_LEN - 3]}..."
-            cleaned_snippets.append(single)
+            cleaned_snippets.append(escape(single))
         snippets_display = "\n".join(cleaned_snippets)
         table.add_row(tid_display, ts_display, score_display, snippets_display)
 

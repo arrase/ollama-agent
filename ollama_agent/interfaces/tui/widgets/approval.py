@@ -3,33 +3,47 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
-from typing import Any, ClassVar, Literal
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
-from rich.markup import escape
-from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.containers import Container, Horizontal, ScrollableContainer, VerticalScroll
+from textual.content import Content
+from textual.message import Message
 from textual.widgets import Button, Input, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
 from ....core import summarize_tool_args
 from ....i18n import _
-from ....streaming import InterruptGroup, PendingAction, build_decision, build_resume_payload
-from ..theme import (
-    ACCENT_AMBER,
-    ACCENT_CORAL,
-    ACCENT_EMERALD,
-    ACCENT_SKY,
-    ACCENT_STEALTH,
-    FG_SECONDARY,
+from ....streaming import (
+    InterruptGroup,
+    PendingAction,
+    build_approval_options,
+    build_decision,
+    build_resume_payload,
+    extract_execute_command,
+    parse_custom_reply,
 )
-from .footer import AgentFooter
-from .input import ReplInput
-from .messages import AgentResponse, OutcomeVariant
+from ..theme import ACCENT_CORAL
+from .approval_format import (
+    format_action_details,
+    format_approval_header,
+    format_custom_header,
+    format_custom_payload,
+    format_question_header_and_details,
+)
+from .messages import AgentResponse, ApprovalOutcomeMessage, OutcomeVariant
 
-_ApprovalView = Literal["menu", "reject_reason", "edit_command", "edit_json", "respond", "custom"]
+ApprovalView = Literal[
+    "menu",
+    "reject_reason",
+    "edit_command",
+    "edit_command_multiline",
+    "edit_json",
+    "respond",
+    "custom",
+]
 
 _HEADER_ID = "#approval-header"
 _DETAILS_SCROLL_ID = "#approval-details-scroll"
@@ -39,6 +53,10 @@ _INPUT_ID = "#approval-input"
 _EDITOR_ID = "#approval-editor"
 _ERROR_ID = "#approval-error"
 _EDITOR_BAR_ID = "#approval-editor-bar"
+_EDITOR_VIEWS: frozenset[ApprovalView] = frozenset({"edit_json", "edit_command_multiline"})
+_SUBVIEW_VIEWS: frozenset[ApprovalView] = frozenset(
+    {"reject_reason", "edit_command", "edit_command_multiline", "edit_json"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,94 +65,102 @@ class _ReviewStep:
 
     group_index: int
     action: PendingAction | None = None
-    custom_payload: Any = None
+    custom_payload: object = None
 
 
-def _format_arg_lines(args: dict[str, Any]) -> list[str]:
-    lines: list[str] = []
-    for key, val in args.items():
-        val_str = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
-        lines.append(f"[bold {FG_SECONDARY}]{escape(str(key))}:[/bold {FG_SECONDARY}] {escape(val_str)}")
-    return lines
+@dataclass(slots=True)
+class _ApprovalSession:
+    """Active HITL review batch owned by :class:`ApprovalPanel`."""
 
+    groups: list[InterruptGroup]
+    steps: list[_ReviewStep]
+    group_responses: list[Any]
+    scroll: ScrollableContainer
+    agent_msg: AgentResponse
+    step_index: int = 0
+    pending_allows: set[str] = field(default_factory=set)
+    outcomes: list[ApprovalOutcomeMessage] = field(default_factory=list)
 
-def _format_action_details(action: PendingAction) -> str:
-    lines: list[str] = []
-    if action.description:
-        lines.append(f"[dim]{escape(action.description)}[/dim]")
-    if action.name == "execute" and "command" in action.args:
-        lines.append(f"[bold {ACCENT_EMERALD}]$[/bold {ACCENT_EMERALD}] {escape(str(action.args['command']))}")
-        extra = {k: v for k, v in action.args.items() if k != "command"}
-        lines.extend(_format_arg_lines(extra))
-    elif action.args:
-        lines.extend(_format_arg_lines(action.args))
-    else:
-        lines.append("[dim]{}[/dim]")
-    return "\n".join(lines)
+    @property
+    def current_step(self) -> _ReviewStep:
+        return self.steps[self.step_index]
 
+    @property
+    def current_action(self) -> PendingAction:
+        action = self.current_step.action
+        if action is None:
+            raise RuntimeError("Expected an action step")
+        return action
 
-def _format_custom_payload(payload: Any) -> str:
-    if isinstance(payload, str):
-        return escape(payload)
-    return escape(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
-
-
-def _build_menu_entries(action: PendingAction) -> list[tuple[str, str]]:
-    allowed = set(action.allowed_decisions)
-    entries: list[tuple[str, str]] = []
-    if "approve" in allowed:
-        entries.append(("approve", _("Approve (y)")))
-    if "edit" in allowed:
-        entries.append(("edit", _("Edit arguments (e)")))
-    if "reject" in allowed:
-        entries.append(("reject", _("Reject (n)")))
-        entries.append(("reject_reason", _("Reject with reason (r)")))
-    if "respond" in allowed:
-        entries.append(("respond", _("Respond directly (d)")))
-    if "approve" in allowed:
-        entries.append(("allow", _("Allow '{name}' for session (a)", name=action.name)))
-    entries.append(("cancel", _("Cancel (c)")))
-    return entries
+    @property
+    def progress_suffix(self) -> str:
+        return f" ({self.step_index + 1}/{len(self.steps)})" if len(self.steps) > 1 else ""
 
 
 class ApprovalPanel(Container):
     """Docked bottom panel prompting the user to review HITL tool calls and questions."""
 
-    _MENU_SHORTCUTS: ClassVar[dict[str, str]] = {
-        "y": "approve",
-        "e": "edit",
-        "n": "reject",
-        "r": "reject_reason",
-        "d": "respond",
-        "a": "allow",
-        "c": "cancel",
-    }
+    class Submitted(Message):
+        """Emitted when the user completes all review steps in an approval batch."""
+
+        def __init__(
+            self,
+            *,
+            resume_map: dict[str, Any],
+            auto_approved_tools: frozenset[str],
+            scroll: ScrollableContainer,
+            agent_msg: AgentResponse,
+        ) -> None:
+            super().__init__()
+            self.resume_map = resume_map
+            self.auto_approved_tools = auto_approved_tools
+            self.scroll = scroll
+            self.agent_msg = agent_msg
+
+    class Cancelled(Message):
+        """Emitted when the user cancels an active approval batch."""
+
+    class Dismissed(Message):
+        """Emitted when the panel is silently dismissed without cancelling the batch."""
+
+    class FooterChanged(Message):
+        """Emitted when the approval panel updates the footer hints."""
+
+        def __init__(self, *, mode: str, allowed: tuple[str, ...] | None = None) -> None:
+            super().__init__()
+            self.mode = mode
+            self.allowed = allowed
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.display = False
-        self._active = False
-        self._view: _ApprovalView = "menu"
+        self._session: _ApprovalSession | None = None
+        self._view: ApprovalView = "menu"
         self._respond_from_menu = False
-        self._groups: list[InterruptGroup] = []
-        self._steps: list[_ReviewStep] = []
-        self._step_index = 0
-        self._group_responses: list[Any] = []
         self._menu_option_ids: list[str] = []
-        self._pending_allows: set[str] = set()
-        self._scroll: ScrollableContainer | None = None
-        self._agent_msg: AgentResponse | None = None
+        self._menu_shortcuts: dict[str, str] = {}
+        self._footer_state: tuple[str, tuple[str, ...] | None] = ("menu", None)
 
     @property
-    def _tui_app(self) -> Any:
-        return self.app
+    def is_active(self) -> bool:
+        """Return True while an approval batch is being reviewed."""
+        return self._session is not None
+
+    @property
+    def current_view(self) -> ApprovalView:
+        """Return the currently rendered sub-view identifier."""
+        return self._view
+
+    @property
+    def footer_state(self) -> tuple[str, tuple[str, ...] | None]:
+        """Return ``(mode, allowed_decisions)`` for synchronizing :class:`AgentFooter`."""
+        return self._footer_state
 
     @property
     def in_subview(self) -> bool:
         """Return True when the panel is in a back-navigable sub-view of the action menu."""
-        return self._active and (
-            self._view in ("reject_reason", "edit_command", "edit_json")
-            or (self._view == "respond" and self._respond_from_menu)
+        return self._session is not None and (
+            self._view in _SUBVIEW_VIEWS or (self._view == "respond" and self._respond_from_menu)
         )
 
     def compose(self) -> ComposeResult:
@@ -155,7 +181,7 @@ class ApprovalPanel(Container):
             yield Button(_("Save & Run"), id="approval-save-btn", variant="success", classes="approval-editor-btn")
             yield Button(_("Back"), id="approval-back-btn", classes="approval-editor-btn")
             yield Static(
-                f"[dim]{_('Ctrl+S save · Esc back')}[/dim]",
+                Content.styled(_("Ctrl+S save · Esc back"), "dim"),
                 id="approval-editor-hint",
                 classes="approval-hint",
             )
@@ -169,8 +195,12 @@ class ApprovalPanel(Container):
         *,
         scroll: ScrollableContainer,
         agent_msg: AgentResponse,
-    ) -> None:
-        """Start reviewing one or more HITL interrupt groups sequentially."""
+    ) -> bool:
+        """Start reviewing one or more HITL interrupt groups sequentially.
+
+        Returns ``True`` when at least one review step is displayed, or ``False``
+        when *groups* contains no reviewable steps.
+        """
         steps: list[_ReviewStep] = []
         responses: list[Any] = []
         for group_index, group in enumerate(groups):
@@ -181,30 +211,27 @@ class ApprovalPanel(Container):
                 responses.append([])
                 steps.extend(_ReviewStep(group_index=group_index, action=action) for action in group.actions)
 
-        app = self._tui_app
         if not steps:
             self._reset()
-            app._clear_approval_state()
-            app.query_one(ReplInput).focus()
-            return
+            self.post_message(self.Dismissed())
+            return False
 
-        self._groups = list(groups)
-        self._steps = steps
-        self._step_index = 0
-        self._group_responses = responses
-        self._pending_allows.clear()
+        self._session = _ApprovalSession(
+            groups=list(groups),
+            steps=steps,
+            group_responses=responses,
+            scroll=scroll,
+            agent_msg=agent_msg,
+        )
         self._respond_from_menu = False
-        self._scroll = scroll
-        self._agent_msg = agent_msg
-        self._active = True
-        app._is_approval_pending = True
         self.display = True
         self._render_current_step()
+        return True
 
     def dismiss(self) -> None:
         """Silently hide the panel and clear pending approval state without cancelling."""
         self._reset()
-        self._tui_app._clear_approval_state()
+        self.post_message(self.Dismissed())
 
     def handle_escape(self) -> None:
         """Navigate back from an action sub-view, or cancel the active approval batch."""
@@ -214,67 +241,55 @@ class ApprovalPanel(Container):
             self.cancel()
 
     def cancel(self) -> None:
-        """Abort the active approval batch, hide the panel, and notify the app."""
-        if not self._active:
+        """Abort the active approval batch, record the outcome, and notify the app."""
+        session = self._session
+        if session is None:
             return
-        agent_msg = self._agent_msg
-        action = self._current_step().action
+        agent_msg = session.agent_msg
+        action = session.current_step.action
+        outcomes = session.outcomes
         self._reset()
-        app = self._tui_app
-        app._clear_approval_state()
 
-        if agent_msg is not None:
-            agent_msg.finish_generation()
-            if action is not None:
-                agent_msg.add_approval_outcome(
-                    variant="cancelled",
-                    tool_name=action.name,
-                    agent_name=action.agent_name,
-                    arg_summary=summarize_tool_args(action.name, action.args),
-                    outcome_label=_("Cancelled"),
-                )
-            else:
-                agent_msg.add_approval_outcome(_("Cancelled"), variant="cancelled")
+        for outcome in outcomes:
+            if outcome.parent is not None:
+                outcome.remove()
 
-        if app._prompt_queue:
-            app._prompt_queue.clear()
-            app._update_queue_ui()
-        app._current_worker = app.run_worker(app.cancel_approval())
+        agent_msg.finish_generation()
+        if action is not None:
+            agent_msg.add_approval_outcome(
+                variant="cancelled",
+                tool_name=action.name,
+                agent_name=action.agent_name,
+                arg_summary=summarize_tool_args(action.name, action.args),
+                outcome_label=_("Cancelled"),
+            )
+        else:
+            agent_msg.add_approval_outcome(_("Cancelled"), variant="cancelled")
+
+        self.post_message(self.Cancelled())
 
     def _reset(self) -> None:
-        self._active = False
+        self._session = None
         self._view = "menu"
         self._respond_from_menu = False
-        self._groups = []
-        self._steps = []
-        self._step_index = 0
-        self._group_responses = []
         self._menu_option_ids = []
-        self._pending_allows.clear()
-        self._scroll = None
-        self._agent_msg = None
+        self._menu_shortcuts = {}
         self.remove_class("question-mode")
         self._set_error("")
         self.display = False
 
-    def _current_step(self) -> _ReviewStep:
-        return self._steps[self._step_index]
-
-    def _current_action(self) -> PendingAction:
-        action = self._current_step().action
-        if action is None:
-            raise RuntimeError("Expected an action step")
-        return action
-
-    def _progress_suffix(self) -> str:
-        return f" ({self._step_index + 1}/{len(self._steps)})" if len(self._steps) > 1 else ""
+    def _require_session(self) -> _ApprovalSession:
+        if self._session is None:
+            raise RuntimeError("No active approval session")
+        return self._session
 
     def _set_footer(self, *, mode: str, allowed: tuple[str, ...] | None = None) -> None:
-        self._tui_app.query_one(AgentFooter).set_approval(True, mode=mode, allowed=allowed)
+        self._footer_state = (mode, allowed)
+        self.post_message(self.FooterChanged(mode=mode, allowed=allowed))
 
     def _set_error(self, message: str) -> None:
         err = self.query_one(_ERROR_ID, Static)
-        err.update(f"[bold {ACCENT_CORAL}]✕ {escape(message)}[/bold {ACCENT_CORAL}]" if message else "")
+        err.update(Content.styled(f"✕ {message}", f"bold {ACCENT_CORAL}") if message else "")
         err.display = bool(message)
 
     def _set_subview_visibility(
@@ -292,33 +307,31 @@ class ApprovalPanel(Container):
         self._set_error("")
 
     def _render_current_step(self) -> None:
-        step = self._current_step()
+        session = self._require_session()
+        step = session.current_step
         self.query_one(_DETAILS_SCROLL_ID, VerticalScroll).scroll_home(animate=False)
         if step.action is None:
-            self._show_custom_view(step.custom_payload)
+            self._show_custom_view(step.custom_payload, session.progress_suffix)
             return
         if set(step.action.allowed_decisions) == {"respond"}:
-            self._show_respond_view(step.action, from_menu=False)
+            self._show_respond_view(step.action, session.progress_suffix, from_menu=False)
             return
-        self._show_menu_view(step.action)
+        self._show_menu_view(step.action, session.progress_suffix)
 
-    def _show_menu_view(self, action: PendingAction) -> None:
+    def _show_menu_view(self, action: PendingAction, progress: str) -> None:
         self._view = "menu"
         self._respond_from_menu = False
         self.remove_class("question-mode")
-        parts = [f"[bold {ACCENT_AMBER}]⚠ {_('Action Approval')}{self._progress_suffix()}[/bold {ACCENT_AMBER}]"]
-        if action.agent_name:
-            parts.append(f"[bold {ACCENT_STEALTH}]{escape(f'[{action.agent_name}]')}[/bold {ACCENT_STEALTH}]")
-        parts.append(f"[bold {ACCENT_SKY}]{escape(action.name)}[/bold {ACCENT_SKY}]")
-        self.query_one(_HEADER_ID, Static).update(" [dim]·[/dim] ".join(parts))
-        self.query_one(_DETAILS_ID, Static).update(_format_action_details(action))
+        self.query_one(_HEADER_ID, Static).update(format_approval_header(action, progress))
+        self.query_one(_DETAILS_ID, Static).update(format_action_details(action))
 
-        entries = _build_menu_entries(action)
-        self._menu_option_ids = [opt_id for opt_id, _label in entries]
+        options = build_approval_options(action)
+        self._menu_option_ids = [opt.action_id for opt in options]
+        self._menu_shortcuts = {opt.key: opt.action_id for opt in options}
         opts = self.query_one(_OPTIONS_ID, OptionList)
         opts.clear_options()
-        for idx, (opt_id, label) in enumerate(entries, 1):
-            opts.add_option(Option(prompt=Text(f"{idx}. {label}"), id=opt_id))
+        for idx, opt in enumerate(options, 1):
+            opts.add_option(Option(prompt=Content(f"{idx}. {opt.label}"), id=opt.action_id))
         opts.highlighted = 0
 
         self._set_subview_visibility(options=True)
@@ -327,7 +340,7 @@ class ApprovalPanel(Container):
 
     def _open_input_view(
         self,
-        view: _ApprovalView,
+        view: ApprovalView,
         *,
         value: str,
         placeholder: str,
@@ -342,26 +355,20 @@ class ApprovalPanel(Container):
         self._set_footer(mode=footer_mode)
         inp.focus()
 
-    def _show_respond_view(self, action: PendingAction, *, from_menu: bool = False) -> None:
+    def _open_editor_view(self, view: ApprovalView, initial_text: str) -> None:
+        self._view = view
+        self._set_subview_visibility(editor=True)
+        editor = self.query_one(_EDITOR_ID, TextArea)
+        editor.text = initial_text
+        self._set_footer(mode="editor")
+        editor.focus()
+
+    def _show_respond_view(self, action: PendingAction, progress: str, *, from_menu: bool = False) -> None:
         self._respond_from_menu = from_menu
         self.add_class("question-mode")
-        parts = [f"[bold {ACCENT_SKY}]💬 {_('Agent Question')}{self._progress_suffix()}[/bold {ACCENT_SKY}]"]
-        if action.agent_name:
-            parts.append(f"[bold {ACCENT_STEALTH}]{escape(f'[{action.agent_name}]')}[/bold {ACCENT_STEALTH}]")
-        question = str(action.args.get("question") or "").strip()
-        if not question:
-            parts.append(f"[bold {ACCENT_SKY}]{escape(action.name)}[/bold {ACCENT_SKY}]")
-        self.query_one(_HEADER_ID, Static).update(" [dim]·[/dim] ".join(parts))
-
-        if question:
-            detail_lines: list[str] = []
-            if action.description:
-                detail_lines.append(f"[dim]{escape(action.description)}[/dim]")
-            detail_lines.append(escape(question))
-            details_markup = "\n".join(detail_lines)
-        else:
-            details_markup = _format_action_details(action)
-        self.query_one(_DETAILS_ID, Static).update(details_markup)
+        header, details = format_question_header_and_details(action, progress)
+        self.query_one(_HEADER_ID, Static).update(header)
+        self.query_one(_DETAILS_ID, Static).update(details)
 
         placeholder = (
             _("Type your response — Enter to send, Esc to back")
@@ -375,12 +382,11 @@ class ApprovalPanel(Container):
             footer_mode="input" if from_menu else "question",
         )
 
-    def _show_custom_view(self, payload: Any) -> None:
+    def _show_custom_view(self, payload: object, progress: str) -> None:
         self._respond_from_menu = False
         self.add_class("question-mode")
-        header = f"[bold {ACCENT_SKY}]💬 {_('Input Required')}{self._progress_suffix()}[/bold {ACCENT_SKY}]"
-        self.query_one(_HEADER_ID, Static).update(header)
-        self.query_one(_DETAILS_ID, Static).update(_format_custom_payload(payload))
+        self.query_one(_HEADER_ID, Static).update(format_custom_header(progress))
+        self.query_one(_DETAILS_ID, Static).update(format_custom_payload(payload))
         self._open_input_view(
             "custom",
             value="",
@@ -389,24 +395,24 @@ class ApprovalPanel(Container):
         )
 
     def _open_edit_view(self, action: PendingAction) -> None:
-        if action.name == "execute":
+        command, extra = extract_execute_command(action)
+        if command is not None and not extra:
+            if "\n" in command:
+                self._open_editor_view("edit_command_multiline", command)
+                return
             self._open_input_view(
                 "edit_command",
-                value=str(action.args.get("command") or ""),
+                value=command,
                 placeholder=_("Edit command — Enter to run, Esc to back"),
                 footer_mode="input",
             )
             return
 
-        self._view = "edit_json"
-        self._set_subview_visibility(editor=True)
-        editor = self.query_one(_EDITOR_ID, TextArea)
-        editor.text = json.dumps(action.args, indent=2, ensure_ascii=False)
-        self._set_footer(mode="editor")
-        editor.focus()
+        self._open_editor_view("edit_json", json.dumps(action.args, indent=2, ensure_ascii=False, default=str))
 
     def _return_to_menu(self) -> None:
-        self._show_menu_view(self._current_action())
+        session = self._require_session()
+        self._show_menu_view(session.current_action, session.progress_suffix)
 
     def _record_action_decision(
         self,
@@ -416,24 +422,18 @@ class ApprovalPanel(Container):
         *,
         variant: OutcomeVariant,
     ) -> None:
-        step = self._current_step()
-        self._group_responses[step.group_index].append(decision)
-        if self._agent_msg is not None:
-            edited = decision.get("edited_action")
-            eff_name = action.name
-            eff_args = action.args
-            if isinstance(edited, dict):
-                if "name" in edited:
-                    eff_name = str(edited["name"])
-                if isinstance(edited.get("args"), dict):
-                    eff_args = edited["args"]
-            self._agent_msg.add_approval_outcome(
+        session = self._require_session()
+        session.group_responses[session.current_step.group_index].append(decision)
+        eff_args = decision["edited_action"]["args"] if "edited_action" in decision else action.args
+        session.outcomes.append(
+            session.agent_msg.add_approval_outcome(
                 variant=variant,
-                tool_name=eff_name,
+                tool_name=action.name,
                 agent_name=action.agent_name,
-                arg_summary=summarize_tool_args(eff_name, eff_args),
+                arg_summary=summarize_tool_args(action.name, eff_args),
                 outcome_label=outcome,
             )
+        )
         self._advance_or_finish()
 
     def _apply_immediate_decision(self, action: PendingAction, option_id: str) -> None:
@@ -442,13 +442,14 @@ class ApprovalPanel(Container):
         elif option_id == "reject":
             self._record_action_decision(action, build_decision(action, "reject"), _("Rejected"), variant="rejected")
         elif option_id == "allow":
-            self._pending_allows.add(action.name)
+            self._require_session().pending_allows.add(action.name)
             self._record_action_decision(
                 action, build_decision(action, "allow"), _("Allowed for session & approved"), variant="allowed"
             )
 
     def _select_menu_option(self, option_id: str) -> None:
-        if not self._active:
+        session = self._session
+        if session is None:
             return
         if option_id == "cancel":
             self.cancel()
@@ -461,17 +462,17 @@ class ApprovalPanel(Container):
                 footer_mode="input",
             )
             return
-        action = self._current_action()
+        action = session.current_action
         if option_id == "edit":
             self._open_edit_view(action)
             return
         if option_id == "respond":
-            self._show_respond_view(action, from_menu=True)
+            self._show_respond_view(action, session.progress_suffix, from_menu=True)
             return
         self._apply_immediate_decision(action, option_id)
 
     def _submit_reject_reason(self, value: str) -> None:
-        action = self._current_action()
+        action = self._require_session().current_action
         reason = value.strip()
         decision = build_decision(action, "reject", reason=reason)
         outcome = f"{_('Rejected')}: {reason}" if reason else _("Rejected")
@@ -482,13 +483,13 @@ class ApprovalPanel(Container):
         if not edited_cmd:
             self._set_error(_("Command cannot be empty."))
             return
-        action = self._current_action()
+        action = self._require_session().current_action
         edited_args = {**action.args, "command": edited_cmd}
         decision = build_decision(action, "edit", edited_args=edited_args)
         self._record_action_decision(action, decision, _("Edited"), variant="edited")
 
     def _submit_json_edit(self) -> None:
-        action = self._current_action()
+        action = self._require_session().current_action
         raw = self.query_one(_EDITOR_ID, TextArea).text
         try:
             parsed = json.loads(raw)
@@ -501,77 +502,87 @@ class ApprovalPanel(Container):
         decision = build_decision(action, "edit", edited_args=parsed)
         self._record_action_decision(action, decision, _("Edited"), variant="edited")
 
+    def _submit_editor(self) -> None:
+        if self._view == "edit_command_multiline":
+            self._submit_command_edit(self.query_one(_EDITOR_ID, TextArea).text)
+        else:
+            self._submit_json_edit()
+
     def _submit_respond(self, value: str) -> None:
         answer = value.strip()
         if not answer:
             self._set_error(_("Response cannot be empty."))
             return
-        step = self._current_step()
-        action = self._current_action()
-        self._group_responses[step.group_index].append(build_decision(action, "respond", response_text=answer))
-        if self._agent_msg is not None:
-            question = str(action.args.get("question") or "").strip()
-            if question:
-                self._agent_msg.add_approval_outcome(
-                    answer,
-                    variant="answered",
-                    agent_name=action.agent_name,
-                    question=question,
-                )
-            else:
-                label = (
-                    f"{_('Answer:')} {answer}"
-                    if "question" in action.args
-                    else f"{action.name} — {_('Response:')} {answer}"
-                )
-                self._agent_msg.add_approval_outcome(label, variant="answered", agent_name=action.agent_name)
+        session = self._require_session()
+        action = session.current_action
+        session.group_responses[session.current_step.group_index].append(
+            build_decision(action, "respond", response_text=answer)
+        )
+        question = str(action.args.get("question") or "").strip()
+        if question:
+            outcome = session.agent_msg.add_approval_outcome(
+                answer,
+                variant="answered",
+                agent_name=action.agent_name,
+                question=question,
+            )
+        else:
+            label = (
+                f"{_('Answer:')} {answer}"
+                if "question" in action.args
+                else f"{action.name} — {_('Response:')} {answer}"
+            )
+            outcome = session.agent_msg.add_approval_outcome(label, variant="answered", agent_name=action.agent_name)
+        session.outcomes.append(outcome)
         self._advance_or_finish()
 
     def _submit_custom(self, value: str) -> None:
-        raw = value.strip()
-        try:
-            parsed: Any = json.loads(raw)
-        except json.JSONDecodeError:
-            parsed = raw
-        step = self._current_step()
-        self._group_responses[step.group_index] = parsed
-        if self._agent_msg is not None:
-            self._agent_msg.add_approval_outcome(f"{_('Response:')} {raw}", variant="answered")
+        session = self._require_session()
+        parsed = parse_custom_reply(value)
+        session.group_responses[session.current_step.group_index] = parsed
+        session.outcomes.append(
+            session.agent_msg.add_approval_outcome(f"{_('Response:')} {value.strip()}", variant="answered")
+        )
         self._advance_or_finish()
 
     def _advance_or_finish(self) -> None:
-        self._step_index += 1
-        if self._step_index < len(self._steps):
+        session = self._require_session()
+        session.step_index += 1
+        if session.step_index < len(session.steps):
             self._render_current_step()
             return
         self._finish()
 
     def _finish(self) -> None:
-        resume_map = build_resume_payload(self._groups, self._group_responses)
-        pending_allows = set(self._pending_allows)
-        scroll = self._scroll
-        agent_msg = self._agent_msg
+        session = self._require_session()
+        resume_map = build_resume_payload(session.groups, session.group_responses)
+        pending_allows = frozenset(session.pending_allows)
+        scroll = session.scroll
+        agent_msg = session.agent_msg
         self._reset()
-        app = self._tui_app
-        app._clear_approval_state()
-
-        if scroll is None or agent_msg is None:
-            return
-
-        if pending_allows:
-            app.repl.runtime.auto_approved_tools.update(pending_allows)
-        app._is_generating = True
-        app.query_one(AgentFooter).set_generating(True)
-        app._current_worker = app.run_worker(app._handle_approval_decision(resume_map, scroll, agent_msg))
+        self.post_message(
+            self.Submitted(
+                resume_map=resume_map,
+                auto_approved_tools=pending_allows,
+                scroll=scroll,
+                agent_msg=agent_msg,
+            )
+        )
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         event.stop()
-        if self._view == "menu" and event.option.id is not None:
-            self._select_menu_option(event.option.id)
+        if (
+            self._session is None
+            or self._view != "menu"
+            or event.option.id is None
+            or event.option not in event.option_list.options
+        ):
+            return
+        self._select_menu_option(event.option.id)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         event.stop()
-        if not self._active:
+        if self._session is None:
             return
         if self._view == "reject_reason":
             self._submit_reject_reason(event.value)
@@ -584,10 +595,10 @@ class ApprovalPanel(Container):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
-        if not self._active:
+        if self._session is None or self._view not in _EDITOR_VIEWS:
             return
         if event.button.id == "approval-save-btn":
-            self._submit_json_edit()
+            self._submit_editor()
         elif event.button.id == "approval-back-btn":
             self._return_to_menu()
 
@@ -602,8 +613,8 @@ class ApprovalPanel(Container):
                 opts.action_cursor_up()
             return
 
-        option_id = self._MENU_SHORTCUTS.get(key)
-        if option_id is None and key.isdigit():
+        option_id = self._menu_shortcuts.get(key)
+        if option_id is None and key.isascii() and key.isdigit():
             idx = int(key) - 1
             if 0 <= idx < len(self._menu_option_ids):
                 option_id = self._menu_option_ids[idx]
@@ -614,7 +625,7 @@ class ApprovalPanel(Container):
             self._select_menu_option(option_id)
 
     def on_key(self, event: events.Key) -> None:
-        if not self._active:
+        if self._session is None:
             return
         key = event.key.lower()
         if key == "escape":
@@ -622,10 +633,10 @@ class ApprovalPanel(Container):
             event.prevent_default()
             self.handle_escape()
             return
-        if key == "ctrl+s" and self._view == "edit_json":
+        if key == "ctrl+s" and self._view in _EDITOR_VIEWS:
             event.stop()
             event.prevent_default()
-            self._submit_json_edit()
+            self._submit_editor()
             return
         if self._view == "menu":
             self._handle_menu_key(event, key)

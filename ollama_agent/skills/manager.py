@@ -11,7 +11,7 @@ from typing import Any
 
 import yaml
 
-from ..core import WINDOWS_RESERVED_NAMES, BaseFileStoreManager, atomic_write_text, require_text
+from ..core import WINDOWS_RESERVED_NAMES, atomic_write_text, require_text
 from ..i18n import _
 from ..settings.paths import BUILTIN_SKILLS_DIR, SKILLS_DIR
 
@@ -23,8 +23,9 @@ _MAX_SKILL_NAME_LEN = 64
 _MAX_SKILL_DESC_LEN = 1024
 _MAX_SKILL_COMPAT_LEN = 500
 _SKILL_FILENAME = "SKILL.md"
+_SYMLINK_SKILL_ERR_MSG = "Skill path must not be a symlink: {path}"
 
-_FRONTMATTER_CLOSE = re.compile(r"^---[ \t]*\r?\n", re.MULTILINE)
+_FRONTMATTER_CLOSE = re.compile(r"^---[ \t]*(?:\r?\n|$)", re.MULTILINE)
 
 
 @dataclass(slots=True)
@@ -62,17 +63,30 @@ def validate_skill_name(name: str) -> str:
     return cleaned
 
 
-def _parse_frontmatter(text: str) -> dict[str, Any]:
-    """Extract the YAML frontmatter dict from a SKILL.md file."""
+def _split_frontmatter(text: str) -> tuple[str | None, str]:
+    """Split leading YAML frontmatter from *text*, returning ``(yaml_str, body)``."""
     if not text.startswith("---"):
-        return {}
+        return None, text
     first_line_end = text.find("\n")
     if first_line_end == -1 or text[:first_line_end].strip() != "---":
-        return {}
+        return None, text
     match = _FRONTMATTER_CLOSE.search(text, first_line_end + 1)
     if not match:
         raise ValueError(_("Unclosed YAML frontmatter"))
-    yaml_str = text[first_line_end + 1 : match.start()]
+    return text[first_line_end + 1 : match.start()], text[match.end() :]
+
+
+def strip_frontmatter(text: str) -> str:
+    """Return the Markdown body of *text* with any leading YAML frontmatter removed."""
+    yaml_str, body = _split_frontmatter(text)
+    return body.lstrip("\r\n") if yaml_str is not None else text
+
+
+def _parse_frontmatter(text: str) -> dict[str, Any]:
+    """Extract the YAML frontmatter dict from a SKILL.md file."""
+    yaml_str, _body = _split_frontmatter(text)
+    if yaml_str is None:
+        return {}
     try:
         meta = yaml.safe_load(yaml_str)
     except yaml.YAMLError as exc:
@@ -126,6 +140,8 @@ def _validate_frontmatter_fields(
 def _read_skill(skill_dir: Path) -> SkillInfo:
     """Read and parse the SKILL.md inside *skill_dir*."""
     skill_file = skill_dir / _SKILL_FILENAME
+    if skill_file.is_symlink():
+        raise ValueError(_(_SYMLINK_SKILL_ERR_MSG, path=skill_file))
     if not skill_file.is_file():
         raise ValueError(_("Missing SKILL.md: {path}", path=skill_dir))
     if skill_file.stat().st_size > _MAX_SKILL_SIZE:
@@ -136,7 +152,14 @@ def _read_skill(skill_dir: Path) -> SkillInfo:
     return SkillInfo(name=name, description=description, content=raw)
 
 
-class SkillManager(BaseFileStoreManager[SkillInfo]):
+def _is_valid_skill_dir(entry: Path, prefix: str) -> bool:
+    if entry.is_symlink() or not entry.is_dir() or not entry.name.startswith(prefix):
+        return False
+    skill_file = entry / _SKILL_FILENAME
+    return not skill_file.is_symlink() and skill_file.is_file()
+
+
+class SkillManager:
     """Manages skills persisted as subdirectories with SKILL.md files."""
 
     def __init__(
@@ -144,12 +167,12 @@ class SkillManager(BaseFileStoreManager[SkillInfo]):
         skills_dir: Path = SKILLS_DIR,
         builtin_skills_dir: Path = BUILTIN_SKILLS_DIR,
     ) -> None:
-        super().__init__(skills_dir)
+        self.base_dir = skills_dir.resolve()
+        self.base_dir.mkdir(parents=True, exist_ok=True)
         self.builtin_dir = builtin_skills_dir.resolve()
 
     def _path(self, item_id: str) -> Path:
-        valid_name = validate_skill_name(item_id)
-        return (self.base_dir / valid_name).resolve()
+        return self.base_dir / validate_skill_name(item_id)
 
     def _collect_skills(self, prefix: str = "") -> dict[str, SkillInfo]:
         """Collect all skills matching *prefix*, allowing user skills to override built-ins.
@@ -161,9 +184,7 @@ class SkillManager(BaseFileStoreManager[SkillInfo]):
         search_dirs = [d for d in (self.builtin_dir, self.base_dir) if d.is_dir()]
         for directory in search_dirs:
             for d in directory.iterdir():
-                if not d.is_dir() or not d.name.startswith(prefix):
-                    continue
-                if not (d / _SKILL_FILENAME).is_file():
+                if not _is_valid_skill_dir(d, prefix):
                     continue
                 try:
                     info = _read_skill(d)
@@ -171,16 +192,6 @@ class SkillManager(BaseFileStoreManager[SkillInfo]):
                 except (ValueError, OSError) as exc:
                     logger.warning("Skipping invalid skill %s: %s", d.name, exc)
         return skills
-
-    def get(self, item_id: str) -> SkillInfo:
-        """Load a single skill by name. Raise FileNotFoundError if missing."""
-        user_dir = self._path(item_id)
-        if user_dir.is_dir():
-            return _read_skill(user_dir)
-        builtin_skill_dir = self.builtin_dir / user_dir.name
-        if builtin_skill_dir.is_dir():
-            return _read_skill(builtin_skill_dir)
-        raise FileNotFoundError(str(user_dir))
 
     def find_matches(self, prefix: str) -> list[tuple[str, SkillInfo]]:
         """Return all skills whose name starts with *prefix*."""
@@ -215,7 +226,11 @@ class SkillManager(BaseFileStoreManager[SkillInfo]):
             raise ValueError(_("Skill description exceeds 1024 characters: {path}", path=skill_file))
         clean_inst = require_text(instructions, _("Instructions"), ValueError)
 
-        if skill_dir.exists() and not overwrite:
+        if skill_dir.is_symlink():
+            raise ValueError(_(_SYMLINK_SKILL_ERR_MSG, path=skill_dir))
+        if skill_dir.exists() and not skill_dir.is_dir():
+            raise ValueError(_("Skill path exists and is not a directory: {path}", path=skill_dir))
+        if skill_dir.is_dir() and not overwrite:
             raise FileExistsError(_("Skill already exists: {skill_id}", skill_id=clean_name))
 
         frontmatter = yaml.safe_dump(
@@ -234,6 +249,8 @@ class SkillManager(BaseFileStoreManager[SkillInfo]):
     def delete(self, item_id: str) -> None:
         """Delete a skill directory entirely. Raise FileNotFoundError if missing."""
         user_dir = self._path(item_id)
+        if user_dir.is_symlink():
+            raise ValueError(_(_SYMLINK_SKILL_ERR_MSG, path=user_dir))
         if user_dir.is_dir():
             shutil.rmtree(user_dir)
             return

@@ -3,17 +3,37 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import jinja2.sandbox
 import pytest
 
-from ollama_agent.core import summarize_tool_args
+from ollama_agent.core import (
+    extract_text,
+    is_pinned_skill_message,
+    render_prompt_template,
+    summarize_tool_args,
+)
 from ollama_agent.core.common import (
     QUICK_PREVIEW_LIMIT,
     atomic_write_text,
-    extract_text,
     shorten,
     validate_identifier,
+)
+from ollama_agent.i18n import set_locale
+from ollama_agent.interfaces.commands.registry import (
+    CMD_CONTEXT,
+    CMD_EFFORT,
+    CMD_MCP,
+    CMD_MODEL,
+    CMD_QUEUE,
+    CMD_SESSION,
+    IMMEDIATE_COMMANDS,
+    NO_ARG_COMMANDS,
+    get_root_commands,
+    get_subcommands,
+    is_immediate_command,
 )
 
 
@@ -55,10 +75,19 @@ class TestCommonUtilities(unittest.TestCase):
 
     def test_shorten_collapses_and_truncates(self) -> None:
         assert shorten("line1\nline2") == "line1 line2"
+        assert shorten("a\r\nb\rc\nd") == "a b c d"
         long_text = "a" * (QUICK_PREVIEW_LIMIT + 10)
         shortened = shorten(long_text)
         assert len(shortened) == QUICK_PREVIEW_LIMIT
         assert shortened.endswith("...")
+
+    def test_render_prompt_template_preserves_characters_and_blocks_ssti(self) -> None:
+        raw = "<tag attr='1' & \"2\">"
+        rendered = render_prompt_template("Literal <>&'\" and {{ value }}", {"value": raw})
+        assert rendered == f"Literal <>&'\" and {raw}"
+
+        with pytest.raises(jinja2.sandbox.SecurityError):
+            render_prompt_template("{{ cycler.__init__.__globals__ }}", {})
 
     def test_summarize_tool_args_primary_keys(self) -> None:
         assert summarize_tool_args("execute", {"command": "pytest -q"}) == "pytest -q"
@@ -193,6 +222,40 @@ class TestCommonUtilities(unittest.TestCase):
     def test_extract_text_filters_empty_and_none(self) -> None:
         assert extract_text(["hello", "", None, "world"]) == "hello world"
         assert extract_text([{"text": "foo"}, {"text": ""}, {"text": "bar"}]) == "foo bar"
+
+    def test_is_pinned_skill_message(self) -> None:
+        assert is_pinned_skill_message(SimpleNamespace(additional_kwargs={"lc_source": "pinned_skill"})) is True
+        assert is_pinned_skill_message(SimpleNamespace(additional_kwargs={"lc_source": "other"})) is False
+        assert is_pinned_skill_message(SimpleNamespace(additional_kwargs={})) is False
+        assert is_pinned_skill_message(SimpleNamespace(additional_kwargs=None)) is False
+        assert is_pinned_skill_message(SimpleNamespace(additional_kwargs="pinned_skill")) is False
+        assert is_pinned_skill_message(object()) is False
+
+    def test_command_registry_constants_and_localization(self) -> None:
+        assert (CMD_EFFORT, "list") in IMMEDIATE_COMMANDS
+        assert (CMD_CONTEXT, "list") in IMMEDIATE_COMMANDS
+        assert (CMD_SESSION, "delete") not in IMMEDIATE_COMMANDS
+        assert is_immediate_command("/effort list") is True
+        assert is_immediate_command("/context list") is True
+        assert is_immediate_command("/session delete abc123") is False
+        assert is_immediate_command("") is False
+        assert CMD_MODEL not in NO_ARG_COMMANDS
+
+        subs = get_subcommands()
+        assert "set" in dict(subs[CMD_EFFORT])
+        assert "list" in dict(subs[CMD_EFFORT])
+        assert "status" in dict(subs[CMD_MCP])
+        assert "list" in dict(subs[CMD_QUEUE])
+
+        try:
+            set_locale("en")
+            en_roots = dict(get_root_commands())
+            set_locale("es")
+            es_roots = dict(get_root_commands())
+            assert en_roots[CMD_MODEL] == "Manage models"
+            assert es_roots[CMD_MODEL] == "Gestionar modelos"
+        finally:
+            set_locale("en")
 
 
 if __name__ == "__main__":
