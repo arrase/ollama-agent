@@ -3,22 +3,48 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+from collections.abc import Awaitable, Callable, Collection
 from typing import Any
 
+import httpx
 import ollama
-from rich import box
 from rich.console import Console
 from rich.markup import escape
-from rich.table import Table
 
 from ...agent import AgentRuntime
 from ...core import (
     ModelCapabilityError,
+    ModelContextWindowError,
     create_ollama_async_client,
     model_supports_tools,
 )
 from ...i18n import _
-from ...settings import SETTINGS_PATH, Settings, save_settings
+from ...settings import Settings, save_settings
+from .agents import list_subagents
+
+__all__ = [
+    "MODEL_SWITCH_ERRORS",
+    "OLLAMA_TRANSPORT_ERRORS",
+    "apply_runtime_change",
+    "ensure_model_configured",
+    "format_model_size",
+    "list_models",
+    "list_subagents",
+    "set_model",
+]
+
+_MAX_CONCURRENT_PROBES = 8
+
+OLLAMA_TRANSPORT_ERRORS = (ollama.ResponseError, httpx.HTTPError, OSError)
+MODEL_SWITCH_ERRORS = (
+    ollama.ResponseError,
+    httpx.HTTPError,
+    OSError,
+    ValueError,
+    ModelCapabilityError,
+    ModelContextWindowError,
+)
 
 
 def format_model_size(size: int | None) -> str:
@@ -26,48 +52,20 @@ def format_model_size(size: int | None) -> str:
     return f"{(size / (1024**3)):.1f}GB" if size else ""
 
 
-def list_subagents(
+async def apply_runtime_change(
     console: Console,
-    settings: Settings,
+    action: Callable[[], Awaitable[None]],
+    *,
+    on_success: Callable[[], str],
+    on_error: Callable[[Exception], str],
 ) -> None:
-    """List all configured subagents and their properties in a table."""
-    if not settings.subagents:
-        console.print(
-            f"[yellow]{_('No subagents configured.')}[/yellow]\n"
-            f"[dim]{_('Configure subagents in {path}', path=SETTINGS_PATH)}[/dim]"
-        )
+    """Run a runtime mutation/reload and print a localized success or error message."""
+    try:
+        await action()
+    except MODEL_SWITCH_ERRORS as exc:
+        console.print(f"[red]{escape(on_error(exc))}[/red]")
         return
-
-    table = Table(
-        title=_("Configured Subagents"),
-        box=box.ROUNDED,
-        show_header=True,
-        header_style="bold magenta",
-    )
-    table.add_column(_("Name"), style="bold cyan", no_wrap=True)
-    table.add_column(_("Description"), style="white")
-    table.add_column(_("Model"), style="green", no_wrap=True)
-    table.add_column(_("Context"), style="yellow", no_wrap=True)
-    table.add_column(_("MCP Servers"), style="blue")
-
-    for sa in settings.subagents:
-        model_str = escape(sa.model) if sa.model else f"[dim]{escape(settings.model.name)} ({_('inherited')})[/dim]"
-        ctx_str = (
-            escape(str(sa.context_window))
-            if sa.context_window
-            else f"[dim]{escape(str(settings.model.context_window))} ({_('inherited')})[/dim]"
-        )
-        mcp_str = ", ".join(escape(srv.name) for srv in sa.mcp_servers) if sa.mcp_servers else "[dim]-[/dim]"
-
-        table.add_row(
-            escape(sa.name),
-            escape(sa.description),
-            model_str,
-            ctx_str,
-            mcp_str,
-        )
-
-    console.print(table)
+    console.print(f"[green]✓ {escape(on_success())}[/green]")
 
 
 async def _list_models(base_url: str) -> list[Any]:
@@ -77,13 +75,37 @@ async def _list_models(base_url: str) -> list[Any]:
         return list(response.models)
 
 
-async def _tool_icon(model_name: str, base_url: str) -> str:
-    try:
-        supported = await model_supports_tools(model_name, base_url)
-    except ModelCapabilityError:
+async def _probe_single_model_tools(
+    sem: asyncio.Semaphore,
+    model_name: str,
+    base_url: str,
+) -> bool | None:
+    async with sem:
+        try:
+            return await model_supports_tools(model_name, base_url)
+        except (ModelCapabilityError, *OLLAMA_TRANSPORT_ERRORS):
+            return None
+
+
+async def _probe_models_tool_support(models: list[Any], base_url: str) -> dict[str, bool | None]:
+    sem = asyncio.Semaphore(_MAX_CONCURRENT_PROBES)
+    results = await asyncio.gather(*(_probe_single_model_tools(sem, m.model, base_url) for m in models))
+    return {m.model: supported for m, supported in zip(models, results, strict=True)}
+
+
+def _format_tool_icon(*, supported: bool | None) -> str:
+    if supported is None:
         return "[yellow]?[/yellow]"
-    else:
-        return "[green]✓[/green]" if supported else "[red]✗[/red]"
+    return "[green]✓[/green]" if supported else "[red]✗[/red]"
+
+
+def _resolve_available_model(name: str, available: Collection[str]) -> str | None:
+    if name in available:
+        return name
+    latest = f"{name}:latest"
+    if latest in available:
+        return latest
+    return None
 
 
 async def list_models(
@@ -98,16 +120,17 @@ async def list_models(
             console.print(f"[yellow]{_('No models found in Ollama.')}[/yellow]")
             return
 
-        tool_icons = await asyncio.gather(*(_tool_icon(m.model, base_url) for m in models))
+        support_by_model = await _probe_models_tool_support(models, base_url)
 
         console.print(f"[bold]{_('Available Models:')}[/bold]\n[dim]{'─' * 60}[/dim]")
-        for item, tool_icon in zip(models, tool_icons, strict=True):
+        for item in models:
+            tool_icon = _format_tool_icon(supported=support_by_model[item.model])
             marker = f" [green]◀ {_('current')}[/green]" if item.model == current_model else ""
             size_str = format_model_size(item.size)
             console.print(f"  {tool_icon} [cyan]{escape(item.model)}[/cyan] {size_str}{marker}")
         legend_str = _("supports tools | Use /model set <model> to switch")
         console.print(f"[dim]{'─' * 60}[/dim]\n[dim]✓ = {legend_str}[/dim]")
-    except (ollama.ResponseError, OSError) as exc:
+    except OLLAMA_TRANSPORT_ERRORS as exc:
         err_msg = _("Error listing models: {exc}", exc=exc)
         console.print(f"[red]{escape(err_msg)}[/red]")
 
@@ -116,42 +139,39 @@ async def _verify_model_switchable(
     console: Console,
     model_name: str,
     base_url: str,
-    runtime: AgentRuntime,
-) -> bool:
+) -> str | None:
     try:
         available = {model.model for model in await _list_models(base_url)}
-    except (ollama.ResponseError, OSError) as exc:
+    except OLLAMA_TRANSPORT_ERRORS as exc:
         err_msg = _("Error checking model: {exc}", exc=exc)
         console.print(f"[red]{escape(err_msg)}[/red]")
-        return False
+        return None
 
-    if model_name not in available:
+    resolved = _resolve_available_model(model_name, available)
+    if resolved is None:
         not_found_msg = _(
             "Model '{model_name}' not found.\nUse /model to see available models.",
             model_name=model_name,
         )
         console.print(f"[red]{escape(not_found_msg)}[/red]")
-        return False
-
-    if model_name == runtime.settings.model.name:
-        return True
+        return None
 
     try:
-        supported = await model_supports_tools(model_name, base_url)
-    except ModelCapabilityError as exc:
+        supported = await model_supports_tools(resolved, base_url)
+    except (ModelCapabilityError, *OLLAMA_TRANSPORT_ERRORS) as exc:
         err_msg = _("Cannot verify model capabilities: {exc}", exc=exc)
         console.print(f"[red]{escape(err_msg)}[/red]")
-        return False
+        return None
 
     if not supported:
         no_tools_msg = _(
             "Model '{model_name}' does not support tools.\nThe agent requires tool support.",
-            model_name=model_name,
+            model_name=resolved,
         )
         console.print(f"[red]{escape(no_tools_msg)}[/red]")
-        return False
+        return None
 
-    return True
+    return resolved
 
 
 async def set_model(
@@ -163,25 +183,33 @@ async def set_model(
     """Switch to model_name."""
     base_url = runtime.settings.model.base_url
     current = runtime.settings.model.name
-    if not await _verify_model_switchable(console, model_name, base_url, runtime):
-        return
-
-    if model_name == current:
-        already_msg = _("Already using model '{model_name}'.", model_name=model_name)
+    if current in {model_name, f"{model_name}:latest"}:
+        already_msg = _("Already using model '{model_name}'.", model_name=current)
         console.print(f"[yellow]{escape(already_msg)}[/yellow]")
         return
 
-    try:
-        await runtime.set_model(model_name)
-        switched_msg = _(
+    resolved = await _verify_model_switchable(console, model_name, base_url)
+    if resolved is None:
+        return
+
+    await apply_runtime_change(
+        console,
+        lambda: runtime.set_model(resolved),
+        on_success=lambda: _(
             "Switched from {current} to {model_name}\nConversation preserved. Continue chatting.",
             current=current,
-            model_name=model_name,
-        )
-        console.print(f"[green]✓ {escape(switched_msg)}[/green]")
-    except (ollama.ResponseError, OSError) as exc:
-        failed_msg = _("Failed to switch to model '{model_name}': {exc}", model_name=model_name, exc=exc)
-        console.print(f"[red]{escape(failed_msg)}[/red]")
+            model_name=resolved,
+        ),
+        on_error=lambda exc: _("Failed to switch to model '{model_name}': {exc}", model_name=resolved, exc=exc),
+    )
+
+
+def _match_model_choice(choice: str, available_models: list[Any]) -> str | None:
+    if choice.isascii() and choice.isdigit():
+        idx = int(choice)
+        if 1 <= idx <= len(available_models):
+            return str(available_models[idx - 1].model)
+    return next((str(m.model) for m in available_models if m.model in (choice, f"{choice}:latest")), None)
 
 
 def _prompt_user_select_model(
@@ -189,15 +217,11 @@ def _prompt_user_select_model(
     base_url: str,
     console: Console,
 ) -> str:
-    async def _fetch_tool_icons() -> list[str]:
-        return await asyncio.gather(*(_tool_icon(m.model, base_url) for m in available_models))
-
-    tool_icons = asyncio.run(_fetch_tool_icons())
-    icons_by_model = {m.model: icon for m, icon in zip(available_models, tool_icons, strict=True)}
+    support_by_model = asyncio.run(_probe_models_tool_support(available_models, base_url))
 
     console.print(f"[bold]{_('Available Ollama models:')}[/bold]")
     for i, item in enumerate(available_models, start=1):
-        icon = icons_by_model[item.model]
+        icon = _format_tool_icon(supported=support_by_model[item.model])
         size_gb = format_model_size(item.size)
         size_str = f" ({size_gb})" if size_gb else ""
         console.print(f"  [cyan]{i})[/cyan] {icon} [bold]{escape(item.model)}[/bold]{size_str}")
@@ -209,39 +233,36 @@ def _prompt_user_select_model(
             raise SystemExit(1) from None
         if not choice:
             continue
-        if choice.isdigit() and 1 <= int(choice) <= len(available_models):
-            selected = str(available_models[int(choice) - 1].model)
-            break
-        matched = next((str(m.model) for m in available_models if m.model in (choice, f"{choice}:latest")), None)
-        if matched:
-            selected = matched
-            break
-        invalid_sel = _(
-            "Invalid selection '{choice}'. Please enter a number between 1 and {count} or a model name.",
-            choice=choice,
-            count=len(available_models),
-        )
-        console.print(f"[red]{escape(invalid_sel)}[/red]")
-
-    if icons_by_model[selected] == "[red]✗[/red]":
-        warn_msg = _(
-            "Model '{model_name}' does not support tools.\nThe agent requires tool support.",
-            model_name=selected,
-        )
-        console.print(f"[yellow]{escape(warn_msg)}[/yellow]")
-
-    return selected
+        selected = _match_model_choice(choice, available_models)
+        if selected is None:
+            invalid_sel = _(
+                "Invalid selection '{choice}'. Please enter a number between 1 and {count} or a model name.",
+                choice=choice,
+                count=len(available_models),
+            )
+            console.print(f"[red]{escape(invalid_sel)}[/red]")
+            continue
+        if support_by_model[selected] is False:
+            no_tools_msg = _(
+                "Model '{model_name}' does not support tools.\nThe agent requires tool support.",
+                model_name=selected,
+            )
+            console.print(f"[red]{escape(no_tools_msg)}[/red]")
+            continue
+        return selected
 
 
 def ensure_model_configured(
     settings: Settings,
     console: Console,
+    *,
+    persisted_settings: Settings | None = None,
 ) -> None:
     """Ensure the configured model is available in Ollama, or prompt the user to choose one."""
     base_url = settings.model.base_url
     try:
         available_models = asyncio.run(_list_models(base_url))
-    except (ollama.ResponseError, OSError) as exc:
+    except OLLAMA_TRANSPORT_ERRORS as exc:
         raise ModelCapabilityError(
             _("Could not connect to Ollama at '{base_url}': {exc}", base_url=base_url, exc=exc)
         ) from exc
@@ -254,25 +275,33 @@ def ensure_model_configured(
             )
         )
 
-    model_names = [m.model for m in available_models]
+    target = persisted_settings if persisted_settings is not None else settings
+    model_names = {m.model for m in available_models}
     configured = settings.model.name.strip()
     if configured:
-        if configured in model_names:
-            return
-        if f"{configured}:latest" in model_names:
-            settings.model.name = f"{configured}:latest"
-            save_settings(settings)
+        resolved = _resolve_available_model(configured, model_names)
+        if resolved is not None:
+            if resolved != configured:
+                settings.model.name = resolved
+                target.model.name = resolved
+                save_settings(target)
             return
 
-    if configured:
-        not_avail_msg = _("Configured model '{configured}' is not available in Ollama.", configured=configured)
-        console.print(f"[yellow]{escape(not_avail_msg)}[/yellow]")
-    else:
-        console.print(f"[yellow]{_('No model is currently configured in settings.')}[/yellow]")
+    reason = (
+        _("Configured model '{configured}' is not available in Ollama.", configured=configured)
+        if configured
+        else _("No model is currently configured in settings.")
+    )
+    if not sys.stdin.isatty():
+        hint = _("Pass --model <name> or run interactively to select a model.")
+        raise ModelCapabilityError(f"{reason} {hint}")
+
+    console.print(f"[yellow]{escape(reason)}[/yellow]")
 
     selected = _prompt_user_select_model(available_models, base_url, console)
 
     settings.model.name = selected
-    save_settings(settings)
+    target.model.name = selected
+    save_settings(target)
     saved_msg = _("Selected model '{selected}' saved to configuration.", selected=selected)
     console.print(f"[green]✓ {escape(saved_msg)}[/green]\n")

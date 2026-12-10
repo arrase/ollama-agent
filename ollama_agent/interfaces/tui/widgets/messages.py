@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from rich.markup import escape
 from rich.text import Text
@@ -23,6 +23,9 @@ from ..theme import (
     FG_PRIMARY,
     FG_SECONDARY,
 )
+
+if TYPE_CHECKING:
+    from ..app import OllamaAgentApp
 
 _TEXT_FLUSH_INTERVAL = 0.1
 _MIN_THINKING_DURATION_SECS = 0.1
@@ -61,7 +64,7 @@ class UserMessage(Container):
 
     def compose(self) -> ComposeResult:
         yield Static(
-            f"[bold {ACCENT_SKY}]❯ {_('you')}[/bold {ACCENT_SKY}]",
+            f"[bold {ACCENT_SKY}]❯ {escape(_('you'))}[/bold {ACCENT_SKY}]",
             classes="msg-role user-role",
         )
         yield Static(self.text, markup=False, classes="msg-content user-content")
@@ -80,12 +83,14 @@ class ApprovalOutcomeMessage(Static):
         arg_summary: str = "",
         outcome_label: str = "",
         question: str = "",
+        call_id: str | None = None,
         **kwargs: Any,
     ) -> None:
         self.variant: OutcomeVariant = variant
         self.tool_name = tool_name
         self.agent_name = agent_name
         self.outcome_label = outcome_label
+        self.call_id = call_id
         self.mergeable = variant in _MERGEABLE_VARIANTS and tool_name is not None and bool(outcome_label)
 
         prefix = f"[{ACCENT_STEALTH}]{escape(f'[{agent_name}]')}[/{ACCENT_STEALTH}] " if agent_name else ""
@@ -210,19 +215,33 @@ class AgentResponse(Container):
     It dynamically hosts thinking, text responses, and tool calls in order.
     """
 
-    def __init__(self, initial_text: str | None = None, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        initial_text: str | None = None,
+        *,
+        collapse_thinking: bool | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
         self.initial_text = initial_text
+        self._collapse_thinking = collapse_thinking
         self._header = Static(
-            f"[bold {ACCENT_EMERALD}]◆ {_('agent')}[/bold {ACCENT_EMERALD}]",
+            f"[bold {ACCENT_EMERALD}]◆ {escape(_('agent'))}[/bold {ACCENT_EMERALD}]",
             classes="msg-role agent-role",
         )
         self.current_thinking: Collapsible | None = None
         self.current_thinking_text: Static | None = None
         self._thinking_chunks: list[str] = []
         self._thinking_started: float | None = None
+        self._thinking_dirty = False
+        self._thinking_update_timer: Timer | None = None
+        self._last_thinking_update = 0.0
+        self._thinking_blocks: dict[Collapsible, tuple[Static, list[str]]] = {}
+        self._thinking_dirty_blocks: set[Collapsible] = set()
         self.current_text_widget: Markdown | None = None
         self._text_chunks: list[str] = [initial_text] if initial_text else []
+        self._text_dirty = False
+        self._deferred_markdown: dict[Markdown, str] = {}
         self.thinking_timer: Timer | None = None
         self._thinking_dots_count = 3
         self._text_update_timer: Timer | None = None
@@ -247,6 +266,10 @@ class AgentResponse(Container):
         if self.thinking_timer is not None:
             self.thinking_timer.stop()
             self.thinking_timer = None
+        if self._thinking_update_timer is not None:
+            self._thinking_update_timer.stop()
+            self._thinking_update_timer = None
+        self.flush_thinking()
         if self.current_thinking is not None:
             self.current_thinking.remove_class("thinking-active")
             title = _("Thought process")
@@ -257,29 +280,76 @@ class AgentResponse(Container):
             self.current_thinking.title = title
             self._thinking_started = None
 
+    def flush_thinking(self) -> None:
+        """Render buffered thinking deltas when the active thinking block is expanded."""
+        if self._thinking_update_timer is not None:
+            self._thinking_update_timer.stop()
+            self._thinking_update_timer = None
+        if (
+            self.current_thinking is None
+            or self.current_thinking_text is None
+            or not self._thinking_dirty
+            or self.current_thinking.collapsed
+        ):
+            return
+        self._thinking_dirty = False
+        self._thinking_dirty_blocks.discard(self.current_thinking)
+        self._last_thinking_update = time.monotonic()
+        self.current_thinking_text.update(Text("".join(self._thinking_chunks), style=f"dim italic {FG_SECONDARY}"))
+
+    def on_collapsible_expanded(self, event: Collapsible.Expanded) -> None:
+        """Render thinking content lazily when the user expands a collapsed block."""
+        entry = self._thinking_blocks.get(event.collapsible)
+        if entry is None or event.collapsible not in self._thinking_dirty_blocks:
+            return
+        self._thinking_dirty_blocks.discard(event.collapsible)
+        if event.collapsible is self.current_thinking:
+            self._thinking_dirty = False
+        text_widget, chunks = entry
+        text_widget.update(Text("".join(chunks), style=f"dim italic {FG_SECONDARY}"))
+
+    def _should_collapse_thinking(self) -> bool:
+        if self._collapse_thinking is not None:
+            return self._collapse_thinking
+        app = cast("OllamaAgentApp", self.app)
+        return app.repl.runtime.settings.runtime.collapse_thinking
+
     def append_thinking(self, delta: str) -> None:
         self.flush_text()
         self.current_text_widget = None
         self._has_activity = True
         if self.current_thinking is None:
-            app: Any = self.app
-            collapse_default = app.repl.runtime.settings.runtime.collapse_thinking
-            self.current_thinking_text = Static("", classes="msg-content thinking-body")
-            self._thinking_chunks = []
-            self.current_thinking = Collapsible(
-                self.current_thinking_text,
+            collapse_default = self._should_collapse_thinking()
+            thinking_text = Static("", classes="msg-content thinking-body")
+            chunks: list[str] = []
+            collapsible = Collapsible(
+                thinking_text,
                 title=_("Thinking ···"),
                 collapsed=collapse_default,
                 classes="activity-step thinking-step thinking-active",
             )
-            self.mount(self.current_thinking)
+            self.current_thinking = collapsible
+            self.current_thinking_text = thinking_text
+            self._thinking_chunks = chunks
+            self._thinking_dirty = False
+            self._last_thinking_update = 0.0
+            self._thinking_blocks[collapsible] = (thinking_text, chunks)
+            self.mount(collapsible)
             self._thinking_dots_count = 3
             self._thinking_started = time.monotonic()
             self.thinking_timer = self.set_interval(0.5, self._animate_thinking)
 
-        if self.current_thinking_text is not None:
-            self._thinking_chunks.append(delta)
-            self.current_thinking_text.update(Text("".join(self._thinking_chunks), style=f"dim italic {FG_SECONDARY}"))
+        self._thinking_chunks.append(delta)
+        self._thinking_dirty = True
+        self._thinking_dirty_blocks.add(self.current_thinking)
+        if self.current_thinking.collapsed:
+            return
+
+        now = time.monotonic()
+        if now - self._last_thinking_update > _TEXT_FLUSH_INTERVAL:
+            self.flush_thinking()
+        elif self._thinking_update_timer is None:
+            self._thinking_update_timer = self.set_timer(_TEXT_FLUSH_INTERVAL, self.flush_thinking)
 
     def append_text(self, delta: str) -> None:
         self._stop_thinking_animation()
@@ -287,10 +357,14 @@ class AgentResponse(Container):
         self.current_thinking_text = None
         if self.current_text_widget is None:
             classes = "msg-content agent-content after-activity" if self._has_activity else "msg-content agent-content"
-            self.current_text_widget = Markdown("", classes=classes)
+            self.current_text_widget = Markdown(delta, classes=classes)
             self.mount(self.current_text_widget)
-            self._text_chunks = []
+            self._text_chunks = [delta]
+            self._text_dirty = False
+            self._last_text_update = time.monotonic()
+            return
         self._text_chunks.append(delta)
+        self._text_dirty = True
 
         now = time.monotonic()
         if now - self._last_text_update > _TEXT_FLUSH_INTERVAL:
@@ -298,16 +372,48 @@ class AgentResponse(Container):
         elif self._text_update_timer is None:
             self._text_update_timer = self.set_timer(_TEXT_FLUSH_INTERVAL, self.flush_text)
 
+    def _flush_deferred_markdown(self, widget: Markdown) -> None:
+        content = self._deferred_markdown.pop(widget, None)
+        if content is not None and self.is_mounted and widget.is_mounted:
+            widget.update(content)
+
     def flush_text(self) -> None:
         if self._text_update_timer is not None:
             self._text_update_timer.stop()
             self._text_update_timer = None
-        if self.current_text_widget is not None:
-            self.current_text_widget.update("".join(self._text_chunks))
+        widget = self.current_text_widget
+        if widget is None or not self._text_dirty:
+            return
+        content = "".join(self._text_chunks)
+        self._text_dirty = False
         self._last_text_update = time.monotonic()
+        if widget.is_mounted:
+            self._deferred_markdown.pop(widget, None)
+            widget.update(content)
+            return
+        should_schedule = widget not in self._deferred_markdown
+        self._deferred_markdown[widget] = content
+        if should_schedule:
+            widget.call_after_refresh(self._flush_deferred_markdown, widget)
 
     def on_unmount(self) -> None:
-        self.finish_generation()
+        """Stop timers and spinners without scheduling updates on unmounted widgets."""
+        if self._text_update_timer is not None:
+            self._text_update_timer.stop()
+            self._text_update_timer = None
+        if self._thinking_update_timer is not None:
+            self._thinking_update_timer.stop()
+            self._thinking_update_timer = None
+        if self.thinking_timer is not None:
+            self.thinking_timer.stop()
+            self.thinking_timer = None
+        self._deferred_markdown.clear()
+        self._thinking_blocks.clear()
+        self._thinking_dirty_blocks.clear()
+        for tool in self._active_tools:
+            tool.stop_spinner()
+        self._active_tools.clear()
+        self._pending_approvals.clear()
 
     def finish_generation(self, *, preserve_active: bool = False) -> None:
         self.flush_text()
@@ -328,13 +434,29 @@ class AgentResponse(Container):
         self.current_thinking_text = None
         self.current_text_widget = None
 
-    def _consume_pending_approval(self, name: str, agent: str | None) -> tuple[str, OutcomeVariant]:
+    def _pop_pending_approval(self, idx: int) -> tuple[str, OutcomeVariant]:
+        outcome = self._pending_approvals.pop(idx)
+        if outcome.parent is not None:
+            outcome.remove()
+        return outcome.outcome_label, outcome.variant
+
+    def _consume_pending_approval(
+        self,
+        name: str,
+        agent: str | None,
+        call_id: str | None = None,
+    ) -> tuple[str, OutcomeVariant]:
+        if call_id:
+            for idx, outcome in enumerate(self._pending_approvals):
+                if outcome.call_id == call_id:
+                    return self._pop_pending_approval(idx)
         for idx, outcome in enumerate(self._pending_approvals):
-            if outcome.tool_name == name and outcome.agent_name == agent:
-                self._pending_approvals.pop(idx)
-                if outcome.parent is not None:
-                    outcome.remove()
-                return outcome.outcome_label, outcome.variant
+            if (
+                (call_id is None or outcome.call_id is None)
+                and outcome.tool_name == name
+                and outcome.agent_name == agent
+            ):
+                return self._pop_pending_approval(idx)
         return "", "approved"
 
     def _pop_active_tool(
@@ -370,7 +492,7 @@ class AgentResponse(Container):
                 if existing.call_id == call_id:
                     existing.resume_spinner()
                     return existing
-        approval_tag, approval_variant = self._consume_pending_approval(name, agent)
+        approval_tag, approval_variant = self._consume_pending_approval(name, agent, call_id)
         widget = ToolCallMessage(
             tool_name=name,
             agent_name=agent,
@@ -408,7 +530,7 @@ class AgentResponse(Container):
         self._reset_active_stream()
         self.mount(
             Static(
-                f"[bold {ACCENT_CORAL}]✕ {_('Error:')}[/bold {ACCENT_CORAL}] "
+                f"[bold {ACCENT_CORAL}]✕ {escape(_('Error:'))}[/bold {ACCENT_CORAL}] "
                 f"[{ACCENT_CORAL}]{escape(content)}[/{ACCENT_CORAL}]",
                 classes="system-message",
             )
@@ -418,7 +540,7 @@ class AgentResponse(Container):
         self._reset_active_stream()
         self.mount(
             Static(
-                f"[bold {ACCENT_AMBER}]⚠ {_('Warning:')}[/bold {ACCENT_AMBER}] "
+                f"[bold {ACCENT_AMBER}]⚠ {escape(_('Warning:'))}[/bold {ACCENT_AMBER}] "
                 f"[{ACCENT_AMBER}]{escape(content)}[/{ACCENT_AMBER}]",
                 classes="system-message warning-message",
             )
@@ -434,6 +556,7 @@ class AgentResponse(Container):
         arg_summary: str = "",
         outcome_label: str = "",
         question: str = "",
+        call_id: str | None = None,
     ) -> ApprovalOutcomeMessage:
         self._reset_active_stream()
         self._has_activity = True
@@ -445,6 +568,7 @@ class AgentResponse(Container):
             arg_summary=arg_summary,
             outcome_label=outcome_label,
             question=question,
+            call_id=call_id,
         )
         self.mount(widget)
         if widget.mergeable:

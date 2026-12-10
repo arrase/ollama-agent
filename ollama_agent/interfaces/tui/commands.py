@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
+import os
 import shlex
-from typing import Any
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, Literal, cast
 
+from rich.console import Console
 from rich.markup import escape
 from rich.text import Text
 from textual.containers import ScrollableContainer
@@ -14,28 +18,22 @@ from textual.containers import ScrollableContainer
 from ...agent.episodic_memory import HistoryError
 from ...core.common import extract_text, is_pinned_skill_message
 from ...i18n import _
+from ...skills import build_skill_creator_prompt
 from ...tasks import (
     TaskError,
     apply_task_settings,
+    build_task_creator_prompt,
     parse_var_assignments,
     prepare_task_run,
 )
 from ..commands.dispatch import safe_call
-from ..commands.sessions import (
-    export_session,
-    is_current,
-    resume_session,
-)
-from .completion import (
-    CMD_AGENTS,
+from ..commands.registry import (
     CMD_CLEAR,
     CMD_CONTEXT,
     CMD_EFFORT,
     CMD_EXIT,
-    CMD_MCP,
     CMD_MODEL,
     CMD_NEW,
-    CMD_PARAMS,
     CMD_QUEUE,
     CMD_QUIT,
     CMD_RAG,
@@ -44,65 +42,55 @@ from .completion import (
     CMD_STEALTH,
     CMD_TASK,
     CMD_YOLO,
+    IMMEDIATE_COMMANDS,
+    is_immediate_command,
 )
+from ..commands.sessions import export_session, resume_session
 from .theme import ACCENT_CORAL, ACCENT_SKY
-from .widgets.approval import ApprovalPanel
-from .widgets.footer import AgentFooter
-from .widgets.header import AgentHeader
 from .widgets.messages import AgentResponse, UserMessage
+
+if TYPE_CHECKING:
+    from .app import OllamaAgentApp
+
+__all__ = ["IMMEDIATE_COMMANDS", "_is_immediate_command", "is_immediate_command", "run_slash_command"]
 
 _log = logging.getLogger(__name__)
 _CHAT_SCROLL_ID = "#chat-scroll"
 _MIN_SESSION_RESUME_ARGS = 2
 _MIN_SCROLL_WIDTH = 10
+_MIN_QUOTED_LEN = 2
 
-IMMEDIATE_COMMANDS: frozenset[tuple[str, str]] = frozenset(
-    {
-        (CMD_EXIT, "*"),
-        (CMD_QUIT, "*"),
-        (CMD_QUEUE, "*"),
-        (CMD_YOLO, "*"),
-        (CMD_MODEL, ""),
-        (CMD_MODEL, "list"),
-        (CMD_EFFORT, ""),
-        (CMD_CONTEXT, ""),
-        (CMD_PARAMS, ""),
-        (CMD_PARAMS, "list"),
-        (CMD_SESSION, ""),
-        (CMD_SESSION, "list"),
-        (CMD_SESSION, "search"),
-        (CMD_SESSION, "export"),
-        (CMD_SESSION, "delete"),
-        (CMD_TASK, ""),
-        (CMD_TASK, "list"),
-        (CMD_TASK, "delete"),
-        (CMD_SKILL, ""),
-        (CMD_SKILL, "list"),
-        (CMD_SKILL, "show"),
-        (CMD_SKILL, "delete"),
-        (CMD_RAG, ""),
-        (CMD_RAG, "status"),
-        (CMD_RAG, "list"),
-        (CMD_RAG, "create"),
-        (CMD_MCP, ""),
-        (CMD_MCP, "list"),
-        (CMD_MCP, "status"),
-        (CMD_AGENTS, ""),
-        (CMD_AGENTS, "list"),
-    }
-)
+_is_immediate_command = is_immediate_command
 
 
-def _is_immediate_command(val: str) -> bool:
-    parts = val.split()
-    if not parts:
-        return False
-    cmd = parts[0].lower()
-    sub = parts[1].lower() if len(parts) > 1 else ""
-    return (cmd, "*") in IMMEDIATE_COMMANDS or (cmd, sub) in IMMEDIATE_COMMANDS
+def _split_command_line(cmd_line: str) -> list[str]:
+    is_posix = os.name != "nt"
+    try:
+        parts = shlex.split(cmd_line, posix=is_posix)
+    except ValueError:
+        return cmd_line.split()
+    if is_posix:
+        return parts
+    return [p[1:-1] if len(p) >= _MIN_QUOTED_LEN and p[0] == p[-1] and p[0] in ("'", '"') else p for p in parts]
 
 
-def _mount_history_messages(scroll: ScrollableContainer, messages: list[Any]) -> None:
+def _make_command_console(app: OllamaAgentApp, scroll: ScrollableContainer) -> tuple[Console, io.StringIO]:
+    buf = io.StringIO()
+    scroll_w = scroll.size.width if scroll.size.width > _MIN_SCROLL_WIDTH else app.size.width
+    color_system = cast(
+        Literal["auto", "standard", "256", "truecolor", "windows"] | None,
+        app.repl.console.color_system,
+    )
+    console = Console(
+        file=buf,
+        width=max(40, scroll_w - 6),
+        force_terminal=True,
+        color_system=color_system,
+    )
+    return console, buf
+
+
+def _mount_history_messages(scroll: ScrollableContainer, messages: Sequence[Any]) -> None:
     for msg in messages:
         if is_pinned_skill_message(msg):
             continue
@@ -115,19 +103,19 @@ def _mount_history_messages(scroll: ScrollableContainer, messages: list[Any]) ->
             scroll.mount(AgentResponse(initial_text=content))
 
 
-async def _resume_slash_session(app: Any, args: list[str], scroll: ScrollableContainer) -> None:
+async def _resume_slash_session(app: OllamaAgentApp, args: list[str], scroll: ScrollableContainer) -> None:
     if len(args) < _MIN_SESSION_RESUME_ARGS:
-        usage_msg = _("Usage: /session resume <session_id>")
+        usage_msg = escape(_("Usage: /session resume <session_id>"))
         app.show_system_notice(f"[bold {ACCENT_CORAL}]✕ {usage_msg}[/bold {ACCENT_CORAL}]")
         return
+    cmd_console, buf = _make_command_console(app, scroll)
     try:
-        with app.repl.console.capture() as capture:
-            resolved = resume_session(app.repl.console, args[1])
+        resolved = resume_session(cmd_console, args[1])
     except HistoryError as exc:
         app.show_system_notice(f"[red]{escape(str(exc))}[/red]")
         return
     if not resolved:
-        app.show_system_notice(Text.from_ansi(capture.get().strip()))
+        app.show_system_notice(Text.from_ansi(buf.getvalue().strip()))
         return
 
     app.repl.runtime.thread_id = resolved
@@ -139,25 +127,25 @@ async def _resume_slash_session(app: Any, args: list[str], scroll: ScrollableCon
     resumed_label = escape(f"{resolved[:8]} ({resolved})")
     notice = _("Resumed session: {session_id}", session_id=resumed_label)
     app.show_system_notice(f"[bold {ACCENT_SKY}]✓ {notice}[/bold {ACCENT_SKY}]")
-    app.query_one(AgentHeader).update_header()
+    app.refresh_header()
     pending = await app.repl.runtime.get_pending_interrupts(resolved)
     if pending:
         agent_msg = AgentResponse()
         await scroll.mount(agent_msg)
         app.show_approval_panel({"type": "interrupt", "interrupts": pending}, scroll, agent_msg)
     app.sync_welcome(show=not scroll.children)
-    app._deferred_scroll()
+    app.deferred_scroll()
 
 
-async def _export_slash_session(app: Any, args: list[str]) -> None:
+async def _export_slash_session(app: OllamaAgentApp, args: list[str], scroll: ScrollableContainer) -> None:
+    cmd_console, buf = _make_command_console(app, scroll)
     try:
-        with app.repl.console.capture() as capture:
-            out_file = await export_session(
-                app.repl.console,
-                app.repl.runtime,
-                app.repl.runtime.thread_id,
-                output_path=args[1] if len(args) > 1 else None,
-            )
+        out_file = await export_session(
+            cmd_console,
+            app.repl.runtime,
+            app.repl.runtime.thread_id,
+            output_path=args[1] if len(args) > 1 else None,
+        )
     except HistoryError as exc:
         app.show_system_notice(f"[red]{escape(str(exc))}[/red]")
         return
@@ -165,17 +153,17 @@ async def _export_slash_session(app: Any, args: list[str]) -> None:
         export_msg = _("Session exported to: {path}", path=escape(str(out_file)))
         app.show_system_notice(f"[bold {ACCENT_SKY}]✓ {export_msg}[/bold {ACCENT_SKY}]")
     else:
-        app.show_system_notice(Text.from_ansi(capture.get().strip()))
+        app.show_system_notice(Text.from_ansi(buf.getvalue().strip()))
 
 
-async def _handle_slash_session(app: Any, cmd: str, args: list[str], scroll: ScrollableContainer) -> bool:
+async def _handle_slash_session(app: OllamaAgentApp, cmd: str, args: list[str], scroll: ScrollableContainer) -> bool:
     if cmd in (CMD_CLEAR, CMD_NEW) or (cmd == CMD_SESSION and args and args[0] == "new"):
-        app.repl._handle_new_session()
+        app.repl.start_new_session()
         await scroll.remove_children()
         app.sync_welcome(show=True)
         notice = _("New session started: {session_id}", session_id=escape(app.repl.runtime.thread_id[:8]))
         app.show_system_notice(f"[bold {ACCENT_SKY}]✓ {notice}[/bold {ACCENT_SKY}]")
-        app.query_one(AgentHeader).update_header()
+        app.refresh_header()
         return True
 
     if cmd != CMD_SESSION or not args:
@@ -186,80 +174,74 @@ async def _handle_slash_session(app: Any, cmd: str, args: list[str], scroll: Scr
         return True
 
     if args[0] == "export":
-        await _export_slash_session(app, args)
+        await _export_slash_session(app, args, scroll)
         return True
 
     return False
 
 
-async def _run_creator_skill(
-    app: Any,
+async def _run_creator_prompt(
+    app: OllamaAgentApp,
     cmd_line: str,
-    sub_args: list[str],
+    prompt_text: str,
     scroll: ScrollableContainer,
     *,
     skill_name: str,
-    cmd_prefix: str,
-    with_args_instructions: str,
-    without_args_instructions: str,
 ) -> None:
-    info = " ".join(sub_args)
-    if info:
-        prompt_text = f"[System Instruction: The user executed '{cmd_prefix} {info}'. {with_args_instructions}]"
-    else:
-        prompt_text = f"[System Instruction: The user executed '{cmd_prefix}'. {without_args_instructions}]"
     scroll, agent_msg = app.mount_turn_widgets(cmd_line, scroll)
-    await app._run_stream(prompt_text, scroll, agent_msg, pinned_skills=(skill_name,))
-
-
-async def _handle_task_create(app: Any, cmd_line: str, sub_args: list[str], scroll: ScrollableContainer) -> None:
-    await _run_creator_skill(
-        app,
-        cmd_line,
-        sub_args,
+    await app.run_stream(
+        prompt_text,
         scroll,
-        skill_name="task-creator",
-        cmd_prefix="/task create",
-        with_args_instructions=(
-            "Use your 'task-creator' instructions to guide the user or draft the task, "
-            "generate a clear and self-contained YAML task file, and save it in /tasks/<task_id>.yaml."
-        ),
-        without_args_instructions=(
-            "Use your 'task-creator' instructions to ask what repeatable workflow or prompt "
-            "they want to save as a task, and guide them through creating it in /tasks/<task_id>.yaml."
-        ),
+        agent_msg,
+        pinned_skills=(skill_name,),
+        manage_generation_slot=False,
     )
 
 
-def _parse_task_run_args(sub_args: list[str]) -> tuple[list[str], bool]:
+def _parse_task_run_args(sub_args: list[str]) -> tuple[str | None, list[str], bool]:
     positional: list[str] = []
+    var_args: list[str] = []
     yolo_requested = False
     idx = 0
     while idx < len(sub_args):
         arg = sub_args[idx]
         if arg in ("-y", "--yolo"):
             yolo_requested = True
-        elif arg == "--var" and idx + 1 < len(sub_args):
-            positional.append(sub_args[idx + 1])
+        elif arg == "--var":
+            if idx + 1 >= len(sub_args):
+                raise TaskError(_("Usage: /task run <id> [-y]"))
+            var_args.append(sub_args[idx + 1])
             idx += 1
         elif arg.startswith("--var="):
-            positional.append(arg.split("=", 1)[1])
-        elif not arg.startswith("-"):
+            var_args.append(arg.split("=", 1)[1])
+        elif arg.startswith("-"):
+            raise TaskError(_("Unknown option '{flag}'. Usage: /task run <id> [-y]", flag=arg))
+        else:
             positional.append(arg)
         idx += 1
-    return positional, yolo_requested
-
-
-async def _handle_task_run(app: Any, cmd_line: str, sub_args: list[str], scroll: ScrollableContainer) -> None:
-    positional, yolo_requested = _parse_task_run_args(sub_args)
     if not positional:
-        app.show_system_notice(f"[bold {ACCENT_CORAL}]✕ {_('Usage: /task run <id> [-y]')}[/bold {ACCENT_CORAL}]")
+        return None, var_args, yolo_requested
+    return positional[0], [*var_args, *positional[1:]], yolo_requested
+
+
+async def _handle_task_run(
+    app: OllamaAgentApp,
+    cmd_line: str,
+    sub_args: list[str],
+    scroll: ScrollableContainer,
+) -> None:
+    try:
+        target_id, var_args, yolo_requested = _parse_task_run_args(sub_args)
+    except TaskError as exc:
+        app.show_system_notice(f"[bold {ACCENT_CORAL}]✕ {escape(str(exc))}[/bold {ACCENT_CORAL}]")
         return
-    target_id = positional[0]
-    var_args = positional[1:]
+    if target_id is None:
+        usage = escape(_("Usage: /task run <id> [-y]"))
+        app.show_system_notice(f"[bold {ACCENT_CORAL}]✕ {usage}[/bold {ACCENT_CORAL}]")
+        return
     try:
         variables = parse_var_assignments(var_args)
-        _tid, t, rendered_prompt = prepare_task_run(app.repl._task_ctx, target_id, variables)
+        _tid, t, rendered_prompt = prepare_task_run(app.repl.task_ctx, target_id, variables)
     except TaskError as exc:
         app.show_system_notice(f"[red]{escape(str(exc))}[/red]")
         return
@@ -276,25 +258,31 @@ async def _handle_task_run(app: Any, cmd_line: str, sub_args: list[str], scroll:
         await app.repl.runtime.reload()
         app.update_mode_ui()
 
-    app._post_stream_cleanup = _restore_task_settings
+    app.set_post_stream_cleanup(_restore_task_settings)
     try:
         if yolo_requested:
             app.repl.runtime.yolo_mode = True
         await app.repl.runtime.reload()
         app.update_mode_ui()
-        await app._run_stream(rendered_prompt, scroll, agent_msg)
+        await app.run_stream(rendered_prompt, scroll, agent_msg, manage_generation_slot=False)
     finally:
-        if not app._is_approval_pending:
-            await app._run_post_stream_cleanup()
+        if not app.is_approval_pending:
+            await app.run_post_stream_cleanup()
 
 
-async def _handle_slash_task(app: Any, cmd_line: str, args: list[str], scroll: ScrollableContainer) -> bool:
+async def _handle_slash_task(app: OllamaAgentApp, cmd_line: str, args: list[str], scroll: ScrollableContainer) -> bool:
     cmd = cmd_line.split(maxsplit=1)[0].lower()
     if cmd != CMD_TASK or not args:
         return False
 
     if args[0] == "create":
-        await _handle_task_create(app, cmd_line, args[1:], scroll)
+        await _run_creator_prompt(
+            app,
+            cmd_line,
+            build_task_creator_prompt(args[1:]),
+            scroll,
+            skill_name="task-creator",
+        )
         return True
 
     if args[0] == "run":
@@ -304,83 +292,76 @@ async def _handle_slash_task(app: Any, cmd_line: str, args: list[str], scroll: S
     return False
 
 
-async def _handle_slash_skill(app: Any, cmd_line: str, args: list[str], scroll: ScrollableContainer) -> bool:
+async def _handle_slash_skill(app: OllamaAgentApp, cmd_line: str, args: list[str], scroll: ScrollableContainer) -> bool:
     cmd = cmd_line.split(maxsplit=1)[0].lower()
     if cmd != CMD_SKILL or not args or args[0] != "create":
         return False
 
-    await _run_creator_skill(
+    await _run_creator_prompt(
         app,
         cmd_line,
-        args[1:],
+        build_skill_creator_prompt(args[1:]),
         scroll,
         skill_name="skill-creator",
-        cmd_prefix="/skill create",
-        with_args_instructions=(
-            "Use your 'skill-creator' instructions to guide the user, gather requirements, "
-            "evaluate whether helper scripts in scripts/ are needed, write the SKILL.md and any scripts "
-            "to /skills/<skill-name>/, and confirm when created."
-        ),
-        without_args_instructions=(
-            "Use your 'skill-creator' instructions to ask what capability or workflow they want to teach "
-            "the agent, evaluate whether helper scripts are needed, and guide them step-by-step through "
-            "creating the skill in /skills/<skill-name>/."
-        ),
     )
     return True
 
 
+async def _handle_tui_only_command(app: OllamaAgentApp, cmd_line: str, cmd: str, args: list[str]) -> bool:
+    if cmd == CMD_YOLO:
+        app.show_system_output(Text.from_markup(app.repl.apply_yolo(args)), title=cmd_line)
+        app.update_mode_ui()
+        return True
+    if cmd == CMD_STEALTH:
+        app.show_system_output(Text.from_markup(await app.repl.apply_stealth(args)), title=cmd_line)
+        app.update_mode_ui()
+        return True
+    if cmd == CMD_QUEUE:
+        app.show_system_output(Text.from_markup(app.repl.apply_queue(args)), title=cmd_line)
+        app.update_queue_ui()
+        return True
+    return False
+
+
 async def _execute_repl_command(
-    app: Any,
+    app: OllamaAgentApp,
     cmd_line: str,
     cmd: str,
     args: list[str],
     scroll: ScrollableContainer,
 ) -> None:
-    commands = app.repl._get_commands()
+    cmd_console, buf = _make_command_console(app, scroll)
+    commands = app.repl.get_commands(console=cmd_console)
     if cmd not in commands:
         notice = escape(_("Unknown command: {cmd}", cmd=cmd))
         app.show_system_notice(f"[bold {ACCENT_CORAL}]✕ {notice}[/bold {ACCENT_CORAL}]")
         return
 
-    handler = commands[cmd]
-    console = app.repl.console
-    prev_width, prev_height = console.width, console.height
-    scroll_w = scroll.size.width if scroll.size.width > _MIN_SCROLL_WIDTH else app.size.width
-    console.width = max(40, scroll_w - 6)
-    try:
-        with console.capture() as capture:
-            await safe_call(handler, args, console=console)
-    finally:
-        console.width, console.height = prev_width, prev_height
-    output = capture.get()
+    result = await safe_call(commands[cmd], args, console=cmd_console)
+    output = buf.getvalue()
     if output:
         app.show_system_output(Text.from_ansi(output), title=cmd_line)
 
-    if cmd in (CMD_YOLO, CMD_STEALTH):
-        app.update_mode_ui()
-    elif cmd == CMD_QUEUE:
-        app._update_queue_ui()
-    elif cmd in (CMD_MODEL, CMD_EFFORT, CMD_CONTEXT, CMD_RAG):
-        app.query_one(AgentHeader).update_header()
+    if cmd in (CMD_MODEL, CMD_EFFORT, CMD_CONTEXT, CMD_RAG):
+        app.refresh_header()
         app.refresh_welcome()
     elif (
         cmd == CMD_SESSION
         and len(args) > 1
         and args[0] == "delete"
-        and is_current(args[1].strip(), app.repl.runtime.thread_id)
-        and "✓" in output
+        and isinstance(result, str)
+        and result == app.repl.runtime.thread_id
     ):
-        if app._is_approval_pending:
-            app.query_one(ApprovalPanel).dismiss()
-        app.repl._handle_new_session()
+        if app.is_approval_pending:
+            app.dismiss_approval()
+        app.repl.start_new_session()
         await scroll.remove_children()
         app.sync_welcome(show=True)
-        app.query_one(AgentHeader).update_header()
+        app.refresh_header()
 
 
 async def _dispatch_slash_command(
-    app: Any,
+    app: OllamaAgentApp,
     cmd_line: str,
     cmd: str,
     args: list[str],
@@ -388,6 +369,9 @@ async def _dispatch_slash_command(
 ) -> None:
     if cmd in (CMD_EXIT, CMD_QUIT):
         app.exit()
+        return
+
+    if await _handle_tui_only_command(app, cmd_line, cmd, args):
         return
 
     if await _handle_slash_session(app, cmd, args, scroll):
@@ -402,26 +386,24 @@ async def _dispatch_slash_command(
     await _execute_repl_command(app, cmd_line, cmd, args, scroll)
 
 
-async def run_slash_command(app: Any, cmd_line: str) -> None:
+async def run_slash_command(app: OllamaAgentApp, cmd_line: str) -> None:
     """Execute a user-typed slash command in the TUI.
 
     Never propagates: a slash command that fails must surface the error in the UI,
     not terminate the app via Textual's default ``exit_on_error`` worker behaviour.
     """
-    is_immediate = _is_immediate_command(cmd_line)
+    is_immediate = is_immediate_command(cmd_line)
     if not is_immediate:
-        app._is_generating = True
-        app.query_one(AgentFooter).set_generating(True)
+        app.set_generating_state(active=True)
+    app.reset_cancel_notice()
     try:
-        try:
-            parts = shlex.split(cmd_line)
-        except ValueError:
-            parts = cmd_line.split()
+        parts = _split_command_line(cmd_line)
         cmd = parts[0].lower()
         args = parts[1:]
         scroll = app.query_one(_CHAT_SCROLL_ID, ScrollableContainer)
         await _dispatch_slash_command(app, cmd_line, cmd, args, scroll)
     except asyncio.CancelledError:
+        app.notify_execution_interrupted()
         raise
     # A slash command must never kill the app.
     except Exception as exc:  # noqa: BLE001
@@ -431,7 +413,6 @@ async def run_slash_command(app: Any, cmd_line: str) -> None:
     finally:
         # Only non-immediate commands claim the generation slot via _start_slash.
         if not is_immediate:
-            app._is_generating = False
-            app.query_one(AgentFooter).set_generating(False)
-            if not app._is_approval_pending:
-                app._process_next_in_queue()
+            app.set_generating_state(active=False)
+            if not app.is_approval_pending:
+                app.process_next_in_queue()

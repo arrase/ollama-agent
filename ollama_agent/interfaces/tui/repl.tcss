@@ -3,22 +3,27 @@ $bg-canvas: #0d1117;
 $bg-surface: #161b22;
 $bg-user-turn: #131c28;
 $bg-inline-code: #1f2937;
+$bg-blockquote: #131922;
 $bg-highlight: #1f3a5f;
+$bg-option-hover: rgba(56, 189, 248, 0.12);
 $border-subtle: #21262d;
-$border-rail: #30363d;
 $border-default: #30363d;
 $border-approval: #d29922;
 $fg-primary: #e6edf3;
 $fg-strong: #f0f6fc;
+$fg-heading-minor: #c9d1d9;
+$fg-blockquote: #9ca3af;
 $fg-secondary: #8b949e;
 $fg-muted: #6e7681;
 $accent-sky: #38bdf8;
 $accent-emerald: #34d399;
 $accent-violet: #a78bfa;
+$accent-violet-hover: #c4b5fd;
 $accent-amber: #fbbf24;
 $accent-coral: #f87171;
 $accent-stealth: #c084fc;
 $accent-code: #79c0ff;
+$scrollbar-hover: #58a6ff;
 
 /* ── Base ──────────────────────────────────────────────────────────────── */
 Screen {
@@ -58,7 +63,7 @@ WelcomeBanner {
     scrollbar-size: 1 1;
     scrollbar-color: $border-default;
     scrollbar-color-active: $accent-sky;
-    scrollbar-color-hover: #58a6ff;
+    scrollbar-color-hover: $scrollbar-hover;
 }
 
 /* ── Autocomplete Popup ────────────────────────────────────────────────── */
@@ -82,11 +87,11 @@ WelcomeBanner {
 }
 
 #autocomplete-list > .option-list--option-hover {
-    background: rgba(56, 189, 248, 0.12);
+    background: $bg-option-hover;
 }
 
 /* ── Prompt Queue Widget ───────────────────────────────────────────────── */
-PromptQueueWidget, #prompt-queue {
+PromptQueueWidget {
     display: none;
     height: auto;
     background: $bg-surface;
@@ -97,9 +102,10 @@ PromptQueueWidget, #prompt-queue {
 }
 
 /* ── System Output Widget ──────────────────────────────────────────────── */
-SystemOutputWidget, #system-output {
+SystemOutputWidget {
     display: none;
     height: auto;
+    max-height: 45%;
     background: $bg-surface;
     border: round $border-default;
     margin: 0 2 1 2;
@@ -109,7 +115,7 @@ SystemOutputWidget, #system-output {
     scrollbar-size: 1 1;
     scrollbar-color: $border-default;
     scrollbar-color-active: $accent-sky;
-    scrollbar-color-hover: #58a6ff;
+    scrollbar-color-hover: $scrollbar-hover;
 }
 
 /* ── Input Container & ReplInput ───────────────────────────────────────── */
@@ -160,7 +166,6 @@ ReplInput {
     border: none !important;
     color: $fg-primary !important;
     width: 1fr;
-    height: auto;
     min-height: 1;
     max-height: 8;
     padding: 0 !important;
@@ -200,7 +205,7 @@ AgentFooter {
     height: 1;
     content-align: center middle;
     text-align: center;
-    padding: 0 2;
+    padding: 0 1;
     margin: 0;
 }
 
@@ -259,8 +264,6 @@ AgentResponse {
 }
 
 .agent-content {
-    color: $fg-primary;
-    padding: 0 0 0 2;
     margin: 0;
 }
 
@@ -272,7 +275,7 @@ AgentResponse {
 .activity-step {
     margin: 0;
     padding: 0 0 0 1;
-    border-left: solid $border-rail;
+    border-left: solid $border-default;
     height: auto;
     background: transparent !important;
 }
@@ -280,7 +283,7 @@ AgentResponse {
 Collapsible.thinking-step {
     background: transparent !important;
     border: none !important;
-    border-left: solid $border-rail !important;
+    border-left: solid $border-default !important;
     margin: 0;
     padding: 0 0 0 1;
 }
@@ -307,7 +310,7 @@ Collapsible.thinking-active CollapsibleTitle {
 Collapsible.thinking-step CollapsibleTitle:hover,
 Collapsible.thinking-step CollapsibleTitle:focus {
     background: transparent !important;
-    color: #c4b5fd !important;
+    color: $accent-violet-hover !important;
 }
 
 .thinking-body {
@@ -336,7 +339,7 @@ ApprovalOutcomeMessage {
 }
 
 /* ── Docked Approval Panel ─────────────────────────────────────────────── */
-ApprovalPanel, #approval-panel {
+ApprovalPanel {
     display: none;
     height: auto;
     max-height: 50%;
@@ -349,10 +352,10 @@ ApprovalPanel, #approval-panel {
     scrollbar-size: 1 1;
     scrollbar-color: $border-default;
     scrollbar-color-active: $accent-sky;
-    scrollbar-color-hover: #58a6ff;
+    scrollbar-color-hover: $scrollbar-hover;
 }
 
-ApprovalPanel.question-mode, #approval-panel.question-mode {
+ApprovalPanel.question-mode {
     border: round $accent-sky;
 }
 
@@ -379,13 +382,11 @@ ApprovalPanel.question-mode .approval-title {
     scrollbar-size: 1 1;
     scrollbar-color: $border-default;
     scrollbar-color-active: $accent-sky;
-    scrollbar-color-hover: #58a6ff;
+    scrollbar-color-hover: $scrollbar-hover;
 }
 
 #approval-details {
     height: auto;
-    color: $fg-primary;
-    background: transparent;
     padding: 0;
 }
 
@@ -412,7 +413,7 @@ ApprovalPanel.question-mode .approval-title {
 }
 
 #approval-options > .option-list--option-hover {
-    background: rgba(56, 189, 248, 0.12);
+    background: $bg-option-hover;
 }
 
 .approval-input {
@@ -474,8 +475,6 @@ ApprovalPanel.question-mode .approval-title {
 /* ── Markdown Elements ─────────────────────────────────────────────────── */
 Markdown {
     background: transparent;
-    color: $fg-primary;
-    padding: 0 0 0 2;
     margin: 0;
 }
 
@@ -498,9 +497,9 @@ MarkdownFence > Label {
 }
 
 MarkdownBlockQuote {
-    background: #131922;
+    background: $bg-blockquote;
     border-left: heavy $accent-sky;
-    color: #9ca3af;
+    color: $fg-blockquote;
     margin: 1 0;
     padding: 0 2;
 }
@@ -528,7 +527,7 @@ MarkdownH3 {
 MarkdownH4,
 MarkdownH5,
 MarkdownH6 {
-    color: #c9d1d9;
+    color: $fg-heading-minor;
     text-style: bold;
     margin: 1 0 0 0;
 }

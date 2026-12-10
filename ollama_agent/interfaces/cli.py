@@ -4,22 +4,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import inspect
+import contextlib
 import sys
 
 from rich.console import Console
 from rich.markup import escape
 
 from ..agent import AgentRuntime
-from ..agent.builtin_tools import set_rag_manager
 from ..core import DEFAULT_REASONING_EFFORT, ModelContextWindowError, parse_context_window_input
 from ..i18n import SUPPORTED_LOCALES, _
-from ..rag import RAGContext, RAGError, RAGManager, load_rag_database
+from ..rag import open_rag_session
 from ..settings import Settings
-from ..skills import SkillManager, SkillsContext
 from ..streaming import run_non_interactive
-from ..tasks.commands import TasksContext
-from .commands.dispatch import DOMAIN_ERRORS, build_cli_handlers
+from .commands.dispatch import DOMAIN_ERRORS, dispatch_cli_subcommand
 
 
 def _positive_seconds(value: str) -> int:
@@ -41,19 +38,54 @@ def _context_window(value: str) -> int | str:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
-def _add_common_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("-m", "--model", type=str, help=_("Specify the AI model to use"))
+def _add_session_override_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
+    """Register session override flags shared between the root parser and ``task run``."""
+    str_default: object = argparse.SUPPRESS if suppress_defaults else None
+    bool_default: object = argparse.SUPPRESS if suppress_defaults else False
     parser.add_argument(
-        "-p",
-        "--prompt",
+        "-m",
+        "--model",
         type=str,
-        help=_("Non-interactive mode, provide a prompt directly from the command line"),
+        default=str_default,
+        help=_("Specify the AI model to use"),
     )
     parser.add_argument(
         "-e",
         "--effort",
         type=str,
+        default=str_default,
         help=_("Set reasoning effort level supported by the model, or 'default'"),
+    )
+    parser.add_argument(
+        "--rag",
+        type=str,
+        default=str_default,
+        metavar="DATABASE",
+        help=_("Load a RAG database for the session"),
+    )
+    parser.add_argument(
+        "-y",
+        "--yolo",
+        action="store_true",
+        default=bool_default,
+        help=_("Enable YOLO mode (bypasses all tool execution confirmation prompts)"),
+    )
+    parser.add_argument(
+        "-s",
+        "--stealth",
+        action="store_true",
+        default=bool_default,
+        help=_("Enable stealth mode (do not save conversation to SQLite history)"),
+    )
+
+
+def _add_common_args(parser: argparse.ArgumentParser) -> None:
+    _add_session_override_args(parser)
+    parser.add_argument(
+        "-p",
+        "--prompt",
+        type=str,
+        help=_("Non-interactive mode, provide a prompt directly from the command line"),
     )
     parser.add_argument(
         "-c",
@@ -68,12 +100,6 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         type=_positive_seconds,
         metavar="SECONDS",
         help=_("Set tool-call timeout in seconds (includes shell middleware and built-in tools)"),
-    )
-    parser.add_argument(
-        "--rag",
-        type=str,
-        metavar="DATABASE",
-        help=_("Load a RAG database for the session"),
     )
     parser.add_argument(
         "--allow-traversal",
@@ -100,18 +126,6 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         "--config-reset",
         choices=["all", "system-prompt", "config-file"],
         help=_("Reset configuration or system prompt to defaults"),
-    )
-    parser.add_argument(
-        "-y",
-        "--yolo",
-        action="store_true",
-        help=_("Enable YOLO mode (bypasses all tool execution confirmation prompts)"),
-    )
-    parser.add_argument(
-        "-s",
-        "--stealth",
-        action="store_true",
-        help=_("Enable stealth mode (do not save conversation to SQLite history)"),
     )
 
 
@@ -166,41 +180,7 @@ def _add_task_subcommands(subparsers: argparse._SubParsersAction[argparse.Argume
         default=[],
         help=_("Variable assignment in key=value format"),
     )
-    task_run.add_argument(
-        "-y",
-        "--yolo",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help=_("Enable YOLO mode (bypasses all tool execution confirmation prompts)"),
-    )
-    task_run.add_argument(
-        "-s",
-        "--stealth",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help=_("Enable stealth mode (do not save conversation to SQLite history)"),
-    )
-    task_run.add_argument(
-        "--rag",
-        type=str,
-        default=argparse.SUPPRESS,
-        metavar="DATABASE",
-        help=_("Load a RAG database for the session"),
-    )
-    task_run.add_argument(
-        "-m",
-        "--model",
-        type=str,
-        default=argparse.SUPPRESS,
-        help=_("Specify the AI model to use"),
-    )
-    task_run.add_argument(
-        "-e",
-        "--effort",
-        type=str,
-        default=argparse.SUPPRESS,
-        help=_("Set reasoning effort level supported by the model, or 'default'"),
-    )
+    _add_session_override_args(task_run, suppress_defaults=True)
 
     task_delete = task_sub.add_parser("delete", help=_("Delete a saved task"))
     task_delete.add_argument("task_id", type=str, help=_("Task ID or prefix to delete"))
@@ -329,72 +309,42 @@ def create_argument_parser() -> argparse.ArgumentParser:
 def handle_subcommand(args: argparse.Namespace, settings: Settings) -> None:
     """Execute a CLI subcommand."""
     console = Console()
-    ctx = TasksContext(console=console, settings=settings)
-    skills_ctx = SkillsContext(console=console, skill_manager=SkillManager())
-    rag_ctx = RAGContext(console=console, rag_manager=RAGManager(settings.rag)) if args.command == "rag" else None
-
-    handlers = build_cli_handlers(
-        args,
-        task_ctx=ctx,
-        rag_ctx=rag_ctx,
-        skills_ctx=skills_ctx,
-        settings=settings,
-    )
-    handler = handlers[(args.command, args.subcommand)]
-
-    async def _run() -> object:
-        try:
-            res = handler()
-            return await res if inspect.iscoroutine(res) else res
-        finally:
-            if rag_ctx is not None:
-                await rag_ctx.rag_manager.aclose()
-
     try:
-        result = asyncio.run(_run())
+        result = asyncio.run(dispatch_cli_subcommand(args, console, settings))
     except DOMAIN_ERRORS as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise SystemExit(1) from exc
 
-    # Handlers that report a failure return a falsy value instead of raising, so the
-    # exit status must reflect it (otherwise `session delete bogus` exits 0).
+    # Handlers that report a failure return False instead of raising, so the
+    # exit status must reflect it (otherwise `session delete/export bogus` exits 0).
     if result is False:
         raise SystemExit(1)
 
 
-def run_prompt_session(args: argparse.Namespace, settings: Settings) -> None:
+def run_prompt_session(
+    args: argparse.Namespace,
+    settings: Settings,
+    *,
+    persisted_settings: Settings | None = None,
+) -> None:
     """Execute non-interactive prompt session."""
     runtime = AgentRuntime(
         settings=settings,
+        persisted_settings=persisted_settings,
         yolo_mode=args.yolo,
         stealth_mode=args.stealth,
         interactive=sys.stdin.isatty(),
     )
-    completed = True
 
-    async def _run() -> None:
-        nonlocal completed
-        rag_manager: RAGManager | None = None
-        try:
-            async with runtime:
-                if args.rag:
-                    rag_manager = RAGManager(settings.rag)
-                    rag_ctx = RAGContext(rag_manager=rag_manager)
-                    set_rag_manager(rag_manager)
-                    try:
-                        load_rag_database(rag_ctx, args.rag)
-                    except RAGError as exc:
-                        rag_ctx.console.print(f"[red]{escape(str(exc))}[/red]")
-                        raise SystemExit(1) from exc
-                await runtime.reload()
-                completed = await run_non_interactive(runtime, args.prompt)
-        finally:
-            if rag_manager is not None:
-                set_rag_manager(None)
-                await rag_manager.aclose()
+    async def _run() -> bool:
+        async with contextlib.AsyncExitStack() as stack:
+            await stack.enter_async_context(runtime)
+            if args.rag:
+                await stack.enter_async_context(open_rag_session(settings, args.rag))
+            return await run_non_interactive(runtime, args.prompt)
 
     try:
-        asyncio.run(_run())
+        completed = asyncio.run(_run())
     except KeyboardInterrupt:
         raise SystemExit(130) from None
 

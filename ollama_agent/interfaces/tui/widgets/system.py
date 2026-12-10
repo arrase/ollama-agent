@@ -39,7 +39,7 @@ class PromptQueueWidget(Static):
 
         self.display = True
         count = len(queue)
-        header = f"[bold {ACCENT_SKY}]⏳ {_('Queued ({count})', count=count)}[/bold {ACCENT_SKY}]"
+        header = f"[bold {ACCENT_SKY}]⏳ {escape(_('Queued ({count})', count=count))}[/bold {ACCENT_SKY}]"
         lines = [header]
 
         for i, item in enumerate(islice(queue, _MAX_VISIBLE_QUEUED), 1):
@@ -47,7 +47,7 @@ class PromptQueueWidget(Static):
 
         if count > _MAX_VISIBLE_QUEUED:
             remaining = count - _MAX_VISIBLE_QUEUED
-            lines.append(f"  [dim]... +{remaining} {_('more')}[/dim]")
+            lines.append(f"  [dim]... +{remaining} {escape(_('more'))}[/dim]")
 
         self.update("\n".join(lines))
 
@@ -64,12 +64,15 @@ class SystemOutputWidget(Static):
     def show_output(self, content: str | Text, title: str | None = None) -> None:
         self.display = True
         display_title = title or _("System Output")
-        header = f"[bold {ACCENT_SKY}]⚙ {escape(display_title)}[/bold {ACCENT_SKY}]  [dim]({_('esc to dismiss')})[/dim]"
+        header = (
+            f"[bold {ACCENT_SKY}]⚙ {escape(display_title)}[/bold {ACCENT_SKY}]  "
+            f"[dim]({escape(_('esc to dismiss'))})[/dim]"
+        )
         if isinstance(content, Text):
             header_text = Text.from_markup(header + "\n")
             self.update(Text.assemble(header_text, content))
         else:
-            self.update(f"{header}\n{content}")
+            self.update(f"{header}\n{escape(content)}")
 
     def show_notice(self, notice: str | Text) -> None:
         self.display = True

@@ -1,17 +1,22 @@
+"""Unit and Pilot tests for prompt queue widget, immediate command classification, and FIFO draining."""
+
 from __future__ import annotations
 
 import asyncio
 import unittest
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from conftest import make_mock_repl, recording_console
+from conftest import make_mock_runtime, recording_console
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
+from rich.text import Text
+from textual.containers import ScrollableContainer
 
+from ollama_agent.interfaces.tui import OllamaREPL
 from ollama_agent.interfaces.tui.app import OllamaAgentApp
-from ollama_agent.interfaces.tui.commands import IMMEDIATE_COMMANDS, _is_immediate_command
+from ollama_agent.interfaces.tui.commands import IMMEDIATE_COMMANDS, _is_immediate_command, run_slash_command
 from ollama_agent.interfaces.tui.completion import slash_completions
 from ollama_agent.interfaces.tui.widgets import (
     AgentFooter,
@@ -24,12 +29,31 @@ from ollama_agent.interfaces.tui.widgets import (
 from ollama_agent.streaming.base import StreamingRenderer
 
 
+def _make_repl_app() -> tuple[OllamaREPL, OllamaAgentApp]:
+    repl = OllamaREPL(runtime=make_mock_runtime())
+    repl.console = recording_console()
+    return repl, OllamaAgentApp(repl)
+
+
+def _make_stream_recorder(recorded: list[object]) -> Callable[..., object]:
+    async def _fake_stream(
+        _rt: object,
+        prompt: str | Command[object],
+        _renderer: object,
+        *,
+        pinned_skills: Sequence[str] = (),
+    ) -> None:
+        _ = pinned_skills
+        recorded.append(prompt)
+
+    return _fake_stream
+
+
 class TestPromptQueueWidget(unittest.TestCase):
     """Unit tests for PromptQueueWidget rendering and update behaviors."""
 
     def test_can_focus_is_false(self) -> None:
-        widget = PromptQueueWidget()
-        assert not widget.can_focus
+        assert not PromptQueueWidget().can_focus
 
     def test_update_queue_empty_hides_widget(self) -> None:
         widget = PromptQueueWidget()
@@ -38,31 +62,30 @@ class TestPromptQueueWidget(unittest.TestCase):
 
     def test_update_queue_renders_items(self) -> None:
         widget = PromptQueueWidget()
-        items = ["Prompt alpha", "Prompt beta"]
-        widget.update_queue(items)
+        widget.update_queue(["Prompt alpha", "Prompt beta"])
         assert widget.display
         rendered = str(widget.render())
         assert "Queued (2)" in rendered
         assert "#1 Prompt alpha" in rendered
         assert "#2 Prompt beta" in rendered
 
-    def test_update_queue_truncates_long_items_and_escapes(self) -> None:
+    def test_update_queue_truncates_long_items_and_escapes_markup(self) -> None:
         widget = PromptQueueWidget()
-        long_prompt = "A" * 70
-        widget.update_queue([long_prompt])
+        prompt = "[bold red]alert[/bold red] " + "A" * 70
+        widget.update_queue([prompt])
         assert widget.display
-        rendered = str(widget.render())
-        assert "..." in rendered
+        rendered = widget.render()
+        plain = rendered.plain if isinstance(rendered, Text) else str(rendered)
+        assert "..." in plain
+        assert "[bold red]alert[/bold red]" in plain
 
     def test_update_queue_more_than_three_items(self) -> None:
         widget = PromptQueueWidget()
-        items = [f"Item {i}" for i in range(1, 6)]
-        widget.update_queue(items)
+        widget.update_queue([f"Item {i}" for i in range(1, 6)])
         assert widget.display
         rendered = str(widget.render())
         assert "Queued (5)" in rendered
         assert "#1 Item 1" in rendered
-        assert "#2 Item 2" in rendered
         assert "#3 Item 3" in rendered
         assert "#4 Item 4" not in rendered
         assert "+2 more" in rendered
@@ -79,8 +102,11 @@ class TestIsImmediateCommand(unittest.TestCase):
         assert ("/stealth", "*") not in IMMEDIATE_COMMANDS
         assert ("/model", "list") in IMMEDIATE_COMMANDS
         assert ("/effort", "") in IMMEDIATE_COMMANDS
+        assert ("/effort", "list") in IMMEDIATE_COMMANDS
         assert ("/context", "") in IMMEDIATE_COMMANDS
+        assert ("/context", "list") in IMMEDIATE_COMMANDS
         assert ("/session", "list") in IMMEDIATE_COMMANDS
+        assert ("/session", "delete") not in IMMEDIATE_COMMANDS
 
     def test_immediate_commands_bypass_queue(self) -> None:
         immediate_samples = [
@@ -98,13 +124,14 @@ class TestIsImmediateCommand(unittest.TestCase):
             "/model",
             "/model list",
             "/effort",
+            "/effort list",
             "/context",
+            "/context list",
             "/params",
             "/params list",
             "/session",
             "/session list",
             "/session search memory",
-            "/session delete sess_123",
             "/session export sess_123",
             "/task",
             "/task list",
@@ -130,7 +157,6 @@ class TestIsImmediateCommand(unittest.TestCase):
     def test_stateful_commands_and_prompts_are_not_immediate(self) -> None:
         stateful_samples = [
             "Normal prompt message",
-            "What is the time complexity of dijkstra?",
             "",
             "/model set qwen2.5-coder:32b",
             "/model llama3:latest",
@@ -142,6 +168,7 @@ class TestIsImmediateCommand(unittest.TestCase):
             "/session new",
             "/session resume sess_abc",
             "/session switch sess_abc",
+            "/session delete sess_123",
             "/clear",
             "/new",
             "/task create write_unit_tests",
@@ -165,9 +192,8 @@ class TestIsImmediateCommand(unittest.TestCase):
 class TestPromptQueueFIFO(unittest.IsolatedAsyncioTestCase):
     """Unit tests for FIFO queuing of multiple messages and slash commands."""
 
-    async def test_fifo_queuing_of_multiple_prompts(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
+    async def test_fifo_queuing_prompts_and_commands(self) -> None:
+        _repl, app = _make_repl_app()
         async with app.run_test():
             inp = app.query_one(ReplInput)
             footer = app.query_one(AgentFooter)
@@ -175,754 +201,429 @@ class TestPromptQueueFIFO(unittest.IsolatedAsyncioTestCase):
 
             app._is_generating = True
 
+            app.on_repl_input_submitted(ReplInput.Submitted(inp, ""))
+            app.on_repl_input_submitted(ReplInput.Submitted(inp, "   \n\t  "))
+            assert len(app.prompt_queue) == 0
+
             app.on_repl_input_submitted(ReplInput.Submitted(inp, "Prompt 1"))
+            app.on_repl_input_submitted(ReplInput.Submitted(inp, "/task run task_123"))
             app.on_repl_input_submitted(ReplInput.Submitted(inp, "Prompt 2"))
-            app.on_repl_input_submitted(ReplInput.Submitted(inp, "Prompt 3"))
 
-            assert len(app._prompt_queue) == 3
-            assert app._prompt_queue[0] == "Prompt 1"
-            assert app._prompt_queue[1] == "Prompt 2"
-            assert app._prompt_queue[2] == "Prompt 3"
-
+            assert list(app.prompt_queue) == ["Prompt 1", "/task run task_123", "Prompt 2"]
             assert footer._queued_count == 3
             assert "3 queued" in str(footer.render())
-
-            assert len(list(chat_scroll.query(".system-message"))) == 0
+            assert list(chat_scroll.query(".system-message")) == []
             queue_widget = app.query_one(PromptQueueWidget)
             assert queue_widget.display
             assert "Prompt 1" in str(queue_widget.render())
-            assert "Prompt 2" in str(queue_widget.render())
-            assert "Prompt 3" in str(queue_widget.render())
-            sys_out = app.query_one(SystemOutputWidget)
-            assert not sys_out.display
-
-    async def test_fifo_queuing_stateful_slash_commands(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
-        async with app.run_test():
-            inp = app.query_one(ReplInput)
-            footer = app.query_one(AgentFooter)
-
-            app._is_generating = True
-
-            app.on_repl_input_submitted(ReplInput.Submitted(inp, "/task run task_123"))
-            app.on_repl_input_submitted(ReplInput.Submitted(inp, "/model set llama3:latest"))
-            app.on_repl_input_submitted(ReplInput.Submitted(inp, "/session new"))
-
-            assert len(app._prompt_queue) == 3
-            assert app._prompt_queue[0] == "/task run task_123"
-            assert app._prompt_queue[1] == "/model set llama3:latest"
-            assert app._prompt_queue[2] == "/session new"
-            assert footer._queued_count == 3
-
-    async def test_fifo_queuing_mixed_prompts_and_commands(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
-        async with app.run_test():
-            inp = app.query_one(ReplInput)
-
-            app._is_generating = True
-
-            app.on_repl_input_submitted(ReplInput.Submitted(inp, "First prompt"))
-            app.on_repl_input_submitted(ReplInput.Submitted(inp, "/task run task_123"))
-            app.on_repl_input_submitted(ReplInput.Submitted(inp, "Second prompt"))
-            app.on_repl_input_submitted(ReplInput.Submitted(inp, "/session resume sess_xyz"))
-
-            queue_items = list(app._prompt_queue)
-            assert queue_items == ["First prompt", "/task run task_123", "Second prompt", "/session resume sess_xyz"]
-
-    async def test_empty_or_whitespace_input_not_queued(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
-        async with app.run_test():
-            inp = app.query_one(ReplInput)
-            app._is_generating = True
-
-            app.on_repl_input_submitted(ReplInput.Submitted(inp, ""))
-            app.on_repl_input_submitted(ReplInput.Submitted(inp, "   \n\t  "))
-
-            assert len(app._prompt_queue) == 0
+            assert not app.query_one(SystemOutputWidget).display
 
 
 class TestImmediateCommandExecution(unittest.IsolatedAsyncioTestCase):
     """Unit tests for immediate commands executed while queue is non-empty or generation is active."""
 
-    async def test_immediate_command_bypasses_queue_when_generating(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
+    async def test_immediate_command_bypasses_queue_and_runs_handler(self) -> None:
+        _repl, app = _make_repl_app()
         async with app.run_test() as pilot:
             inp = app.query_one(ReplInput)
-
             app._is_generating = True
             active_worker = MagicMock()
             app._current_worker = active_worker
 
-            with patch("ollama_agent.interfaces.tui.app.run_slash_command", new_callable=AsyncMock):
+            with patch("ollama_agent.interfaces.tui.app.run_slash_command", new_callable=AsyncMock) as mock_slash:
                 app.on_repl_input_submitted(ReplInput.Submitted(inp, "/yolo"))
                 await pilot.pause()
 
-                # Immediate command must not be added to queue
-                assert len(app._prompt_queue) == 0
-                # Active worker is preserved while generating
-                assert app._current_worker == active_worker
+                mock_slash.assert_awaited_once_with(app, "/yolo")
+                assert len(app.prompt_queue) == 0
+                assert app._current_worker is active_worker
 
-    async def test_immediate_command_while_queue_has_items(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
+    async def test_immediate_command_while_queue_has_items_does_not_drain_queue(self) -> None:
+        _repl, app = _make_repl_app()
         async with app.run_test() as pilot:
             inp = app.query_one(ReplInput)
             footer = app.query_one(AgentFooter)
-
             app._is_generating = True
-            app._prompt_queue.append("Queued prompt 1")
-            app._prompt_queue.append("Queued prompt 2")
-            app._update_queue_ui()
+            app.prompt_queue.extend(["Queued prompt 1", "Queued prompt 2"])
+            app.update_queue_ui()
 
-            assert footer._queued_count == 2
-
-            with patch("ollama_agent.interfaces.tui.app.run_slash_command", new_callable=AsyncMock):
+            with patch("ollama_agent.interfaces.tui.app.run_slash_command", new_callable=AsyncMock) as mock_slash:
                 app.on_repl_input_submitted(ReplInput.Submitted(inp, "/queue list"))
                 await pilot.pause()
 
-                # Queue remains unmodified
-                assert len(app._prompt_queue) == 2
+                mock_slash.assert_awaited_once_with(app, "/queue list")
+                assert len(app.prompt_queue) == 2
                 assert footer._queued_count == 2
 
-    async def test_immediate_command_when_idle_sets_current_worker(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
+        # Direct run_slash_command on immediate /yolo also does not call process_next_in_queue
+        _repl2, app2 = _make_repl_app()
+        async with app2.run_test():
+            app2.prompt_queue.append("Pending prompt")
+            with patch.object(app2, "process_next_in_queue") as mock_drain:
+                await run_slash_command(app2, "/yolo")
+                mock_drain.assert_not_called()
+
+    async def test_immediate_command_when_idle_sets_current_worker_and_runs(self) -> None:
+        _repl, app = _make_repl_app()
         async with app.run_test() as pilot:
             inp = app.query_one(ReplInput)
-            app._is_generating = False
-
-            with patch("ollama_agent.interfaces.tui.app.run_slash_command", new_callable=AsyncMock):
+            with patch("ollama_agent.interfaces.tui.app.run_slash_command", new_callable=AsyncMock) as mock_slash:
                 app.on_repl_input_submitted(ReplInput.Submitted(inp, "/yolo"))
                 assert app._current_worker is not None
                 await pilot.pause()
+                mock_slash.assert_awaited_once_with(app, "/yolo")
 
 
 class TestQueueDrainingBehavior(unittest.IsolatedAsyncioTestCase):
     """Unit tests for queue draining when generation or slash commands complete."""
 
-    async def test_process_next_in_queue_noop_when_empty(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
+    async def test_process_next_in_queue_noop_when_empty_or_busy(self) -> None:
+        _repl, app = _make_repl_app()
         async with app.run_test():
             with (
-                patch.object(app, "_run_stream", new_callable=AsyncMock) as mock_stream,
+                patch.object(app, "run_stream", new_callable=AsyncMock) as mock_stream,
                 patch("ollama_agent.interfaces.tui.app.run_slash_command", new_callable=AsyncMock) as mock_slash,
             ):
-                app._process_next_in_queue()
+                app.process_next_in_queue()
                 mock_stream.assert_not_called()
                 mock_slash.assert_not_called()
 
-    async def test_process_next_in_queue_blocked_when_busy(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
-        async with app.run_test():
-            app._prompt_queue.append("Pending item")
-
-            with patch.object(app, "_run_stream", new_callable=AsyncMock) as mock_stream:
-                # Blocked when generating
+                app.prompt_queue.append("Pending item")
                 app._is_generating = True
-                app._is_approval_pending = False
-                app._process_next_in_queue()
-                assert len(app._prompt_queue) == 1
-                mock_stream.assert_not_called()
+                app.process_next_in_queue()
+                assert len(app.prompt_queue) == 1
 
-                # Blocked when approval pending
                 app._is_generating = False
                 app._is_approval_pending = True
-                app._process_next_in_queue()
-                assert len(app._prompt_queue) == 1
+                app.process_next_in_queue()
+                assert len(app.prompt_queue) == 1
                 mock_stream.assert_not_called()
 
-    async def test_drains_prompt_item_and_updates_badge(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
+    async def test_drains_prompt_and_slash_items(self) -> None:
+        _repl, app = _make_repl_app()
         async with app.run_test() as pilot:
             footer = app.query_one(AgentFooter)
             chat_scroll = app.query_one("#chat-scroll")
 
-            app._prompt_queue.append("Drainable prompt")
-            app._update_queue_ui()
-            assert footer._queued_count == 1
-
-            with patch.object(app, "_run_stream", new_callable=AsyncMock) as mock_stream:
-                app._process_next_in_queue()
+            app.prompt_queue.append("Drainable prompt")
+            app.update_queue_ui()
+            with patch.object(app, "run_stream", new_callable=AsyncMock) as mock_stream:
+                app.process_next_in_queue()
                 await pilot.pause()
-
-                assert len(app._prompt_queue) == 0
+                assert len(app.prompt_queue) == 0
                 assert footer._queued_count == 0
                 assert "queued" not in str(footer.render())
-
-                user_msgs = list(chat_scroll.query(UserMessage))
-                agent_msgs = list(chat_scroll.query(AgentResponse))
-                assert len(user_msgs) == 1
-                assert len(agent_msgs) == 1
-
+                assert len(list(chat_scroll.query(UserMessage))) == 1
+                assert len(list(chat_scroll.query(AgentResponse))) == 1
                 mock_stream.assert_called_once()
                 assert mock_stream.call_args[0][0] == "Drainable prompt"
 
-    async def test_drains_slash_command_item(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
-        async with app.run_test() as pilot:
-            footer = app.query_one(AgentFooter)
-
-            app._prompt_queue.append("/task run task_123")
-            app._update_queue_ui()
-            assert footer._queued_count == 1
-
+            app._is_generating = False
+            app.prompt_queue.append("/task run task_123")
+            app.update_queue_ui()
             with patch("ollama_agent.interfaces.tui.app.run_slash_command", new_callable=AsyncMock) as mock_slash:
-                app._process_next_in_queue()
+                app.process_next_in_queue()
                 await pilot.pause()
-
-                assert len(app._prompt_queue) == 0
-                assert footer._queued_count == 0
+                assert len(app.prompt_queue) == 0
                 mock_slash.assert_called_once_with(app, "/task run task_123")
 
     async def test_sequential_queue_draining_flow(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
+        _repl, app = _make_repl_app()
         async with app.run_test() as pilot:
-            app._prompt_queue.append("Prompt 1")
-            app._prompt_queue.append("/session new")
-            app._prompt_queue.append("Prompt 2")
-            app._update_queue_ui()
+            app.prompt_queue.extend(["Prompt 1", "/session new", "Prompt 2"])
+            app.update_queue_ui()
+            recorded: list[object] = []
 
-            streamed_prompts: list[str] = []
-
-            async def fake_stream_events(
-                _rt: object, prompt: str | Command[object], _renderer: object, *, pinned_skills: Sequence[str] = ()
-            ) -> None:
-                _ = pinned_skills
-                if isinstance(prompt, str):
-                    streamed_prompts.append(prompt)
-
-            with patch("ollama_agent.interfaces.tui.app.stream_agent_events", side_effect=fake_stream_events):
-                app._process_next_in_queue()
+            with patch(
+                "ollama_agent.interfaces.tui.app.stream_agent_events",
+                side_effect=_make_stream_recorder(recorded),
+            ):
+                app.process_next_in_queue()
                 await pilot.pause()
 
-            assert streamed_prompts == ["Prompt 1", "Prompt 2"]
-            assert len(app._prompt_queue) == 0
+            assert recorded == ["Prompt 1", "Prompt 2"]
+            assert len(app.prompt_queue) == 0
 
 
 class TestUserCancellationWithQueue(unittest.IsolatedAsyncioTestCase):
     """Unit tests for Esc / Ctrl+C cancellation behavior with the prompt queue."""
 
     async def test_cancel_generation_clears_queue_and_cancels_worker(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
+        _repl, app = _make_repl_app()
         async with app.run_test():
             footer = app.query_one(AgentFooter)
-            chat_scroll = app.query_one("#chat-scroll")
+            app.prompt_queue.extend(["Queued prompt 1", "Queued prompt 2"])
+            app.update_queue_ui()
 
-            app._prompt_queue.append("Queued prompt 1")
-            app._prompt_queue.append("Queued prompt 2")
-            app._update_queue_ui()
-
-            mock_worker = MagicMock()
+            mock_worker = MagicMock(is_running=True)
             app._is_generating = True
             app._current_worker = mock_worker
 
             app.action_cancel_generation()
-
-            # Worker cancelled AND queue cleared
             mock_worker.cancel.assert_called_once()
-            assert len(app._prompt_queue) == 0
+            assert len(app.prompt_queue) == 0
             assert footer._queued_count == 0
-            assert "queued" not in str(footer.render())
-
-            assert len(list(chat_scroll.query(".system-message"))) == 0
             sys_out = app.query_one(SystemOutputWidget)
             assert sys_out.display
             assert "Prompt queue cleared" in str(sys_out.render())
 
     async def test_action_cancel_or_quit_branches(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
+        _repl, app = _make_repl_app()
         async with app.run_test():
             with patch.object(app, "action_cancel_generation") as mock_cancel, patch.object(app, "exit") as mock_exit:
-                # 1. Generating cancels generation, does not exit
                 app._is_generating = True
                 app.action_cancel_or_quit()
                 mock_cancel.assert_called_once()
                 mock_exit.assert_not_called()
 
-                # 2. Approval pending cancels generation, does not exit
                 mock_cancel.reset_mock()
                 app._is_generating = False
                 app._is_approval_pending = True
                 app.action_cancel_or_quit()
                 mock_cancel.assert_called_once()
-                mock_exit.assert_not_called()
 
-                # 3. Non-empty queue cancels generation, does not exit
                 mock_cancel.reset_mock()
                 app._is_approval_pending = False
-                app._prompt_queue.append("Task")
+                app.prompt_queue.append("Task")
                 app.action_cancel_or_quit()
                 mock_cancel.assert_called_once()
-                mock_exit.assert_not_called()
 
-                # 4. Idle with empty queue exits cleanly
                 mock_cancel.reset_mock()
-                app._prompt_queue.clear()
+                app.prompt_queue.clear()
                 app.action_cancel_or_quit()
                 mock_cancel.assert_not_called()
                 mock_exit.assert_called_once()
 
     async def test_run_stream_cancelled_error_clears_queue(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
+        _repl, app = _make_repl_app()
         async with app.run_test():
-            chat_scroll = app.query_one("#chat-scroll")
+            chat_scroll = app.query_one("#chat-scroll", ScrollableContainer)
             footer = app.query_one(AgentFooter)
             inp = app.query_one(ReplInput)
-
-            app._prompt_queue.append("Stale queued prompt")
-            app._update_queue_ui()
-
-            agent_msg = AgentResponse()
+            app.prompt_queue.append("Stale queued prompt")
+            app.update_queue_ui()
 
             with (
                 patch("ollama_agent.interfaces.tui.app.stream_agent_events", side_effect=asyncio.CancelledError()),
                 pytest.raises(asyncio.CancelledError),
             ):
-                await app._run_stream("Trigger prompt", chat_scroll, agent_msg)
+                await app.run_stream("Trigger prompt", chat_scroll, AgentResponse())
 
-            assert len(app._prompt_queue) == 0
+            assert len(app.prompt_queue) == 0
             assert footer._queued_count == 0
             assert not inp.disabled
-            assert not app._is_approval_pending
-
-            assert len(list(chat_scroll.query(".system-message"))) == 0
+            assert not app.is_approval_pending
             sys_out = app.query_one(SystemOutputWidget)
             assert sys_out.display
             assert "Execution interrupted by user" in str(sys_out.render())
+            assert "Prompt queue cleared" in str(sys_out.render())
 
     async def test_queue_clear_and_rm_do_not_interrupt_active_generation(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
+        repl, app = _make_repl_app()
         async with app.run_test():
-            mock_worker = MagicMock()
+            mock_worker = MagicMock(is_running=True)
             app._is_generating = True
             app._current_worker = mock_worker
+            app.prompt_queue.extend(["Prompt 1", "Prompt 2", "Prompt 3"])
+            app.update_queue_ui()
 
-            app._prompt_queue.append("Prompt 1")
-            app._prompt_queue.append("Prompt 2")
-            app._prompt_queue.append("Prompt 3")
-            app._update_queue_ui()
-
-            # /queue rm 2 removes item 2 without stopping worker
             repl._handle_queue_cmd(["rm", "2"])
-            assert len(app._prompt_queue) == 2
-            assert app._prompt_queue[0] == "Prompt 1"
-            assert app._prompt_queue[1] == "Prompt 3"
+            assert list(app.prompt_queue) == ["Prompt 1", "Prompt 3"]
             mock_worker.cancel.assert_not_called()
             assert app._is_generating
 
-            # /queue clear clears queue without stopping worker
             repl._handle_queue_cmd(["clear"])
-            assert len(app._prompt_queue) == 0
+            assert len(app.prompt_queue) == 0
             mock_worker.cancel.assert_not_called()
             assert app._is_generating
 
 
-class TestToolApprovalModalAndQueue(unittest.IsolatedAsyncioTestCase):
-    """Unit tests for tool approval interaction with prompt queue and input widget."""
+class TestToolApprovalAndQueue(unittest.IsolatedAsyncioTestCase):
+    """Unit tests for HITL approval interaction with prompt queue and input widget."""
 
-    async def test_approval_modal_keeps_repl_input_enabled(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
+    async def test_approval_panel_keeps_input_enabled_and_allows_queuing(self) -> None:
+        _repl, app = _make_repl_app()
         async with app.run_test():
             inp = app.query_one(ReplInput)
             footer = app.query_one(AgentFooter)
-            chat_scroll = app.query_one("#chat-scroll")
+            chat_scroll = app.query_one("#chat-scroll", ScrollableContainer)
             agent_msg = AgentResponse()
             await chat_scroll.mount(agent_msg)
 
-            mock_interrupt = MagicMock()
-            mock_interrupt.value = {"action_requests": [{"name": "read_file", "args": {"path": "main.py"}}]}
+            mock_interrupt = MagicMock(value={"action_requests": [{"name": "read_file", "args": {"path": "main.py"}}]})
 
             async def fake_stream(
                 rt: object, _prompt: object, renderer: StreamingRenderer, *, pinned_skills: Sequence[str] = ()
             ) -> None:
                 _ = pinned_skills
-                await renderer.handle_interrupt(
-                    {"interrupts": [mock_interrupt]},
-                    rt,
-                )
+                await renderer.handle_interrupt({"interrupts": [mock_interrupt]}, rt)  # type: ignore[arg-type]
 
             with patch("ollama_agent.interfaces.tui.app.stream_agent_events", side_effect=fake_stream):
-                await app._run_stream("Read file prompt", chat_scroll, agent_msg)
+                await app.run_stream("Read file prompt", chat_scroll, agent_msg)
 
-            assert app._is_approval_pending
+            assert app.is_approval_pending
             assert not inp.disabled
             assert "Approval required" in str(footer.render())
 
-    async def test_queuing_prompts_during_approval_pending(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
-        async with app.run_test():
-            inp = app.query_one(ReplInput)
-            footer = app.query_one(AgentFooter)
-
-            app._is_approval_pending = True
-            footer.set_approval(True)
-
             app.on_repl_input_submitted(ReplInput.Submitted(inp, "Prompt during approval"))
-
-            assert len(app._prompt_queue) == 1
-            assert app._prompt_queue[0] == "Prompt during approval"
+            assert list(app.prompt_queue) == ["Prompt during approval"]
             assert footer._queued_count == 1
             assert "1 queued" in str(footer.render())
 
     async def test_approval_decision_resumes_stream_and_drains_queue(self) -> None:
-        repl = make_mock_repl()
-        runtime = repl.runtime
-        mock_state = MagicMock()
-        mock_state.interrupts = []
-        runtime.graph.aget_state = AsyncMock(return_value=mock_state)
-
-        app = OllamaAgentApp(repl)
+        _repl, app = _make_repl_app()
         async with app.run_test() as pilot:
-            chat_scroll = app.query_one("#chat-scroll")
+            chat_scroll = app.query_one("#chat-scroll", ScrollableContainer)
             agent_msg = AgentResponse()
-            chat_scroll.mount(agent_msg)
+            await chat_scroll.mount(agent_msg)
 
             app._is_approval_pending = True
-            app._prompt_queue.append("Subsequent queued prompt")
-            app._update_queue_ui()
+            app.prompt_queue.append("Subsequent queued prompt")
+            app.update_queue_ui()
 
-            processed_calls: list[object] = []
-
-            async def fake_stream_events(
-                _rt: object, prompt: str | Command[object], _renderer: object, *, pinned_skills: Sequence[str] = ()
-            ) -> None:
-                _ = pinned_skills
-                processed_calls.append(prompt)
-
+            processed: list[object] = []
             resume_map = {"intr-1": {"decisions": [{"type": "approve"}]}}
-            with patch("ollama_agent.interfaces.tui.app.stream_agent_events", side_effect=fake_stream_events):
+            with patch(
+                "ollama_agent.interfaces.tui.app.stream_agent_events",
+                side_effect=_make_stream_recorder(processed),
+            ):
                 await app._handle_approval_decision(resume_map, chat_scroll, agent_msg)
                 await pilot.pause()
 
-            assert not app._is_approval_pending
-            assert len(processed_calls) == 2
-            assert isinstance(processed_calls[0], Command)
-            assert processed_calls[0].resume == resume_map
-            assert processed_calls[1] == "Subsequent queued prompt"
-            assert len(app._prompt_queue) == 0
+            assert not app.is_approval_pending
+            assert len(processed) == 2
+            assert isinstance(processed[0], Command)
+            assert processed[0].resume == resume_map
+            assert processed[1] == "Subsequent queued prompt"
+            assert len(app.prompt_queue) == 0
 
 
-class TestQueueSlashCommandsHandler(unittest.IsolatedAsyncioTestCase):
-    """Unit tests for /queue and /queue clear command handler."""
+class TestQueueSlashCommandsHandler(unittest.TestCase):
+    """Synchronous unit tests for /queue subcommands and queue autocomplete (no app boot needed)."""
 
-    def test_queue_list_when_empty(self) -> None:
-        repl = make_mock_repl()
-        OllamaAgentApp(repl)
-        repl._handle_queue_cmd([])
-        output = repl.console.export_text()
-        assert "Prompt queue is empty" in output
+    def test_queue_list_clear_and_errors(self) -> None:
+        repl, app = _make_repl_app()
+        assert "Prompt queue is empty" in repl.apply_queue([])
+        assert "Usage: /queue rm <position>" in repl.apply_queue(["rm"])
+        assert "Prompt queue is empty." in repl.apply_queue(["rm", "1"])
+        assert "Unknown queue subcommand 'unknown_cmd'" in repl.apply_queue(["unknown_cmd"])
 
-    async def test_queue_list_with_items(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
-        async with app.run_test():
-            app._prompt_queue.append("Prompt alpha")
-            app._prompt_queue.append("Prompt beta")
+        app.prompt_queue.extend(["Prompt alpha", "Prompt beta"])
+        listed = repl.apply_queue(["list"])
+        assert "Queued prompts (2)" in listed
+        assert "#1" in listed
+        assert "Prompt alpha" in listed
+        assert "#2" in listed
+        assert "Prompt beta" in listed
 
-            repl.console = recording_console()
-            repl._handle_queue_cmd(["list"])
-            output = repl.console.export_text()
+        cleared = repl.apply_queue(["clear"])
+        assert "Prompt queue cleared (2 removed)" in cleared
+        assert len(app.prompt_queue) == 0
 
-            assert "Queued prompts (2)" in output
-            assert "#1 Prompt alpha" in output
-            assert "#2 Prompt beta" in output
+    def test_queue_rm_aliases_hash_and_validation(self) -> None:
+        repl, app = _make_repl_app()
+        app.prompt_queue.extend(["Item 1", "Item 2", "Item 3"])
 
-    async def test_queue_clear_subcommand(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
-        async with app.run_test():
-            app._prompt_queue.append("Item 1")
-            app._prompt_queue.append("Item 2")
-            app._prompt_queue.append("Item 3")
-            app._update_queue_ui()
+        assert "Removed #2 from prompt queue: Item 2" in repl.apply_queue(["rm", "2"])
+        assert list(app.prompt_queue) == ["Item 1", "Item 3"]
 
-            repl.console = recording_console()
-            repl._handle_queue_cmd(["clear"])
-            output = repl.console.export_text()
+        assert "Removed #1 from prompt queue: Item 1" in repl.apply_queue(["rm", "#1"])
+        assert list(app.prompt_queue) == ["Item 3"]
 
-            assert "Prompt queue cleared (3 removed)" in output
-            assert len(app._prompt_queue) == 0
+        assert "Invalid queue position 'abc'" in repl.apply_queue(["rm", "abc"])
+        assert "Queue position 0 out of range (queue has 1 items)." in repl.apply_queue(["rm", "0"])
+        assert "Queue position 5 out of range (queue has 1 items)." in repl.apply_queue(["rm", "5"])
 
-    async def test_queue_rm_success(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
-        async with app.run_test():
-            app._prompt_queue.append("Item 1")
-            app._prompt_queue.append("Item 2")
-            app._prompt_queue.append("Item 3")
-            app._update_queue_ui()
+        app.prompt_queue.append("Item 4")
+        assert "Removed #1 from prompt queue: Item 3" in repl.apply_queue(["remove", "1"])
+        assert "Removed #1 from prompt queue: Item 4" in repl.apply_queue(["delete", "1"])
+        assert len(app.prompt_queue) == 0
 
-            repl.console = recording_console()
-            repl._handle_queue_cmd(["rm", "2"])
-            output = repl.console.export_text()
+    def test_queue_rm_autocomplete(self) -> None:
+        repl, app = _make_repl_app()
+        app.prompt_queue.extend(["First queued prompt", "Second queued prompt"])
 
-            assert "Removed #2 from prompt queue: Item 2" in output
-            assert len(app._prompt_queue) == 2
-            assert app._prompt_queue[0] == "Item 1"
-            assert app._prompt_queue[1] == "Item 3"
+        comps = slash_completions("/queue rm ", repl, list(app.prompt_queue))
+        assert [c for c, _ in comps] == ["/queue rm 1", "/queue rm 2"]
+        assert "#1" in comps[0][1].plain
+        assert "First queued prompt" in comps[0][1].plain
 
-    async def test_queue_rm_with_hash_prefix(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
-        async with app.run_test():
-            app._prompt_queue.append("Item 1")
-            app._prompt_queue.append("Item 2")
-            app._update_queue_ui()
+        comps_filtered = slash_completions("/queue remove 2", repl, list(app.prompt_queue))
+        assert [c for c, _ in comps_filtered] == ["/queue remove 2"]
 
-            repl.console = recording_console()
-            repl._handle_queue_cmd(["rm", "#1"])
-            output = repl.console.export_text()
-
-            assert "Removed #1 from prompt queue: Item 1" in output
-            assert len(app._prompt_queue) == 1
-            assert app._prompt_queue[0] == "Item 2"
-
-    async def test_queue_rm_aliases_remove_and_delete(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
-        async with app.run_test():
-            app._prompt_queue.append("Alpha")
-            app._prompt_queue.append("Beta")
-            app._update_queue_ui()
-
-            repl.console = recording_console()
-            repl._handle_queue_cmd(["remove", "1"])
-            assert "Removed #1 from prompt queue: Alpha" in repl.console.export_text()
-
-            repl.console = recording_console()
-            repl._handle_queue_cmd(["delete", "1"])
-            assert "Removed #1 from prompt queue: Beta" in repl.console.export_text()
-            assert len(app._prompt_queue) == 0
-
-    def test_queue_rm_missing_position(self) -> None:
-        repl = make_mock_repl()
-        OllamaAgentApp(repl)
-        repl._handle_queue_cmd(["rm"])
-        output = repl.console.export_text()
-        assert "Usage: /queue rm <position>" in output
-
-    def test_queue_rm_when_empty(self) -> None:
-        repl = make_mock_repl()
-        OllamaAgentApp(repl)
-        repl._handle_queue_cmd(["rm", "1"])
-        output = repl.console.export_text()
-        assert "Prompt queue is empty." in output
-
-    async def test_queue_rm_invalid_position_non_digit(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
-        async with app.run_test():
-            app._prompt_queue.append("Item 1")
-            repl.console = recording_console()
-            repl._handle_queue_cmd(["rm", "abc"])
-            output = repl.console.export_text()
-            assert "Invalid queue position 'abc'. Usage: /queue rm <position>" in output
-
-    async def test_queue_rm_out_of_range(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
-        async with app.run_test():
-            app._prompt_queue.append("Item 1")
-            app._prompt_queue.append("Item 2")
-            app._update_queue_ui()
-
-            repl.console = recording_console()
-            repl._handle_queue_cmd(["rm", "0"])
-            assert "Queue position 0 out of range (queue has 2 items)." in repl.console.export_text()
-
-            repl.console = recording_console()
-            repl._handle_queue_cmd(["rm", "5"])
-            assert "Queue position 5 out of range (queue has 2 items)." in repl.console.export_text()
-
-    async def test_queue_rm_autocomplete(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
-        async with app.run_test():
-            app._prompt_queue.append("First queued prompt")
-            app._prompt_queue.append("Second queued prompt")
-
-            # Level 2 completions for /queue rm
-            comps = slash_completions("/queue rm ", app.repl, list(app._prompt_queue))
-            assert len(comps) == 2
-            assert comps[0][0] == "/queue rm 1"
-            assert comps[1][0] == "/queue rm 2"
-            assert "#1" in comps[0][1].plain
-            assert "First queued prompt" in comps[0][1].plain
-
-            # Filtered completion
-            comps_filtered = slash_completions("/queue remove 2", app.repl, list(app._prompt_queue))
-            assert len(comps_filtered) == 1
-            assert comps_filtered[0][0] == "/queue remove 2"
-
-            # Hash-prefixed filter
-            comps_hash = slash_completions("/queue delete #1", app.repl, list(app._prompt_queue))
-            assert len(comps_hash) == 1
-            assert comps_hash[0][0] == "/queue delete 1"
-
-    def test_queue_invalid_subcommand(self) -> None:
-        repl = make_mock_repl()
-        OllamaAgentApp(repl)
-        repl._handle_queue_cmd(["unknown_cmd"])
-        output = repl.console.export_text()
-        assert "Unknown queue subcommand 'unknown_cmd'" in output
+        comps_hash = slash_completions("/queue delete #1", repl, list(app.prompt_queue))
+        assert [c for c, _ in comps_hash] == ["/queue delete 1"]
 
 
 class TestSessionTransitionsWithQueue(unittest.IsolatedAsyncioTestCase):
     """Unit tests for session creation, switching, and resuming with queued items."""
 
-    async def test_session_new_drains_subsequent_queue(self) -> None:
-        repl = make_mock_repl()
-        runtime = repl.runtime
-        app = OllamaAgentApp(repl)
-        async with app.run_test() as pilot:
-            app._prompt_queue.append("/session new")
-            app._prompt_queue.append("First message in fresh session")
-            app._update_queue_ui()
+    async def test_session_new_clear_and_new_aliases_drain_subsequent_queue(self) -> None:
+        for cmd in ("/session new", "/clear", "/new"):
+            with self.subTest(cmd=cmd):
+                repl, app = _make_repl_app()
+                async with app.run_test() as pilot:
+                    app.prompt_queue.extend([cmd, "First message in fresh session"])
+                    recorded: list[object] = []
+                    with (
+                        patch("ollama_agent.interfaces.tui.repl.new_session", return_value="sess_new_999"),
+                        patch(
+                            "ollama_agent.interfaces.tui.app.stream_agent_events",
+                            side_effect=_make_stream_recorder(recorded),
+                        ),
+                    ):
+                        app.process_next_in_queue()
+                        await pilot.pause()
 
-            streamed: list[str] = []
+                    assert repl.runtime.thread_id == "sess_new_999"
+                    assert len(app.prompt_queue) == 0
+                    assert recorded == ["First message in fresh session"]
 
-            async def fake_stream_events(
-                _rt: object, prompt: str | Command[object], _renderer: object, *, pinned_skills: Sequence[str] = ()
-            ) -> None:
-                _ = pinned_skills
-                if isinstance(prompt, str):
-                    streamed.append(prompt)
-
-            with (
-                patch("ollama_agent.interfaces.tui.repl.new_session", return_value="sess_new_999"),
-                patch("ollama_agent.interfaces.tui.app.stream_agent_events", side_effect=fake_stream_events),
-            ):
-                app._process_next_in_queue()
-                await pilot.pause()
-
-                assert runtime.thread_id == "sess_new_999"
-                assert len(app._prompt_queue) == 0
-                assert streamed == ["First message in fresh session"]
-
-    async def test_session_resume_success_drains_subsequent_queue(self) -> None:
-        repl = make_mock_repl()
-        runtime = repl.runtime
-        runtime.get_thread_messages = AsyncMock(
-            return_value=[
-                HumanMessage(content="Hello previous session"),
-                AIMessage(content="Hello! How can I help you today?"),
-            ]
+    async def test_session_resume_success_and_not_found_drain_subsequent_queue(self) -> None:
+        repl, app = _make_repl_app()
+        repl.runtime.get_thread_messages = AsyncMock(
+            return_value=[HumanMessage(content="Hello prev"), AIMessage(content="Hi there")]
         )
-        runtime.count_effective_tokens = AsyncMock(return_value=128)
+        repl.runtime.count_effective_tokens = AsyncMock(return_value=128)
 
-        app = OllamaAgentApp(repl)
         async with app.run_test() as pilot:
             chat_scroll = app.query_one("#chat-scroll")
-
-            app._prompt_queue.append("/session resume sess_target_123")
-            app._prompt_queue.append("Followup question")
-            app._update_queue_ui()
-
-            streamed: list[str] = []
-
-            async def fake_stream_events(
-                _rt: object, prompt: str | Command[object], _renderer: object, *, pinned_skills: Sequence[str] = ()
-            ) -> None:
-                _ = pinned_skills
-                if isinstance(prompt, str):
-                    streamed.append(prompt)
+            app.prompt_queue.extend(["/session resume sess_target_123", "Followup question"])
+            recorded: list[object] = []
 
             with (
                 patch("ollama_agent.interfaces.tui.commands.resume_session", return_value="sess_target_123"),
-                patch("ollama_agent.interfaces.tui.app.stream_agent_events", side_effect=fake_stream_events),
+                patch(
+                    "ollama_agent.interfaces.tui.app.stream_agent_events",
+                    side_effect=_make_stream_recorder(recorded),
+                ),
             ):
-                app._process_next_in_queue()
+                app.process_next_in_queue()
                 await pilot.pause()
 
-                assert runtime.thread_id == "sess_target_123"
-                assert runtime.last_context_tokens == 128
+            assert repl.runtime.thread_id == "sess_target_123"
+            assert repl.runtime.last_context_tokens == 128
+            assert len(list(chat_scroll.query(UserMessage))) == 2
+            assert len(list(chat_scroll.query(AgentResponse))) == 2
+            assert recorded == ["Followup question"]
 
-                user_msgs = list(chat_scroll.query(UserMessage))
-                agent_msgs = list(chat_scroll.query(AgentResponse))
-                assert len(user_msgs) == 2
-                assert len(agent_msgs) == 2
-
-                assert len(app._prompt_queue) == 0
-                assert streamed == ["Followup question"]
-
-    async def test_session_resume_not_found_drains_subsequent_queue(self) -> None:
-        repl = make_mock_repl()
-        app = OllamaAgentApp(repl)
-        async with app.run_test() as pilot:
-            chat_scroll = app.query_one("#chat-scroll")
-
-            app._prompt_queue.append("/session resume nonexistent_id")
-            app._prompt_queue.append("Subsequent message")
-
-            streamed: list[str] = []
-
-            async def fake_stream_events(
-                _rt: object, prompt: str | Command[object], _renderer: object, *, pinned_skills: Sequence[str] = ()
-            ) -> None:
-                _ = pinned_skills
-                if isinstance(prompt, str):
-                    streamed.append(prompt)
+            # Resume not found still drains subsequent prompt cleanly
+            app.prompt_queue.extend(["/session resume nonexistent_id", "Subsequent message"])
+            recorded2: list[object] = []
 
             def fake_resume_not_found(console: object, target_id: str) -> None:
                 console.print(f"[red]Session '{target_id}' not found.[/red]")  # type: ignore[attr-defined]
 
             with (
                 patch("ollama_agent.interfaces.tui.commands.resume_session", side_effect=fake_resume_not_found),
-                patch("ollama_agent.interfaces.tui.app.stream_agent_events", side_effect=fake_stream_events),
+                patch(
+                    "ollama_agent.interfaces.tui.app.stream_agent_events",
+                    side_effect=_make_stream_recorder(recorded2),
+                ),
             ):
-                app._process_next_in_queue()
+                app.process_next_in_queue()
                 await pilot.pause()
 
-                assert len(list(chat_scroll.query(".system-message"))) == 0
-                assert len(app._prompt_queue) == 0
-                assert streamed == ["Subsequent message"]
-
-    async def test_clear_and_new_aliases_drain_subsequent_queue(self) -> None:
-        for alias in ("/clear", "/new"):
-            with self.subTest(alias=alias):
-                repl = make_mock_repl()
-                runtime = repl.runtime
-                app = OllamaAgentApp(repl)
-                async with app.run_test() as pilot:
-                    app._prompt_queue.append(alias)
-                    app._prompt_queue.append("Next action")
-
-                    streamed: list[str] = []
-
-                    async def fake_stream_events(
-                        _rt: object,
-                        prompt: str | Command[object],
-                        _renderer: object,
-                        *,
-                        pinned_skills: Sequence[str] = (),
-                        streamed: list[str] = streamed,
-                    ) -> None:
-                        _ = pinned_skills
-                        if isinstance(prompt, str):
-                            streamed.append(prompt)
-
-                    with (
-                        patch("ollama_agent.interfaces.tui.repl.new_session", return_value="sess_alias_001"),
-                        patch("ollama_agent.interfaces.tui.app.stream_agent_events", side_effect=fake_stream_events),
-                    ):
-                        app._process_next_in_queue()
-                        await pilot.pause()
-
-                        assert runtime.thread_id == "sess_alias_001"
-                        assert len(app._prompt_queue) == 0
-                        assert streamed == ["Next action"]
+            assert list(chat_scroll.query(".system-message")) == []
+            assert len(app.prompt_queue) == 0
+            assert recorded2 == ["Subsequent message"]

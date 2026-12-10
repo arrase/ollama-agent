@@ -4,40 +4,36 @@ from __future__ import annotations
 
 from typing import Any
 
+from rich.markup import escape
 from textual.widgets import Static
 
 from ....i18n import _
+from ....streaming import PendingAction, build_approval_options
 from ..theme import ACCENT_AMBER, ACCENT_SKY, BORDER_DEFAULT, FG_MUTED, FG_SECONDARY
 
+_DEFAULT_APPROVAL_DECISIONS: tuple[str, ...] = ("approve", "edit", "reject")
 
-def _key_hint(key: str, label: str) -> str:
-    return f"[bold {FG_SECONDARY}]{key}[/bold {FG_SECONDARY}] [{FG_MUTED}]{label}[/{FG_MUTED}]"
+
+def _key_hint(key: str, label: str, *, compact: bool = False) -> str:
+    sep = ":" if compact else " "
+    return f"[bold {FG_SECONDARY}]{escape(key)}[/bold {FG_SECONDARY}]{sep}[{FG_MUTED}]{escape(label)}[/{FG_MUTED}]"
 
 
 def _format_approval_menu(allowed: tuple[str, ...] | None) -> str:
-    decisions = set(allowed) if allowed is not None else {"approve", "edit", "reject"}
-    parts = [f"[bold {ACCENT_AMBER}]⚠ {_('Approval required:')}[/bold {ACCENT_AMBER}]"]
-    if "approve" in decisions:
-        parts.append(_key_hint("y", _("approve")))
-    if "edit" in decisions:
-        parts.append(_key_hint("e", _("edit")))
-    if "reject" in decisions:
-        parts.append(_key_hint("n", _("reject")))
-        parts.append(_key_hint("r", _("reason")))
-    if "respond" in decisions:
-        parts.append(_key_hint("d", _("respond")))
-    if "approve" in decisions:
-        parts.append(_key_hint("a", _("allow")))
-    parts.append(_key_hint("↑↓", _("select")))
-    parts.append(_key_hint("esc", _("cancel")))
-    return "  ".join(parts)
+    decisions = allowed if allowed is not None else _DEFAULT_APPROVAL_DECISIONS
+    probe = PendingAction(name="", args={}, allowed_decisions=decisions)
+    parts = [f"[bold {ACCENT_AMBER}]⚠ {escape(_('Approval required:'))}[/bold {ACCENT_AMBER}]"]
+    for opt in build_approval_options(probe):
+        key = "esc" if opt.action_id == "cancel" else opt.key
+        parts.append(_key_hint(key, opt.short_label, compact=True))
+    return " ".join(parts)
 
 
 def _format_approval_footer(mode: str, allowed: tuple[str, ...] | None) -> str:
     if mode == "question":
         return "  ".join(
             [
-                f"[bold {ACCENT_SKY}]💬 {_('Input required:')}[/bold {ACCENT_SKY}]",
+                f"[bold {ACCENT_SKY}]💬 {escape(_('Input required:'))}[/bold {ACCENT_SKY}]",
                 _key_hint("enter", _("send")),
                 _key_hint("esc", _("cancel")),
             ]
@@ -45,7 +41,7 @@ def _format_approval_footer(mode: str, allowed: tuple[str, ...] | None) -> str:
     if mode == "input":
         return "  ".join(
             [
-                f"[bold {ACCENT_AMBER}]⚠ {_('Input required:')}[/bold {ACCENT_AMBER}]",
+                f"[bold {ACCENT_AMBER}]⚠ {escape(_('Input required:'))}[/bold {ACCENT_AMBER}]",
                 _key_hint("enter", _("confirm")),
                 _key_hint("esc", _("back")),
             ]
@@ -53,7 +49,7 @@ def _format_approval_footer(mode: str, allowed: tuple[str, ...] | None) -> str:
     if mode == "editor":
         return "  ".join(
             [
-                f"[bold {ACCENT_AMBER}]⚠ {_('Edit arguments:')}[/bold {ACCENT_AMBER}]",
+                f"[bold {ACCENT_AMBER}]⚠ {escape(_('Edit arguments:'))}[/bold {ACCENT_AMBER}]",
                 _key_hint("^s", _("save")),
                 _key_hint("esc", _("back")),
             ]
@@ -83,7 +79,6 @@ class AgentFooter(Static):
         self,
         is_approval: bool,  # noqa: FBT001
         *,
-        is_question: bool = False,
         mode: str | None = None,
         allowed: tuple[str, ...] | None = None,
     ) -> None:
@@ -92,9 +87,7 @@ class AgentFooter(Static):
             self._approval_mode = None
             self._approval_allowed = None
         else:
-            if mode is None:
-                mode = "question" if is_question else "menu"
-            self._approval_mode = mode
+            self._approval_mode = mode or "menu"
             self._approval_allowed = allowed
         self.update_footer()
 
@@ -105,7 +98,7 @@ class AgentFooter(Static):
     def update_footer(self) -> None:
         queue_info = (
             f"  [{BORDER_DEFAULT}]│[/]  "
-            f"[bold {ACCENT_SKY}]⏳ {_('{count} queued', count=self._queued_count)}[/bold {ACCENT_SKY}]"
+            f"[bold {ACCENT_SKY}]⏳ {escape(_('{count} queued', count=self._queued_count))}[/bold {ACCENT_SKY}]"
             if self._queued_count > 0
             else ""
         )
@@ -113,9 +106,9 @@ class AgentFooter(Static):
             body = _format_approval_footer(self._approval_mode, self._approval_allowed)
         elif self._is_generating:
             body = (
-                f"[bold {ACCENT_SKY}]⟡ {_('Generating response...')}[/bold {ACCENT_SKY}]"
+                f"[bold {ACCENT_SKY}]⟡ {escape(_('Generating response...'))}[/bold {ACCENT_SKY}]"
                 f"  [{BORDER_DEFAULT}]·[/]  "
-                f"[{FG_MUTED}]{_('press esc or ^C to interrupt')}[/{FG_MUTED}]"
+                f"[{FG_MUTED}]{escape(_('press esc or ^C to interrupt'))}[/{FG_MUTED}]"
             )
         else:
             sep = f"  [{BORDER_DEFAULT}]·[/]  "
