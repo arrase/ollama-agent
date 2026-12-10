@@ -37,7 +37,10 @@ class TestStreamingParsers(unittest.TestCase):
     def test_streaming_text_edge_cases(self) -> None:
         assert streaming_text(None) == ""
         assert streaming_text(123) == ""
-        assert streaming_text(["foo", "bar"]) == ""
+        assert streaming_text(["foo", "bar"]) == "foobar"
+        assert streaming_text(["Hello ", {"type": "text", "text": "world"}, {"type": "image", "data": "..."}]) == (
+            "Hello world"
+        )
         assert streaming_text([{"text": "foo"}]) == ""
         assert streaming_text([{"type": "text"}]) == ""
 
@@ -116,6 +119,78 @@ class TestStreamingParsers(unittest.TestCase):
         parser.feed("Trailing text <th")
         flushed = parser.flush(hide_reasoning=False)
         assert flushed == [{"type": "text_delta", "content": "<th"}]
+
+    def test_think_tag_parser_flush_resets_unclosed_think_between_turns(self) -> None:
+        parser = ThinkTagParser()
+        assert parser.process_chunk(AIMessageChunk(content="<think>unclosed reasoning"), hide_reasoning=True) == []
+        assert parser.in_think is True
+        assert parser.flush(hide_reasoning=True) == []
+        assert parser.in_think is False
+
+        next_events = parser.process_chunk(AIMessageChunk(content="Visible answer"), hide_reasoning=True)
+        assert next_events == [{"type": "text_delta", "content": "Visible answer"}]
+
+    def test_think_tag_parser_ignores_tags_in_inline_code(self) -> None:
+        parser = ThinkTagParser()
+        text = "Use `<think>` and `</think>` or ``<think>`` safely. <think>real</think>Done"
+        deltas = parser.feed(text)
+        assert deltas == [
+            ("text", "Use `<think>` and `</think>` or ``<think>`` safely. "),
+            ("reasoning", "real"),
+            ("text", "Done"),
+        ]
+
+    def test_think_tag_parser_ignores_tags_in_fenced_code_blocks(self) -> None:
+        parser = ThinkTagParser()
+        text = "```xml\n<think>example</think>\n```\n<think>real thought</think>Answer"
+        deltas = parser.feed(text)
+        assert deltas == [
+            ("text", "```xml\n<think>example</think>\n```\n"),
+            ("reasoning", "real thought"),
+            ("text", "Answer"),
+        ]
+
+    def test_think_tag_parser_ignores_close_tag_in_code_inside_think(self) -> None:
+        parser = ThinkTagParser()
+        text = "<think>Avoid outputting `</think>` early.\n```xml\n</think>\n```\nStill thinking</think>Final"
+        deltas = parser.feed(text)
+        assert deltas == [
+            ("reasoning", "Avoid outputting `</think>` early.\n```xml\n</think>\n```\nStill thinking"),
+            ("text", "Final"),
+        ]
+
+    def test_think_tag_parser_chunk_splits_around_code_fences(self) -> None:
+        parser = ThinkTagParser()
+        chunks = [
+            "``",
+            "`xml\n<th",
+            "ink>demo</think>\n``",
+            "`\n<th",
+            "ink>real</think>ok",
+        ]
+        collected: list[tuple[str, str]] = []
+        for chunk in chunks:
+            collected.extend(parser.feed(chunk))
+        merged: list[tuple[str, str]] = []
+        for kind, content in collected:
+            if merged and merged[-1][0] == kind:
+                merged[-1] = (kind, merged[-1][1] + content)
+            else:
+                merged.append((kind, content))
+        assert merged == [
+            ("text", "```xml\n<think>demo</think>\n```\n"),
+            ("reasoning", "real"),
+            ("text", "ok"),
+        ]
+
+    def test_think_tag_parser_unclosed_inline_backtick_resets_on_blank_line(self) -> None:
+        parser = ThinkTagParser()
+        deltas = parser.feed("Stray `tick\n\n<think>recovered</think>ok")
+        assert deltas == [
+            ("text", "Stray `tick\n\n"),
+            ("reasoning", "recovered"),
+            ("text", "ok"),
+        ]
 
     def test_think_tag_parser_process_chunk_empty_text(self) -> None:
         parser = ThinkTagParser()

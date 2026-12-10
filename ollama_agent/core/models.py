@@ -4,19 +4,20 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import ollama
 from langchain_ollama import ChatOllama
 from ollama import ShowResponse
+from packaging.version import InvalidVersion
 from packaging.version import parse as parse_version
 from pydantic import Field
 
 from ..i18n import _
-from .common import (
-    ReasoningEffortValue,
-)
+
+if TYPE_CHECKING:
+    from ..settings.config import ModelSettings
 
 _log = logging.getLogger(__name__)
 
@@ -76,10 +77,21 @@ def check_ollama_version(base_url: str) -> str:
     """Check that the Ollama server version meets the minimum requirement.
 
     Returns the detected Ollama version string if valid.
-    Raises ModelCapabilityError if the version is lower than MIN_OLLAMA_VERSION.
+    Raises ModelCapabilityError if the version is lower than MIN_OLLAMA_VERSION
+    or cannot be parsed.
     """
     version_str = get_ollama_version(base_url)
-    if parse_version(version_str) < parse_version(MIN_OLLAMA_VERSION):
+    try:
+        parsed_version = parse_version(version_str)
+    except InvalidVersion as exc:
+        raise ModelCapabilityError(
+            _(
+                "Invalid Ollama version '{version}' reported by '{base_url}'.",
+                version=version_str,
+                base_url=base_url,
+            )
+        ) from exc
+    if parsed_version < parse_version(MIN_OLLAMA_VERSION):
         raise ModelCapabilityError(
             _(
                 "Ollama version {version} is lower than required {min_version}. "
@@ -118,19 +130,28 @@ async def _show_model(model: str, base_url: str) -> ExtendedShowResponse:
         raise ModelCapabilityError(_("Failed to fetch metadata for '{model}': {exc}", model=model, exc=exc)) from exc
 
 
-def _parse_modelfile_param(text: str, param_name: str) -> str | None:
-    pattern = rf"^\s*(?:PARAMETER\s+)?{re.escape(param_name)}\s+([^\s\n]+)"
-    match = re.search(pattern, text, re.IGNORECASE | re.MULTILINE)
-    return match.group(1).strip("\"'") if match else None
+def _parse_modelfile_param(text: str, param_name: str, *, require_prefix: bool = False) -> str | None:
+    prefix = r"PARAMETER\s+" if require_prefix else r"(?:PARAMETER\s+)?"
+    pattern = rf"^\s*{prefix}{re.escape(param_name)}\s+([^\s\n]+)"
+    matches = re.findall(pattern, text, re.IGNORECASE | re.MULTILINE)
+    return matches[-1].strip("\"'") if matches else None
 
 
-def _parse_num_ctx(text: str) -> int | None:
-    val = _parse_modelfile_param(text, "num_ctx")
-    return int(val) if val and val.isdigit() else None
+def _parse_num_ctx(text: str, *, require_prefix: bool = False) -> int | None:
+    val = _parse_modelfile_param(text, "num_ctx", require_prefix=require_prefix)
+    return int(val) if val and val.isascii() and val.isdigit() and int(val) > 0 else None
 
 
 def _model_context_length(model_info: dict[str, Any]) -> int | None:
-    values = [int(v) for k, v in model_info.items() if str(k).endswith("context_length") and str(v).isdigit()]
+    values = [
+        int(s)
+        for k, v in model_info.items()
+        if str(k).endswith("context_length")
+        and not isinstance(v, bool)
+        and (s := str(v)).isascii()
+        and s.isdigit()
+        and int(s) > 0
+    ]
     return max(values, default=None)
 
 
@@ -178,23 +199,13 @@ def get_model_thinking_config(response: ExtendedShowResponse | None) -> dict[str
     return response.thinking if isinstance(response.thinking, dict) else None
 
 
-def _get_model_info(response: ExtendedShowResponse) -> dict[str, Any] | None:
-    """Return the model metadata dict from the ShowResponse."""
-    return dict(response.modelinfo) if isinstance(response.modelinfo, dict) else None
-
-
-def _get_modelfile_sources(response: ExtendedShowResponse) -> list[str]:
-    """Extract non-empty modelfile/parameters text sources from an Ollama response."""
-    return [s for s in (response.parameters, response.modelfile) if s]
-
-
 def parse_context_window_input(value: int | str) -> int | str:
     """Validate and normalize a context_window value to a positive int or 'max'."""
     if isinstance(value, str):
         cleaned = value.strip().lower()
         if cleaned == "max":
             return "max"
-        if cleaned.isdigit() and int(cleaned) > 0:
+        if cleaned.isascii() and cleaned.isdigit() and int(cleaned) > 0:
             return int(cleaned)
         raise ModelContextWindowError(
             _("Invalid context_window '{value}'. Expected a positive integer or 'max'.", value=value)
@@ -216,12 +227,11 @@ def resolve_context_window(
         if isinstance(parsed, int):
             return parsed
 
-    model_info = _get_model_info(show_info)
-    if model_info is not None and (resolved := _model_context_length(model_info)):
+    if isinstance(show_info.modelinfo, dict) and (resolved := _model_context_length(show_info.modelinfo)):
         return resolved
 
-    for text in _get_modelfile_sources(show_info):
-        if resolved := _parse_num_ctx(text):
+    for text, require_prefix in ((show_info.parameters, False), (show_info.modelfile, True)):
+        if text and (resolved := _parse_num_ctx(text, require_prefix=require_prefix)):
             return resolved
 
     raise ModelContextWindowError(
@@ -238,6 +248,15 @@ def format_thinking_value(val: object) -> str:
     if isinstance(val, bool):
         return "true" if val else "false"
     return str(val)
+
+
+def _first_enabled_thinking_value(values: list[Any], *, default: bool | str | None) -> bool | str | None:
+    if default is not False:
+        return default
+    for val in values:
+        if val is not False and val is not None:
+            return val if isinstance(val, bool) else str(val)
+    return default
 
 
 def _match_thinking_effort(
@@ -264,7 +283,7 @@ def _match_thinking_effort(
             return True, str(v), None
 
     if is_on:
-        return True, default, None
+        return True, _first_enabled_thinking_value(values, default=default), None
 
     if is_off:
         return (
@@ -288,22 +307,6 @@ def _match_thinking_effort(
     )
 
 
-def _resolve_thinking_from_cfg(
-    thinking_cfg: dict[str, Any],
-    effort: str,
-    model: str,
-    *,
-    is_default: bool,
-) -> bool | str | None:
-    if is_default:
-        default_val: bool | str | None = thinking_cfg.get("default")
-        return default_val
-    matched, resolved, msg = _match_thinking_effort(effort, thinking_cfg, model)
-    if not matched and msg is not None:
-        _log.warning(msg)
-    return resolved
-
-
 async def resolve_ollama_reasoning(
     model: str,
     effort: str,
@@ -317,30 +320,36 @@ async def resolve_ollama_reasoning(
     is_default = effort_lower in ("default", "hide")
 
     if thinking_cfg is not None:
-        return _resolve_thinking_from_cfg(thinking_cfg, effort, model, is_default=is_default)
+        if is_default:
+            default_val: bool | str | None = thinking_cfg.get("default")
+            return default_val
+        matched, resolved, msg = _match_thinking_effort(effort, thinking_cfg, model)
+        if not matched and msg is not None:
+            _log.warning(msg)
+        return resolved
 
     if "thinking" not in await get_model_capabilities(model, base_url, show_info=show_info):
         return None
 
-    if is_default:
+    if is_default or effort_lower in REASONING_ON_VALUES:
         return True
     if effort_lower in REASONING_OFF_VALUES:
         return False
-    if effort_lower in REASONING_ON_VALUES:
-        return True
     return effort
 
 
 def _find_param_in_modelfile(
     param: str,
-    meta_sources: list[str],
+    meta_sources: tuple[tuple[str | None, bool], ...],
     *,
     is_int: bool,
 ) -> int | float | None:
-    for text in meta_sources:
-        raw = _parse_modelfile_param(text, param)
+    for text, require_prefix in meta_sources:
+        if not text:
+            continue
+        raw = _parse_modelfile_param(text, param, require_prefix=require_prefix)
         if raw is None and param == "repeat_penalty":
-            raw = _parse_modelfile_param(text, "repetition_penalty")
+            raw = _parse_modelfile_param(text, "repetition_penalty", require_prefix=require_prefix)
         if raw is not None:
             try:
                 return int(raw) if is_int else float(raw)
@@ -369,7 +378,7 @@ def resolve_model_parameters(
         "repeat_penalty": repeat_penalty,
     }
 
-    meta_sources = _get_modelfile_sources(show_info)
+    meta_sources = ((show_info.parameters, False), (show_info.modelfile, True))
 
     resolved: dict[str, tuple[Any, str]] = {}
 
@@ -415,20 +424,21 @@ async def create_ollama_chat_model(
     model: str,
     base_url: str,
     context_window: int | str | None,
-    reasoning_effort: ReasoningEffortValue,
+    reasoning_effort: str,
     temperature: float | None = None,
     top_p: float | None = None,
     top_k: int | None = None,
     min_p: float | None = None,
     presence_penalty: float | None = None,
     repeat_penalty: float | None = None,
+    show_info: ExtendedShowResponse | None = None,
 ) -> OllamaChatModel:
     """Create a native ChatOllama model with resolved runtime settings."""
     host = base_url.rstrip("/")
     validated_effort = validate_reasoning_effort(reasoning_effort)
-    show_info = await _show_model(model, host)
-    reasoning = await resolve_ollama_reasoning(model, validated_effort, host, show_info=show_info)
-    num_ctx = resolve_context_window(model, context_window, show_info=show_info)
+    resolved_show_info = show_info if show_info is not None else await _show_model(model, host)
+    reasoning = await resolve_ollama_reasoning(model, validated_effort, host, show_info=resolved_show_info)
+    num_ctx = resolve_context_window(model, context_window, show_info=resolved_show_info)
     resolved_params = resolve_model_parameters(
         temperature=temperature,
         top_p=top_p,
@@ -436,7 +446,7 @@ async def create_ollama_chat_model(
         min_p=min_p,
         presence_penalty=presence_penalty,
         repeat_penalty=repeat_penalty,
-        show_info=show_info,
+        show_info=resolved_show_info,
     )
 
     kwargs: dict[str, Any] = {
@@ -445,7 +455,7 @@ async def create_ollama_chat_model(
         "num_ctx": num_ctx,
         "profile": {"max_input_tokens": num_ctx},
         "effective_params": resolved_params,
-        "show_info": show_info,
+        "show_info": resolved_show_info,
     }
     for param, (val, _source) in resolved_params.items():
         kwargs[param] = val
@@ -454,7 +464,30 @@ async def create_ollama_chat_model(
     return OllamaChatModel(**kwargs)
 
 
-def validate_reasoning_effort(effort: object) -> ReasoningEffortValue:
+async def build_model_from_settings(
+    ms: ModelSettings,
+    *,
+    name: str | None = None,
+    context_window: int | str | None = None,
+    show_info: ExtendedShowResponse | None = None,
+) -> OllamaChatModel:
+    """Build an OllamaChatModel from ModelSettings with optional overrides."""
+    return await create_ollama_chat_model(
+        model=name or ms.name,
+        base_url=ms.base_url,
+        context_window=context_window if context_window is not None else ms.context_window,
+        reasoning_effort=ms.reasoning_effort,
+        temperature=ms.temperature,
+        top_p=ms.top_p,
+        top_k=ms.top_k,
+        min_p=ms.min_p,
+        presence_penalty=ms.presence_penalty,
+        repeat_penalty=ms.repeat_penalty,
+        show_info=show_info,
+    )
+
+
+def validate_reasoning_effort(effort: object) -> str:
     """Normalize and validate reasoning effort value.
 
     The value is forwarded verbatim to Ollama's ``think`` parameter and persisted to

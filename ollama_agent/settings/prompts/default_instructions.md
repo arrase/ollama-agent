@@ -14,15 +14,15 @@ Solve the user's task efficiently and transparently. Prefer tool use over guessi
 - You have full access to the host filesystem. File tools (`ls`, `read_file`, `write_file`, `edit_file`, `delete`, `glob`, `grep`) use REAL absolute host paths.
 - ALWAYS pass absolute paths to file tools (e.g. `ls(path="/home/user/project")`, `read_file(file_path="/home/user/project/src/main.py")`). Relative-looking paths are anchored at the filesystem root `/`, NOT at the project directory.
 - The current project is the `Working Directory` listed in ENVIRONMENT; that is also where shell commands (`execute`) start and what `pwd` reports. Work inside it unless the user asks otherwise.
-- `/agent/`, `/skills/`, `/tasks/`, `/system_skills/` are virtual mounts injected into file-tool listings by the agent runtime; they are not real directories under `/`. Access them via file tools using those virtual paths, or via shell commands using their real host paths (see "Shell paths vs. virtual paths" section).
+- `/agent/`, `/skills/`, `/tasks/`, `/system_skills/`, and (when an ancestor project `AGENTS.md` is loaded) `/project/AGENTS.md` are virtual mounts injected into file-tool listings by the agent runtime; they are not real directories under `/`. Access them via file tools using those virtual paths, or via shell commands using their real host paths (see "Shell paths vs. virtual paths" section).
 {% else %}
 # FILESYSTEM
 - File tools (`ls`, `read_file`, `write_file`, `edit_file`, `delete`, `glob`, `grep`) operate on a virtual root: `/` IS the project directory.
   - `/`: Project files.
-  - `/agent/`, `/skills/`, `/tasks/`, `/system_skills/`: Virtual mounts with agent data. They are NOT real host directories.
+  - `/agent/`, `/skills/`, `/tasks/`, `/system_skills/`, and `/project/AGENTS.md` (when loaded from an ancestor directory, read-only): Virtual mounts with agent/project metadata. They are NOT real host directories.
 - Shell commands (`execute`) run on the real host filesystem, with their working directory set to the project directory:
   - `execute(command="pwd")` reports the REAL absolute path of that same project directory (see `Working Directory` in ENVIRONMENT). Both names refer to the same place: `read_file(file_path="/src/main.py")` and `execute(command="cat src/main.py")` read the same file.
-- Do not pass virtual mount paths (`/agent/`, `/skills/`, `/tasks/`, `/system_skills/`) directly to `execute`. When a skill instructs you to run a bundled helper script, translate its virtual prefix using the `Host path mappings` in "Shell paths vs. virtual paths". Otherwise, restrict shell commands to the project directory unless the user asks otherwise.
+- Do not pass virtual mount paths (`/agent/`, `/skills/`, `/tasks/`, `/system_skills/`, `/project/`) directly to `execute`. When a skill instructs you to run a bundled helper script, translate its virtual prefix using the `Host path mappings` in "Shell paths vs. virtual paths". Otherwise, restrict shell commands to the project directory unless the user asks otherwise.
 {% endif %}
 
 {% if interactive %}
@@ -45,6 +45,6 @@ Do NOT use `rag_search` for:
 
 Best practices:
 - Query using specific keywords or semantic questions relevant to the target topic.
-- Start with default `top_k` (5); increase only if initial results are insufficient.
+- Start with default `top_k` ({{ rag.default_top_k }}); increase only if initial results are insufficient.
 - Use the `context` field for direct answer synthesis, and cite source files when relevant.
 {% endif %}

@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from importlib import resources
 from pathlib import Path, PurePosixPath
-from typing import Any, Self
+from typing import Any
 
 import yaml
 from pydantic import (
@@ -23,7 +23,10 @@ from pydantic import (
 
 from ..core import (
     DEFAULT_REASONING_EFFORT,
+    ModelContextWindowError,
     atomic_write_text,
+    parse_context_window_input,
+    validate_reasoning_effort,
 )
 from ..i18n import _
 from .paths import (
@@ -35,6 +38,32 @@ from .paths import (
 _FORBID_EXTRA = ConfigDict(extra="forbid")
 _VALID_DECISIONS = frozenset({"approve", "edit", "reject", "respond"})
 _MOUNTED_ROUTE_PREFIXES = ("/agent/", "/skills/", "/tasks/", "/system_skills/", "/project/")
+
+SAMPLING_PARAM_BOUNDS: dict[str, tuple[float, float]] = {
+    "temperature": (0.0, 2.0),
+    "top_p": (0.0, 1.0),
+    "top_k": (0.0, 100_000.0),
+    "min_p": (0.0, 1.0),
+    "presence_penalty": (-2.0, 2.0),
+    "repeat_penalty": (0.0, 2.0),
+}
+
+
+def _require_positive(value: int, field_name: str) -> None:
+    if value <= 0:
+        raise ValueError(_("Setting '{field}' must be greater than 0, got {value}", field=field_name, value=value))
+
+
+def _validate_range(value: float, name: str, low: float, high: float) -> None:
+    if not (low <= value <= high):
+        raise ValueError(_("'{norm_name}' must be between {low} and {high}.", norm_name=name, low=low, high=high))
+
+
+def _validate_context_window(value: int | str) -> int | str:
+    try:
+        return parse_context_window_input(value)
+    except ModelContextWindowError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _validate_interrupt_overrides(overrides: Mapping[str, bool | list[str]], label: str) -> None:
@@ -77,6 +106,14 @@ class ModelSettings:
     context_window: StrictInt | StrictStr = 10000
     reasoning_effort: StrictStr = DEFAULT_REASONING_EFFORT
 
+    def __post_init__(self) -> None:
+        self.context_window = _validate_context_window(self.context_window)
+        self.reasoning_effort = validate_reasoning_effort(self.reasoning_effort)
+        for param_name, (low, high) in SAMPLING_PARAM_BOUNDS.items():
+            val = getattr(self, param_name)
+            if val is not None:
+                _validate_range(val, param_name, low, high)
+
 
 @with_config(_FORBID_EXTRA)
 @dataclass(slots=True)
@@ -86,6 +123,12 @@ class RuntimeSettings:
     collapse_thinking: StrictBool = True
     inherit_env: StrictBool = True
     language: StrictStr = ""
+
+    def __post_init__(self) -> None:
+        if self.builtin_tool_timeout <= 0:
+            raise ValueError(
+                _("Tool timeout must be greater than 0, got {timeout_s}", timeout_s=self.builtin_tool_timeout)
+            )
 
 
 @with_config(_FORBID_EXTRA)
@@ -98,10 +141,23 @@ class RAGSettings:
     default_top_k: StrictInt = 5
     chunk_size: StrictInt = 500
     chunk_overlap: StrictInt = 50
+    score_threshold: StrictFloat | StrictInt | None = None
 
     def __post_init__(self) -> None:
         if not self.rag_dir.strip():
             raise ValueError(_("Setting 'rag.rag_dir' must be a non-empty string"))
+        _require_positive(self.embedding_dims, "rag.embedding_dims")
+        _require_positive(self.default_top_k, "rag.default_top_k")
+        if self.chunk_size <= 0 or self.chunk_overlap < 0 or self.chunk_overlap >= self.chunk_size:
+            raise ValueError(
+                _(
+                    "Invalid chunk configuration: chunk_size={chunk_size}, chunk_overlap={chunk_overlap}",
+                    chunk_size=self.chunk_size,
+                    chunk_overlap=self.chunk_overlap,
+                )
+            )
+        if self.score_threshold is not None:
+            _validate_range(self.score_threshold, "rag.score_threshold", 0.0, 1.0)
 
 
 @with_config(_FORBID_EXTRA)
@@ -175,6 +231,8 @@ class SubAgentSettings:
     def __post_init__(self) -> None:
         label = f"subagents[{self.name}].interrupt_on" if self.name else "subagents[].interrupt_on"
         _validate_interrupt_overrides(self.interrupt_on, label)
+        if self.context_window != 0:
+            self.context_window = _validate_context_window(self.context_window)
 
 
 @with_config(_FORBID_EXTRA)
@@ -196,6 +254,12 @@ class MentionSettings:
     max_total_size: StrictInt = 10_485_760  # 10 MB
     max_completions: StrictInt = 200
 
+    def __post_init__(self) -> None:
+        _require_positive(self.max_file_size, "mentions.max_file_size")
+        _require_positive(self.max_files, "mentions.max_files")
+        _require_positive(self.max_total_size, "mentions.max_total_size")
+        _require_positive(self.max_completions, "mentions.max_completions")
+
 
 @with_config(_FORBID_EXTRA)
 @dataclass(slots=True)
@@ -208,10 +272,20 @@ class Settings:
     subagents: list[SubAgentSettings] = field(default_factory=list)
     langsmith: LangSmithSettings = field(default_factory=LangSmithSettings)
 
+    def __post_init__(self) -> None:
+        seen_names: set[str] = set()
+        for sa in self.subagents:
+            name = sa.name.strip()
+            if not name:
+                raise ValueError(_("Subagent configuration error: name cannot be empty"))
+            if name in seen_names:
+                raise ValueError(_("Duplicate subagent name: '{name}'", name=name))
+            seen_names.add(name)
+
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> Self:
+    def from_dict(cls, raw: dict[str, Any]) -> Settings:
         try:
-            return TypeAdapter(cls).validate_python(raw)
+            return _SETTINGS_ADAPTER.validate_python(raw)
         except ValidationError as exc:
             raise ValueError(str(exc)) from exc
 
@@ -228,6 +302,9 @@ class Settings:
             os.environ["LANGSMITH_PROJECT"] = self.langsmith.project
         if self.langsmith.endpoint:
             os.environ["LANGSMITH_ENDPOINT"] = self.langsmith.endpoint
+
+
+_SETTINGS_ADAPTER: TypeAdapter[Settings] = TypeAdapter(Settings)
 
 
 # ---------------------------------------------------------------------------
@@ -265,8 +342,7 @@ def load_instructions(instructions_path: Path = INSTRUCTIONS_PATH) -> str:
         default_text = (
             resources.files(__package__).joinpath("prompts/default_instructions.md").read_text(encoding="utf-8").strip()
         )
-        instructions_path.parent.mkdir(parents=True, exist_ok=True)
-        instructions_path.write_text(default_text + "\n", encoding="utf-8")
+        atomic_write_text(instructions_path, default_text + "\n")
         return default_text
     return instructions_path.read_text(encoding="utf-8").strip()
 
@@ -279,11 +355,7 @@ def load_instructions(instructions_path: Path = INSTRUCTIONS_PATH) -> str:
 def ensure_memory_file(memory_path: Path) -> None:
     """Ensure the MEMORY.md file exists, creating it with defaults if needed."""
     if not memory_path.exists():
-        memory_path.parent.mkdir(parents=True, exist_ok=True)
-        memory_path.write_text(
-            "# Long-Term Memory\n\nNo persistent memories yet.\n",
-            encoding="utf-8",
-        )
+        atomic_write_text(memory_path, "# Long-Term Memory\n\nNo persistent memories yet.\n")
 
 
 # ---------------------------------------------------------------------------

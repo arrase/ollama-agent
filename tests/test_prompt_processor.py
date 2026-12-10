@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,7 +13,6 @@ from ollama_agent.core.prompt_processor import (
     ContextLimitExceededError,
     PromptProcessingError,
     classify_multimodal_file,
-    get_file_type,
     is_binary_file,
     process_prompt_mentions,
     read_binary_file_b64,
@@ -47,17 +47,27 @@ class TestPromptProcessor(unittest.TestCase):
         bin_file.write_bytes(b"\x00\x01\x02\x03\x00")
         assert is_binary_file(bin_file)
 
+        for name, enc in (("utf16le.txt", "utf-16"), ("utf16be.txt", "utf-16-be"), ("utf32.txt", "utf-32")):
+            path = self.base_path / name
+            raw = "hello UTF text".encode(enc)
+            if enc == "utf-16-be":
+                raw = b"\xfe\xff" + raw
+            path.write_bytes(raw)
+            with self.subTest(encoding=enc):
+                assert is_binary_file(path) is False
+                assert read_file_content(path) == "hello UTF text"
+
     def test_read_file_content_success(self) -> None:
         file = self.base_path / "sample.py"
         file.write_text("print('hello')", encoding="utf-8")
         assert read_file_content(file) == "print('hello')"
 
     def test_read_binary_file_b64(self) -> None:
+        raw = b"\x89PNG\r\n\x1a\n\x00\x01\x02"
         file = self.base_path / "image.png"
-        file.write_bytes(b"\x89PNG\r\n\x1a\n")
+        file.write_bytes(raw)
         b64 = read_binary_file_b64(file)
-        assert isinstance(b64, str)
-        assert len(b64) > 0
+        assert base64.b64decode(b64) == raw
 
     def test_resolve_context_files_text_file(self) -> None:
         file = self.base_path / "notes.md"
@@ -148,15 +158,39 @@ class TestPromptProcessor(unittest.TestCase):
         assert processed == prompt
         assert attachments == []
 
-    def test_process_prompt_mentions_with_unquoted_missing_relative_file_raises(self) -> None:
-        prompt = "Please look at @./nonexistent_file.py"
-        with pytest.raises(PromptProcessingError):
-            process_prompt_mentions(prompt)
+    def test_process_prompt_mentions_with_unquoted_missing_explicit_paths_raises(self) -> None:
+        for bad_mention in (
+            "@./nonexistent_file.py",
+            "@../missing_file.py",
+            "@/nonexistent/abs/file.py",
+            "@~/definitely_missing_file_xyz_12345.txt",
+            "@file:///nonexistent/uri/file.py",
+            '@"src/missing"',
+        ):
+            with self.subTest(mention=bad_mention), pytest.raises(PromptProcessingError):
+                process_prompt_mentions(f"Please look at {bad_mention}", base_dir=self.base_path)
 
-    def test_process_prompt_mentions_with_unquoted_missing_file_with_separator_raises(self) -> None:
-        prompt = "Please look at @src/missing"
-        with pytest.raises(PromptProcessingError):
-            process_prompt_mentions(prompt)
+    def test_process_prompt_mentions_keeps_scoped_package_tokens_literal(self) -> None:
+        prompt = "Install @types/node and inspect @org/repo for details"
+        processed, attachments, warnings = process_prompt_mentions(prompt, base_dir=self.base_path)
+        assert processed == prompt
+        assert attachments == []
+        assert warnings == []
+
+    def test_process_prompt_mentions_wrapped_in_brackets_or_parens(self) -> None:
+        src = self.base_path / "src"
+        src.mkdir()
+        (src / "main.py").write_text("print('ok')", encoding="utf-8")
+        (src / "util.py").write_text("x = 1", encoding="utf-8")
+
+        processed, attachments, warnings = process_prompt_mentions(
+            "Review (@src/main.py) and [@src/util.py]",
+            base_dir=self.base_path,
+        )
+        assert "print('ok')" in processed
+        assert "x = 1" in processed
+        assert attachments == []
+        assert warnings == []
 
     def test_process_prompt_mentions_trailing_ellipsis_stripped(self) -> None:
         file = self.base_path / "hello.py"
@@ -165,25 +199,45 @@ class TestPromptProcessor(unittest.TestCase):
         processed, _, _ = process_prompt_mentions(prompt)
         assert "print('world')" in processed
 
-    def test_get_file_type_typescript_classified_as_text(self) -> None:
-        assert get_file_type(Path("index.ts")) == "text/plain"
-        assert classify_multimodal_file(Path("index.ts")) is None
+    def test_typescript_and_svg_classified_as_text(self) -> None:
+        ts_file = self.base_path / "index.ts"
+        ts_file.write_text("export const n: number = 1;", encoding="utf-8")
+        svg_file = self.base_path / "icon.svg"
+        svg_file.write_text("<svg><circle r='5'/></svg>", encoding="utf-8")
+
+        assert classify_multimodal_file(ts_file) is None
+        assert classify_multimodal_file(svg_file) is None
+
+        ts_ctx = resolve_context_files(ts_file)
+        assert ts_ctx.text_contents[ts_file] == "export const n: number = 1;"
+        assert ts_ctx.attachments == []
+
+        svg_ctx = resolve_context_files(svg_file)
+        assert svg_ctx.text_contents[svg_file] == "<svg><circle r='5'/></svg>"
+        assert svg_ctx.attachments == []
 
     def test_mention_expanduser_error_is_a_domain_error(self) -> None:
         with pytest.raises(PromptProcessingError, match="Cannot expand home directory"):
             process_prompt_mentions("@~nosuchuser/notes.md", allow_traversal=True)
 
     def test_process_prompt_mentions_with_file_uri(self) -> None:
-        file = self.base_path / "service.py"
-        file.write_text("class Service: pass", encoding="utf-8")
+        spaced = self.base_path / "my service.py"
+        spaced.write_text("class Service: pass", encoding="utf-8")
+        pct = self.base_path / "literal%20name.txt"
+        pct.write_text("percent literal", encoding="utf-8")
 
-        file_uri = file.as_uri()
-        prompt = f"Analyze @{file_uri}"
+        prompt = f"Analyze @{spaced.as_uri()} and @{pct.as_uri()}"
         processed, attachments, _warnings = process_prompt_mentions(prompt)
 
         assert "--- Attached Context ---" in processed
         assert "class Service: pass" in processed
+        assert "percent literal" in processed
         assert len(attachments) == 0
+
+    def test_process_prompt_mentions_rejects_malformed_file_uri(self) -> None:
+        (self.base_path / "sentinel.txt").write_text("should not be read", encoding="utf-8")
+        with pytest.raises(PromptProcessingError, match="File or directory not found"):
+            process_prompt_mentions("Check @file://foo.txt", base_dir=self.base_path)
 
     def test_resolve_context_files_total_size_tracking(self) -> None:
         folder = self.base_path / "mixed_folder"
@@ -415,6 +469,44 @@ class TestPromptProcessor(unittest.TestCase):
         assert f"[image: {img}]" in processed2
         assert len(attachments2) == 1
         assert warnings2 == []
+
+    def test_process_prompt_mentions_enforces_max_files_and_max_total_size(self) -> None:
+        f1 = self.base_path / "a.txt"
+        f2 = self.base_path / "b.txt"
+        f1.write_text("12345", encoding="utf-8")
+        f2.write_text("67890", encoding="utf-8")
+
+        with pytest.raises(ContextLimitExceededError, match="max 1 files"):
+            process_prompt_mentions(f"Read @{f1} and @{f2}", max_files=1, base_dir=self.base_path)
+
+        with pytest.raises(ContextLimitExceededError, match="Total context size limit"):
+            process_prompt_mentions(f"Read @{f1} and @{f2}", max_total_size=8, base_dir=self.base_path)
+
+        folder = self.base_path / "many"
+        folder.mkdir()
+        for idx in range(3):
+            (folder / f"f{idx}.txt").write_text("hello", encoding="utf-8")
+
+        ctx_files = resolve_context_files(folder, max_files=2)
+        assert len(ctx_files.text_contents) == 2
+        assert any("max 2 files" in w for w in ctx_files.warnings)
+
+        ctx_size = resolve_context_files(folder, max_total_size=8)
+        assert len(ctx_size.text_contents) == 1
+        assert any("Total context size limit" in w for w in ctx_size.warnings)
+
+    def test_resolve_context_files_prunes_ignored_directories(self) -> None:
+        project = self.base_path / "repo"
+        project.mkdir()
+        (project / "app.py").write_text("print('app')", encoding="utf-8")
+        for ignored in (".git", ".venv", "venv", "node_modules", "__pycache__", "build", "dist"):
+            d = project / ignored
+            d.mkdir()
+            (d / "noise.txt").write_text(f"noise in {ignored}", encoding="utf-8")
+
+        ctx = resolve_context_files(project)
+        assert list(ctx.text_contents) == [project / "app.py"]
+        assert ctx.warnings == []
 
 
 if __name__ == "__main__":

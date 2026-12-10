@@ -9,12 +9,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from jinja2 import Environment, StrictUndefined, select_autoescape
+from jinja2 import Environment, StrictUndefined
 
 from ..i18n import _
 
-ReasoningEffortValue = str
-DEFAULT_REASONING_EFFORT: ReasoningEffortValue = "default"
+DEFAULT_REASONING_EFFORT: str = "default"
 
 
 def extract_text(content: object) -> str:
@@ -151,13 +150,14 @@ def atomic_write_text(path: Path, text: str) -> None:
             tmp_path.unlink()
 
 
+# Prompts are plain text/Markdown, not HTML.
+_JINJA_ENV = Environment(  # noqa: S701
+    undefined=StrictUndefined,
+    trim_blocks=True,
+    lstrip_blocks=True,
+)
+
+
 def render_prompt_template(template_str: str, context: dict[str, Any]) -> str:
     """Render a Jinja2 template string with the provided context dictionary."""
-    env = Environment(
-        autoescape=select_autoescape(["html", "xml"]),
-        undefined=StrictUndefined,
-        trim_blocks=True,
-        lstrip_blocks=True,
-    )
-    template = env.from_string(template_str)
-    return template.render(context)
+    return _JINJA_ENV.from_string(template_str).render(context)

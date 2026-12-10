@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from langchain_core.messages import AIMessageChunk
+
+_SPECIAL_CHAR_RE = re.compile(r"[`<\n]")
+_CODE_SPECIAL_RE = re.compile(r"[`\n]")
+_MIN_FENCE_TICKS = 3
 
 
 def streaming_text(content: object) -> str:
@@ -12,9 +17,13 @@ def streaming_text(content: object) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return "".join(
-            str(b["text"]) for b in content if isinstance(b, dict) and b.get("type") == "text" and "text" in b
-        )
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") == "text" and "text" in item:
+                parts.append(str(item["text"]))
+        return "".join(parts)
     return ""
 
 
@@ -25,49 +34,144 @@ def streaming_reasoning(additional_kwargs: dict[str, Any]) -> str:
     return ""
 
 
-def _buffer_partial_tag(tag: str, text: str) -> tuple[str, str]:
-    """Split text into remaining content and trailing partial tag prefix."""
-    for k in range(len(tag) - 1, 0, -1):
-        if text.endswith(tag[:k]):
-            return text[:-k], tag[:k]
-    return text, ""
-
-
 class ThinkTagParser:
-    """Parser tracking <think> and </think> tags in streaming text."""
+    """Parser tracking <think> and </think> tags in streaming text outside Markdown code."""
 
     def __init__(self) -> None:
         self.in_think: bool = False
         self._buffer: str = ""
+        self._fence_len: int = 0
+        self._inline_ticks: int = 0
+        self._line_start: bool = True
+
+    def _reset_code_state(self) -> None:
+        self._fence_len = 0
+        self._inline_ticks = 0
+        self._line_start = True
+
+    @property
+    def _in_code(self) -> bool:
+        return self._fence_len > 0 or self._inline_ticks > 0
+
+    def _consume_fence_close(self, text: str, start: int, end: int) -> int | None:
+        rest_end = end
+        while rest_end < len(text) and text[rest_end] in " \t":
+            rest_end += 1
+        if rest_end == len(text):
+            self._buffer = text[start:]
+            return None
+        if text[rest_end] == "\n":
+            self._fence_len = 0
+        return end
+
+    def _handle_backticks(self, text: str, start: int) -> int | None:
+        end = start
+        while end < len(text) and text[end] == "`":
+            end += 1
+        if end == len(text):
+            self._buffer = text[start:]
+            return None
+
+        count = end - start
+        at_line_start = self._line_start
+        self._line_start = False
+
+        if self._fence_len > 0:
+            if at_line_start and count >= self._fence_len:
+                return self._consume_fence_close(text, start, end)
+            return end
+
+        if self._inline_ticks > 0:
+            if count == self._inline_ticks:
+                self._inline_ticks = 0
+            return end
+
+        if at_line_start and count >= _MIN_FENCE_TICKS:
+            newline_pos = text.find("\n", end)
+            line_rest = text[end:] if newline_pos == -1 else text[end:newline_pos]
+            if "`" in line_rest:
+                self._inline_ticks = count
+            else:
+                self._fence_len = count
+            return end
+
+        self._inline_ticks = count
+        return end
+
+    def _handle_lt(self, text: str, pos: int, out: list[str], deltas: list[tuple[str, str]]) -> int | None:
+        tag = "</think>" if self.in_think else "<think>"
+        if text.startswith(tag, pos):
+            if out:
+                deltas.append(("reasoning" if self.in_think else "text", "".join(out)))
+                out.clear()
+            self.in_think = not self.in_think
+            self._line_start = True
+            return pos + len(tag)
+        if tag.startswith(text[pos:]):
+            self._buffer = text[pos:]
+            return None
+        out.append("<")
+        self._line_start = False
+        return pos + 1
+
+    def _append_plain(self, chunk: str, out: list[str]) -> None:
+        if not chunk:
+            return
+        out.append(chunk)
+        if self._line_start and chunk.strip(" \t"):
+            self._line_start = False
+
+    def _consume_token(self, text: str, pos: int, out: list[str], deltas: list[tuple[str, str]]) -> int | None:
+        ch = text[pos]
+        if ch == "\n":
+            if self._line_start:
+                # CommonMark inline code spans never cross a blank line.
+                self._inline_ticks = 0
+            out.append("\n")
+            self._line_start = True
+            return pos + 1
+        if ch == "`":
+            next_pos = self._handle_backticks(text, pos)
+            if next_pos is not None:
+                out.append(text[pos:next_pos])
+            return next_pos
+        return self._handle_lt(text, pos, out, deltas)
 
     def feed(self, text: str) -> list[tuple[str, str]]:
         """Feed incoming text and return parsed segments."""
         text = self._buffer + text
         self._buffer = ""
         deltas: list[tuple[str, str]] = []
+        out: list[str] = []
+        pos = 0
+        length = len(text)
 
-        while True:
-            tag = "</think>" if self.in_think else "<think>"
-            if tag not in text:
+        while pos < length:
+            regex = _CODE_SPECIAL_RE if self._in_code else _SPECIAL_CHAR_RE
+            match = regex.search(text, pos)
+            if match is None:
+                self._append_plain(text[pos:], out)
                 break
-            before, _, text = text.partition(tag)
-            if before:
-                deltas.append(("reasoning" if self.in_think else "text", before))
-            self.in_think = not self.in_think
+            start = match.start()
+            self._append_plain(text[pos:start], out)
+            next_pos = self._consume_token(text, start, out, deltas)
+            if next_pos is None:
+                break
+            pos = next_pos
 
-        tag = "</think>" if self.in_think else "<think>"
-        text, self._buffer = _buffer_partial_tag(tag, text)
-
-        if text:
-            deltas.append(("reasoning" if self.in_think else "text", text))
+        if out:
+            deltas.append(("reasoning" if self.in_think else "text", "".join(out)))
 
         return deltas
 
     def flush(self, *, hide_reasoning: bool) -> list[dict[str, Any]]:
-        """Flush pending buffer as delta event."""
-        buf, self._buffer = self._buffer, ""
-        if buf and not (self.in_think and hide_reasoning):
-            kind = "reasoning" if self.in_think else "text"
+        """Flush pending buffer as delta event and reset parser state."""
+        buf, was_in_think = self._buffer, self.in_think
+        self._buffer = ""
+        self.in_think = False
+        self._reset_code_state()
+        if buf and not (was_in_think and hide_reasoning):
+            kind = "reasoning" if was_in_think else "text"
             return [{"type": f"{kind}_delta", "content": buf}]
         return []
 

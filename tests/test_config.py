@@ -13,7 +13,9 @@ from ollama_agent.core import render_prompt_template
 from ollama_agent.settings.config import (
     HITLSettings,
     LangSmithSettings,
+    MentionSettings,
     ModelSettings,
+    RAGSettings,
     RuntimeSettings,
     Settings,
     SubAgentMCPServer,
@@ -51,6 +53,7 @@ class TestConfigManagement(unittest.TestCase):
         assert s.rag.default_top_k == 5
         assert s.rag.embedder_model == "embeddinggemma-2:740m"
         assert s.rag.embedding_dims == 768
+        assert s.rag.score_threshold is None
         assert s.hitl == HITLSettings()
         assert s.hitl.tools == {}
         assert s.hitl.safe_commands == []
@@ -230,6 +233,7 @@ class TestConfigManagement(unittest.TestCase):
         )
         assert "You have full access to the host filesystem" in rendered_full_traversal
         assert "operate on a virtual root" not in rendered_full_traversal
+        assert "/project/AGENTS.md" in rendered_full_traversal
         assert "# CLARIFYING QUESTIONS" in rendered_full_traversal
         assert "ask_user" in rendered_full_traversal
         assert "# RAG POLICY" not in rendered_full_traversal
@@ -238,16 +242,19 @@ class TestConfigManagement(unittest.TestCase):
             default_inst,
             {
                 "runtime": {"allow_traversal": False},
+                "rag": {"default_top_k": 7},
                 "rag_active": True,
                 "rag_database": "test_kb",
                 "interactive": False,
             },
         )
         assert "operate on a virtual root" in rendered_full_sandboxed
+        assert "/project/AGENTS.md" in rendered_full_sandboxed
         assert "You have full access to the host filesystem" not in rendered_full_sandboxed
         assert "# CLARIFYING QUESTIONS" not in rendered_full_sandboxed
         assert "# RAG POLICY" in rendered_full_sandboxed
         assert "('test_kb')" in rendered_full_sandboxed
+        assert "(7)" in rendered_full_sandboxed
 
     def test_reset_config_options(self) -> None:
         with pytest.raises(ValueError):
@@ -255,16 +262,19 @@ class TestConfigManagement(unittest.TestCase):
 
         inst_path = Path(self.temp_dir.name) / "instructions.md"
 
+        # Mutate settings before resetting config-file and verify defaults are actually restored
+        save_settings(Settings(model=ModelSettings(name="custom:latest", context_window=32768)), self.settings_file)
         msgs = reset_config(
             "config-file",
             settings_path=self.settings_file,
             instructions_path=inst_path,
         )
-        assert isinstance(msgs, list)
         assert len(msgs) == 1
-        assert self.settings_file.exists()
+        restored = load_settings(self.settings_file)
+        assert restored.model.name == ""
+        assert restored.model.context_window == 10000
 
-        # Modify instructions to test reset of system-prompt
+        # Mutate instructions to test reset of system-prompt
         inst_path.write_text("Custom prompt", encoding="utf-8")
         msgs_prompt = reset_config(
             "system-prompt",
@@ -274,14 +284,17 @@ class TestConfigManagement(unittest.TestCase):
         assert "Reset: Restored default system prompt" in msgs_prompt[0]
         assert "CORE OBJECTIVE" in inst_path.read_text(encoding="utf-8")
 
+        # Mutate both files before resetting "all" and verify both return to defaults
+        save_settings(Settings(model=ModelSettings(name="other:latest")), self.settings_file)
+        inst_path.write_text("Modified prompt", encoding="utf-8")
         msgs_all = reset_config(
             "all",
             settings_path=self.settings_file,
             instructions_path=inst_path,
         )
         assert len(msgs_all) == 2
-        assert self.settings_file.exists()
-        assert inst_path.exists()
+        assert load_settings(self.settings_file).model.name == ""
+        assert "CORE OBJECTIVE" in inst_path.read_text(encoding="utf-8")
 
     def test_settings_from_dict_rejects_unknown_root_keys(self) -> None:
         with pytest.raises(ValueError) as ctx:
@@ -417,6 +430,89 @@ class TestConfigManagement(unittest.TestCase):
             SubAgentSettings(name="worker", interrupt_on={"execute": ["approve", "bogus"]})
         with pytest.raises(ValueError, match=r"subagents\[\]\.interrupt_on"):
             SubAgentSettings(name="", interrupt_on={"execute": ["invalid"]})
+
+    def test_domain_validators_model_runtime_rag_mentions_subagents(self) -> None:
+        # ModelSettings context_window, reasoning_effort, and sampling bounds
+        assert ModelSettings(context_window="MAX").context_window == "max"
+        assert ModelSettings(context_window="8192").context_window == 8192
+        for bad_ctx in (0, -100, "bogus", "²"):
+            with self.subTest(context_window=bad_ctx), pytest.raises(ValueError):
+                ModelSettings(context_window=bad_ctx)
+
+        with pytest.raises(ValueError):
+            ModelSettings(reasoning_effort="invalid effort")
+
+        for bad_sampling in (
+            {"temperature": -0.1},
+            {"temperature": 2.5},
+            {"temperature": float("nan")},
+            {"top_p": 1.1},
+            {"top_k": -1},
+            {"min_p": -0.01},
+            {"presence_penalty": 2.5},
+            {"presence_penalty": -2.5},
+            {"repeat_penalty": 2.1},
+        ):
+            with self.subTest(sampling=bad_sampling), pytest.raises(ValueError):
+                Settings.from_dict({"model": bad_sampling})
+
+        # RuntimeSettings builtin_tool_timeout
+        for bad_timeout in (0, -5):
+            with self.subTest(timeout=bad_timeout), pytest.raises(ValueError):
+                RuntimeSettings(builtin_tool_timeout=bad_timeout)
+
+        # RAGSettings limits and score_threshold
+        for bad_rag in (
+            {"embedding_dims": 0},
+            {"default_top_k": 0},
+            {"chunk_size": 0},
+            {"chunk_overlap": -1},
+            {"chunk_size": 100, "chunk_overlap": 100},
+            {"chunk_size": 100, "chunk_overlap": 150},
+            {"score_threshold": -0.1},
+            {"score_threshold": 1.1},
+            {"score_threshold": float("nan")},
+            {"score_threshold": "0.5"},
+            {"score_threshold": True},
+        ):
+            with self.subTest(rag=bad_rag), pytest.raises(ValueError):
+                Settings.from_dict({"rag": bad_rag})
+
+        rag_valid = Settings.from_dict({"rag": {"score_threshold": 0.65}})
+        assert rag_valid.rag.score_threshold == 0.65
+        save_settings(rag_valid, self.settings_file)
+        assert load_settings(self.settings_file).rag.score_threshold == 0.65
+        assert RAGSettings(score_threshold=0).score_threshold == 0
+        assert RAGSettings(score_threshold=1.0).score_threshold == 1.0
+
+        # MentionSettings positive limits
+        for field_name in ("max_file_size", "max_files", "max_total_size", "max_completions"):
+            with self.subTest(mentions=field_name), pytest.raises(ValueError):
+                MentionSettings(**{field_name: 0})
+
+        # SubAgentSettings context_window and Settings subagent name checks
+        assert SubAgentSettings(name="w", context_window=0).context_window == 0
+        assert SubAgentSettings(name="w", context_window="MAX").context_window == "max"
+        with pytest.raises(ValueError):
+            SubAgentSettings(name="w", context_window=-1)
+        with pytest.raises(ValueError, match="name cannot be empty"):
+            Settings.from_dict({"subagents": [{"name": "   "}]})
+        with pytest.raises(ValueError, match="Duplicate subagent name"):
+            Settings.from_dict({"subagents": [{"name": "coder"}, {"name": "coder"}]})
+
+    def test_load_instructions_and_ensure_memory_write_atomically(self) -> None:
+        inst_file = Path(self.temp_dir.name) / "atomic_inst.md"
+        mem_file = Path(self.temp_dir.name) / "atomic_mem.md"
+
+        with patch("os.replace", side_effect=OSError("disk full")):
+            with pytest.raises(OSError):
+                load_instructions(inst_file)
+            with pytest.raises(OSError):
+                ensure_memory_file(mem_file)
+
+        assert not inst_file.exists()
+        assert not mem_file.exists()
+        assert list(Path(self.temp_dir.name).glob("*.tmp")) == []
 
 
 if __name__ == "__main__":

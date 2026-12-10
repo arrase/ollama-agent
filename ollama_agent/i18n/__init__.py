@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import locale
 import os
+from collections.abc import Iterable
 from importlib import resources
 from typing import Any
 
@@ -27,7 +28,9 @@ SUPPORTED_LOCALES: tuple[str, ...] = (
     "uk",
 )
 DEFAULT_LOCALE = "en"
+_POSIX_C_LOCALES: frozenset[str] = frozenset({"c", "posix"})
 
+_current_locale: str = DEFAULT_LOCALE
 _translations: dict[str, str] = {}
 
 
@@ -36,27 +39,42 @@ def _normalize_lang(raw: str) -> str:
     return clean.split("_")[0].split("-")[0].lower()
 
 
-def _system_locale_candidates() -> list[str]:
-    candidates = []
-    for var in ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"):
-        if var in os.environ:
-            candidates.extend(os.environ[var].split(":"))
-    loc = locale.getlocale()[0]
-    if loc:
-        candidates.append(loc)
-    return candidates
+def _first_supported_locale(candidates: Iterable[str]) -> str | None:
+    for raw in candidates:
+        code = _normalize_lang(raw)
+        if code in _POSIX_C_LOCALES:
+            return DEFAULT_LOCALE
+        if code in SUPPORTED_LOCALES:
+            return code
+    return None
 
 
 def detect_system_language() -> str:
-    for item in _system_locale_candidates():
-        code = _normalize_lang(item)
-        if code in SUPPORTED_LOCALES:
-            return code
-    return DEFAULT_LOCALE
+    # POSIX precedence: an explicit C/POSIX locale in the highest-priority variable
+    # disables translation lookup without falling back to lower-priority env vars or getlocale().
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        if val := os.environ.get(var, "").strip():
+            if _normalize_lang(val) in _POSIX_C_LOCALES:
+                return DEFAULT_LOCALE
+            break
+
+    candidates = (
+        *os.environ.get("LANGUAGE", "").split(":"),
+        os.environ.get("LC_ALL", ""),
+        os.environ.get("LC_MESSAGES", ""),
+        os.environ.get("LANG", ""),
+        locale.getlocale()[0] or "",
+    )
+    return _first_supported_locale(candidates) or DEFAULT_LOCALE
+
+
+def get_locale() -> str:
+    """Return the currently active locale code."""
+    return _current_locale
 
 
 def set_locale(lang: str | None = None) -> None:
-    global _translations
+    global _current_locale, _translations
     target = _normalize_lang(lang) if lang is not None else detect_system_language()
     if target not in SUPPORTED_LOCALES:
         raise ValueError(f"Unsupported language: {lang}. Expected one of: {', '.join(SUPPORTED_LOCALES)}")
@@ -74,6 +92,7 @@ def set_locale(lang: str | None = None) -> None:
             raise ValueError(f"Locale file for '{target}' must be an object of string -> string")
         translations = data
 
+    _current_locale = target
     _translations = translations
 
 
@@ -87,5 +106,6 @@ _ = get_text
 __all__ = [
     "SUPPORTED_LOCALES",
     "_",
+    "get_locale",
     "set_locale",
 ]
