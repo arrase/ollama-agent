@@ -15,7 +15,8 @@ from langchain_core.messages import AIMessage, HumanMessage
 from rich.console import Console
 from textual import events
 from textual.app import App, ComposeResult
-from textual.widgets import Button, Input, OptionList, Static, TextArea
+from textual.containers import ScrollableContainer
+from textual.widgets import Button, Collapsible, Input, Markdown, OptionList, Static, TextArea
 
 from ollama_agent.agent.episodic_memory import HistoryError
 from ollama_agent.interfaces.tui import OllamaREPL
@@ -39,12 +40,14 @@ from ollama_agent.interfaces.tui.widgets import (
     ReplInput,
     SystemOutputWidget,
     UserMessage,
+    WelcomeBanner,
 )
 from ollama_agent.interfaces.tui.widgets.messages import (
+    _SPINNER_FRAMES,
     ApprovalOutcomeMessage,
     ToolCallMessage,
-    ToolOutputMessage,
 )
+from ollama_agent.interfaces.tui.widgets.welcome import _format_cwd
 from ollama_agent.settings.config import HITLSettings, Settings
 from ollama_agent.streaming import InterruptGroup, PendingAction
 from ollama_agent.tasks.commands import apply_task_settings
@@ -74,7 +77,8 @@ class TestTUIComponents(unittest.IsolatedAsyncioTestCase):
         assert "high" in str(rendered)
         assert "Context:" in str(rendered)
         assert "2.0k/16.4k" in str(rendered)
-        assert "YOLO: OFF" in str(rendered)
+        assert "YOLO: ON" not in str(rendered)
+        assert "STEALTH: ON" not in str(rendered)
 
     def test_agent_header_format_zero_tokens(self) -> None:
         self.repl_mock.runtime.settings.model.context_window = 16384
@@ -174,17 +178,9 @@ class TestTUIComponents(unittest.IsolatedAsyncioTestCase):
         assert "you" in str(composed[0].render())
         assert str(composed[1].render()) == "How do I build a minimal CLI?"
 
-    def test_tool_call_and_output_messages(self) -> None:
-        tc = ToolCallMessage("read_file", agent_name="researcher")
-        assert "read_file" in str(tc.render())
-        assert "researcher" in str(tc.render())
-
-        to = ToolOutputMessage(agent_name="researcher", output_len=256)
-        assert "256 chars" in str(to.render())
-        assert "researcher" in str(to.render())
-
-    async def test_agent_response_workflow(self) -> None:
-        class AgentResponseTestApp(App):
+    @staticmethod
+    def _make_response_app() -> App[None]:
+        class _ResponseApp(App[None]):
             def __init__(self) -> None:
                 super().__init__()
                 self.repl = MagicMock()
@@ -193,7 +189,25 @@ class TestTUIComponents(unittest.IsolatedAsyncioTestCase):
             def compose(self) -> ComposeResult:
                 yield AgentResponse()
 
-        app = AgentResponseTestApp()
+        return _ResponseApp()
+
+    def test_tool_call_and_output_messages(self) -> None:
+        tc = ToolCallMessage("read_file", agent_name="researcher", summary="README.md")
+        running = str(tc.render())
+        assert "read_file" in running
+        assert "[researcher]" in running
+        assert "README.md" in running
+
+        tc.complete(output_len=256, duration_ms=120)
+        completed = str(tc.render())
+        assert "✓" in completed
+        assert "read_file" in completed
+        assert "[researcher]" in completed
+        assert "256 chars" in completed
+        assert "120ms" in completed
+
+    async def test_agent_response_workflow(self) -> None:
+        app = self._make_response_app()
         async with app.run_test():
             agent_msg = app.query_one(AgentResponse)
             assert agent_msg is not None
@@ -201,7 +215,6 @@ class TestTUIComponents(unittest.IsolatedAsyncioTestCase):
             # Test appending thinking
             agent_msg.append_thinking("Thinking step 1...")
             agent_msg.append_thinking(" step 2...")
-            assert agent_msg.current_thinking is not None
             assert agent_msg.current_thinking is not None
             agent_msg._animate_thinking()
             assert "Thinking" in agent_msg.current_thinking.title
@@ -211,20 +224,249 @@ class TestTUIComponents(unittest.IsolatedAsyncioTestCase):
             agent_msg.flush_text()
             assert agent_msg.current_text_widget is not None
 
-            # Tool call
-            agent_msg.add_tool_call("web_search")
-            agent_msg.add_tool_output(output_len=120)
+            # Unified ToolCallMessage updated in place on completion
+            agent_msg.add_tool_call("web_search", summary="textual", call_id="c1")
+            agent_msg.complete_tool_call(output_len=120, call_id="c1", duration_ms=45)
             agent_msg.add_error("Network timeout")
             agent_msg.add_warning("High latency")
             agent_msg.finish_generation()
 
             # Verify mounted widgets
-            tool_calls = agent_msg.query(ToolCallMessage)
+            tool_calls = list(agent_msg.query(ToolCallMessage))
             assert len(tool_calls) == 1
-            tool_outputs = agent_msg.query(ToolOutputMessage)
-            assert len(tool_outputs) == 1
+            rendered_tool = str(tool_calls[0].render())
+            assert "✓" in rendered_tool
+            assert "web_search" in rendered_tool
+            assert "textual" in rendered_tool
+            assert "120 chars" in rendered_tool
+            assert "45ms" in rendered_tool
             sys_msgs = agent_msg.query(".system-message")
             assert len(sys_msgs) == 2
+
+    async def test_tool_call_message_live_lifecycle_and_error_state(self) -> None:
+        app = self._make_response_app()
+        async with app.run_test() as pilot:
+            agent_msg = app.query_one(AgentResponse)
+
+            # Starts running with spinner timer mounted, agent badge, tool name, and arg summary
+            fast = agent_msg.add_tool_call("read_file", agent="researcher", summary="app.py", call_id="c-fast")
+            await pilot.pause()
+            assert fast._status == "running"
+            assert fast._spinner_timer is not None
+            running_text = str(fast.render())
+            assert _SPINNER_FRAMES[fast._frame] in running_text
+            assert "[researcher]" in running_text
+            assert "read_file" in running_text
+            assert "app.py" in running_text
+
+            # Complete with ms duration stops timer and updates in place with ✓
+            fast.complete(output_len=128, duration_ms=42, is_error=False)
+            assert fast._status == "ok"
+            assert fast._spinner_timer is None
+            done_fast = str(fast.render())
+            assert "✓" in done_fast
+            assert "128 chars" in done_fast
+            assert "42ms" in done_fast
+
+            # Complete with >= 1s duration formats as seconds (1.5s)
+            slow = agent_msg.add_tool_call("execute", summary="pytest", call_id="c-slow")
+            await pilot.pause()
+            slow.complete(output_len=512, duration_ms=1500, is_error=False)
+            assert slow._spinner_timer is None
+            done_slow = str(slow.render())
+            assert "✓" in done_slow
+            assert "512 chars" in done_slow
+            assert "1.5s" in done_slow
+
+            # Complete with is_error=True shows ✗ error state
+            failed = agent_msg.add_tool_call("execute", summary="false", call_id="c-err")
+            await pilot.pause()
+            failed.complete(output_len=19, duration_ms=12, is_error=True)
+            assert failed._status == "error"
+            assert failed._spinner_timer is None
+            done_err = str(failed.render())
+            assert "✗" in done_err
+            assert "19 chars" in done_err
+            assert "12ms" in done_err
+
+    async def test_tool_call_parallel_matching_orphan_and_finish_generation(self) -> None:
+        app = self._make_response_app()
+        async with app.run_test() as pilot:
+            agent_msg = app.query_one(AgentResponse)
+
+            # Parallel calls: inner subagent call finishes while outer task call stays running
+            outer = agent_msg.add_tool_call("task", summary="audit codebase", call_id="outer-1")
+            inner = agent_msg.add_tool_call("read_file", agent="auditor", summary="main.py", call_id="inner-1")
+            await pilot.pause()
+
+            completed = agent_msg.complete_tool_call(
+                output_len=320,
+                agent="auditor",
+                name="read_file",
+                call_id="inner-1",
+                duration_ms=42,
+            )
+            assert completed is inner
+            assert inner._status == "ok"
+            assert inner._spinner_timer is None
+            assert "✓" in str(inner.render())
+            assert "320 chars" in str(inner.render())
+            assert "42ms" in str(inner.render())
+            assert outer._status == "running"
+            assert outer._spinner_timer is not None
+
+            # finish_generation() stops lingering spinner timers on unfinished calls
+            agent_msg.finish_generation()
+            assert outer._spinner_timer is None
+            assert agent_msg._active_tools == []
+
+            # Orphan complete_tool_call mounts a completed ToolCallMessage cleanly without a running timer
+            orphan = agent_msg.complete_tool_call(
+                output_len=88,
+                agent="helper",
+                name="grep",
+                call_id="orphan-1",
+                duration_ms=1500,
+            )
+            await pilot.pause()
+            assert orphan in list(agent_msg.query(ToolCallMessage))
+            assert orphan._status == "ok"
+            assert orphan._spinner_timer is None
+            orphan_text = str(orphan.render())
+            assert "✓" in orphan_text
+            assert "[helper]" in orphan_text
+            assert "grep" in orphan_text
+            assert "88 chars" in orphan_text
+            assert "1.5s" in orphan_text
+
+    async def test_approval_outcome_merges_into_tool_call_for_approved_allowed_edited(self) -> None:
+        app = self._make_response_app()
+        cases: list[tuple[str, str, str, str | None]] = [
+            ("approved", "Approved", "execute", "worker"),
+            ("allowed", "Allowed for session & approved", "write_file", None),
+            ("edited", "Edited", "execute", None),
+        ]
+        async with app.run_test() as pilot:
+            agent_msg = app.query_one(AgentResponse)
+            for variant, label, tool_name, agent_name in cases:
+                outcome = agent_msg.add_approval_outcome(
+                    f"{tool_name} — {label}",
+                    variant=variant,
+                    tool_name=tool_name,
+                    agent_name=agent_name,
+                    arg_summary="ls -la",
+                    outcome_label=label,
+                )
+                await pilot.pause()
+                assert outcome.mergeable
+                assert outcome in list(agent_msg.query(ApprovalOutcomeMessage))
+
+                tc = agent_msg.add_tool_call(tool_name, agent=agent_name, summary="ls -la", call_id=f"c-{variant}")
+                await pilot.pause()
+
+                assert list(agent_msg.query(ApprovalOutcomeMessage)) == []
+                assert tc.approval_variant == variant
+                running = str(tc.render())
+                assert tool_name in running
+                assert label in running
+
+                agent_msg.complete_tool_call(output_len=64, agent=agent_name, name=tool_name, call_id=f"c-{variant}")
+                completed = str(tc.render())
+                assert "✓" in completed
+                assert label in completed
+                assert "64 chars" in completed
+
+    async def test_approval_outcome_rejected_and_cancelled_stay_mounted_with_args(self) -> None:
+        app, _repl = self._make_approval_app()
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll", ScrollableContainer)
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            panel = app.query_one(ApprovalPanel)
+
+            # Rejecting keeps ApprovalOutcomeMessage mounted with arg_summary and does not merge
+            with patch.object(app, "_handle_approval_decision", new_callable=AsyncMock):
+                panel.start(
+                    self._single_group(name="execute", args={"command": "rm -rf /tmp/demo"}, agent_name="worker"),
+                    scroll=chat_scroll,
+                    agent_msg=agent_msg,
+                )
+                await pilot.pause()
+                await pilot.press("n")
+                await pilot.pause()
+
+            agent_msg.add_tool_call("execute", agent="worker", summary="echo ok", call_id="c-after-reject")
+            await pilot.pause()
+            outcomes = list(agent_msg.query(ApprovalOutcomeMessage))
+            assert len(outcomes) == 1
+            assert not outcomes[0].mergeable
+            rejected_text = str(outcomes[0].render())
+            assert "✗" in rejected_text
+            assert "[worker]" in rejected_text
+            assert "execute" in rejected_text
+            assert "rm -rf /tmp/demo" in rejected_text
+            assert "Rejected" in rejected_text
+
+            # Cancelling keeps ApprovalOutcomeMessage mounted with arg_summary
+            with patch.object(app, "cancel_approval", new_callable=AsyncMock):
+                panel.start(
+                    self._single_group(name="write_file", args={"file_path": "/etc/demo.conf", "content": "x"}),
+                    scroll=chat_scroll,
+                    agent_msg=agent_msg,
+                )
+                await pilot.pause()
+                await pilot.press("c")
+                await pilot.pause()
+
+            outcomes = list(agent_msg.query(ApprovalOutcomeMessage))
+            assert len(outcomes) == 2
+            assert not outcomes[1].mergeable
+            cancelled_text = str(outcomes[1].render())
+            assert "✗" in cancelled_text
+            assert "write_file" in cancelled_text
+            assert "/etc/demo.conf" in cancelled_text
+            assert "Cancelled" in cancelled_text
+
+    async def test_thinking_elapsed_duration_and_after_activity_spacing(self) -> None:
+        # Plain text without prior activity has no after-activity class
+        plain_app = self._make_response_app()
+        async with plain_app.run_test():
+            plain_msg = plain_app.query_one(AgentResponse)
+            plain_msg.append_text("Direct answer")
+            plain_msg.flush_text()
+            assert isinstance(plain_msg.current_text_widget, Markdown)
+            assert not plain_msg.current_text_widget.has_class("after-activity")
+
+        # Thinking >= 0.1s removes thinking-active, appends duration, and marks subsequent Markdown after-activity
+        clock = [100.0]
+        app = self._make_response_app()
+        with patch("ollama_agent.interfaces.tui.widgets.messages.time.monotonic", side_effect=lambda: clock[0]):
+            async with app.run_test():
+                agent_msg = app.query_one(AgentResponse)
+                agent_msg.append_thinking("Analyzing request")
+                thinking = agent_msg.current_thinking
+                assert isinstance(thinking, Collapsible)
+                assert thinking.has_class("thinking-active")
+
+                clock[0] = 101.4
+                agent_msg.append_text("Final answer")
+                agent_msg.flush_text()
+
+                assert not thinking.has_class("thinking-active")
+                assert thinking.title == "Thought process · 1.4s"
+                assert isinstance(agent_msg.current_text_widget, Markdown)
+                assert agent_msg.current_text_widget.has_class("after-activity")
+
+                # Thinking < 0.1s omits elapsed duration
+                clock[0] = 200.0
+                agent_msg.append_thinking("Quick check")
+                brief = agent_msg.current_thinking
+                assert isinstance(brief, Collapsible)
+                assert brief.has_class("thinking-active")
+                clock[0] = 200.05
+                agent_msg.finish_generation()
+                assert not brief.has_class("thinking-active")
+                assert brief.title == "Thought process"
 
     def test_system_output_widget_lifecycle(self) -> None:
         widget = SystemOutputWidget()
@@ -644,8 +886,11 @@ class TestTUIComponents(unittest.IsolatedAsyncioTestCase):
                 assert not panel.has_class("question-mode")
                 outcomes = list(agent_msg.query(ApprovalOutcomeMessage))
                 assert len(outcomes) == 1
-                assert "[deployer]" in str(outcomes[0].render())
-                assert "staging" in str(outcomes[0].render())
+                outcome_text = str(outcomes[0].render())
+                assert "[deployer]" in outcome_text
+                assert "Deploy to staging?" in outcome_text
+                assert "↳" in outcome_text
+                assert "staging" in outcome_text
 
     async def test_approval_panel_custom_payload_none_and_escape_cancel(self) -> None:
         app, _repl = self._make_approval_app()
@@ -1535,18 +1780,302 @@ class TestOllamaAgentApp(unittest.IsolatedAsyncioTestCase):
             renderer = _TUIStreamingRenderer(app, chat_scroll, agent_msg)
             renderer.on_reasoning_delta({"type": "reasoning_delta", "content": "Let me think..."})
             renderer.on_text_delta({"type": "text_delta", "content": "Done response"})
-            renderer.on_tool_call({"type": "tool_call", "name": "file_search", "agent_name": "worker"})
-            renderer.on_tool_output({"type": "tool_output", "agent_name": "worker", "output_len": 64})
+            renderer.on_tool_call(
+                {
+                    "type": "tool_call",
+                    "name": "file_search",
+                    "agent_name": "worker",
+                    "summary": "*.py",
+                    "call_id": "call-1",
+                }
+            )
+            renderer.on_tool_output(
+                {
+                    "type": "tool_output",
+                    "agent_name": "worker",
+                    "name": "file_search",
+                    "call_id": "call-1",
+                    "output_len": 64,
+                    "duration_ms": 85,
+                }
+            )
             renderer.on_warning({"type": "warning", "content": "Rate limit warning"})
             renderer.on_error({"type": "error", "content": "Something failed"})
             renderer.close()
 
-            tool_calls = agent_msg.query(ToolCallMessage)
+            tool_calls = list(agent_msg.query(ToolCallMessage))
             assert len(tool_calls) == 1
-            tool_outputs = agent_msg.query(ToolOutputMessage)
-            assert len(tool_outputs) == 1
+            rendered_tool = str(tool_calls[0].render())
+            assert "✓" in rendered_tool
+            assert "[worker]" in rendered_tool
+            assert "file_search" in rendered_tool
+            assert "*.py" in rendered_tool
+            assert "64 chars" in rendered_tool
+            assert "85ms" in rendered_tool
             sys_msgs = agent_msg.query(".system-message")
             assert len(sys_msgs) == 2
+
+    async def test_welcome_banner_content_and_refresh_on_slash_commands(self) -> None:
+        repl_mock = make_mock_repl()
+        repl_mock.console = Console(file=io.StringIO())
+        repl_mock.runtime.settings.model.name = "qwen2.5-coder:32b"
+        repl_mock.runtime.settings.model.reasoning_effort = "high"
+        repl_mock._rag_ctx = None
+
+        def _set_model(args: list[str]) -> None:
+            repl_mock.runtime.settings.model.name = args[-1]
+
+        def _set_effort(args: list[str]) -> None:
+            repl_mock.runtime.settings.model.reasoning_effort = args[-1]
+
+        def _load_rag(args: list[str]) -> None:
+            rag_ctx = MagicMock()
+            rag_ctx.rag_manager.current_database = args[-1]
+            repl_mock._rag_ctx = rag_ctx
+
+        repl_mock._get_commands.return_value = {
+            "/model": _set_model,
+            "/effort": _set_effort,
+            "/rag": _load_rag,
+        }
+
+        app = OllamaAgentApp(repl_mock)
+        async with app.run_test() as pilot:
+            welcome = app.query_one(WelcomeBanner)
+            chat_scroll = app.query_one("#chat-scroll")
+            assert welcome.display
+            assert not chat_scroll.display
+
+            initial = str(welcome.render())
+            assert "ollama-agent" in initial
+            assert "qwen2.5-coder:32b" in initial
+            assert "high" in initial
+            assert _format_cwd() in initial
+            for hint in ("commands", "files", "complete", "newline"):
+                assert hint in initial
+            assert "RAG:" not in initial
+
+            await run_slash_command(app, "/model set llama3.2:latest")
+            await pilot.pause()
+            assert "llama3.2:latest" in str(welcome.render())
+
+            await run_slash_command(app, "/effort low")
+            await pilot.pause()
+            assert "low" in str(welcome.render())
+
+            await run_slash_command(app, "/rag load docs_db")
+            await pilot.pause()
+            with_rag = str(welcome.render())
+            assert "RAG:" in with_rag
+            assert "docs_db" in with_rag
+
+    async def test_welcome_banner_hidden_on_turn_and_restored_on_new_and_clear(self) -> None:
+        repl_mock = make_mock_repl()
+        repl_mock.console = Console(file=io.StringIO())
+        app = OllamaAgentApp(repl_mock)
+
+        async with app.run_test() as pilot:
+            welcome = app.query_one(WelcomeBanner)
+            chat_scroll = app.query_one("#chat-scroll", ScrollableContainer)
+            assert welcome.display
+            assert not chat_scroll.display
+
+            # mount_turn_widgets hides WelcomeBanner and shows #chat-scroll
+            app.mount_turn_widgets("First turn")
+            await pilot.pause()
+            assert not welcome.display
+            assert chat_scroll.display
+
+            # /new restores WelcomeBanner
+            with patch("ollama_agent.interfaces.tui.repl.new_session", return_value="sess-new-1"):
+                await run_slash_command(app, "/new")
+                await pilot.pause()
+            assert welcome.display
+            assert not chat_scroll.display
+
+            # /clear restores WelcomeBanner after a turn
+            app.mount_turn_widgets("Second turn")
+            await pilot.pause()
+            assert not welcome.display
+            with patch("ollama_agent.interfaces.tui.repl.new_session", return_value="sess-new-2"):
+                await run_slash_command(app, "/clear")
+                await pilot.pause()
+            assert welcome.display
+            assert not chat_scroll.display
+
+    async def test_welcome_banner_transitions_on_session_resume_and_delete(self) -> None:
+        repl_mock = make_mock_repl()
+        repl_mock.console = Console(file=io.StringIO())
+        repl_mock.runtime.thread_id = "active1234"
+
+        def _fake_delete(args: list[str]) -> None:
+            repl_mock.console.print(f"[green]✓ Deleted session: {args[1]}[/green]")
+
+        repl_mock._get_commands.return_value = {"/session": _fake_delete}
+        app = OllamaAgentApp(repl_mock)
+
+        async with app.run_test() as pilot:
+            welcome = app.query_one(WelcomeBanner)
+            chat_scroll = app.query_one("#chat-scroll", ScrollableContainer)
+
+            # /session resume with messages hides WelcomeBanner
+            repl_mock.runtime.get_thread_messages = AsyncMock(return_value=[HumanMessage(content="Past msg")])
+            repl_mock.runtime.get_pending_interrupts = AsyncMock(return_value=())
+            with patch("ollama_agent.interfaces.tui.commands.resume_session", return_value="sess-with-msgs"):
+                await run_slash_command(app, "/session resume sess-with-msgs")
+                await pilot.pause()
+            assert not welcome.display
+            assert chat_scroll.display
+
+            # /session resume of an empty thread shows WelcomeBanner again
+            repl_mock.runtime.get_thread_messages = AsyncMock(return_value=[])
+            repl_mock.runtime.get_pending_interrupts = AsyncMock(return_value=())
+            with patch("ollama_agent.interfaces.tui.commands.resume_session", return_value="sess-empty"):
+                await run_slash_command(app, "/session resume sess-empty")
+                await pilot.pause()
+            assert welcome.display
+            assert not chat_scroll.display
+
+            # /session resume with pending interrupts (even with no messages) hides WelcomeBanner
+            pending_intr = SimpleNamespace(
+                id="intr-only",
+                value={"action_requests": [{"name": "execute", "args": {"command": "ls"}}]},
+            )
+            repl_mock.runtime.get_thread_messages = AsyncMock(return_value=[])
+            repl_mock.runtime.get_pending_interrupts = AsyncMock(return_value=(pending_intr,))
+            with patch("ollama_agent.interfaces.tui.commands.resume_session", return_value="active1234"):
+                await run_slash_command(app, "/session resume active1234")
+                await pilot.pause()
+            assert not welcome.display
+            assert chat_scroll.display
+
+            # /session delete of active thread restores WelcomeBanner
+            with patch("ollama_agent.interfaces.tui.repl.new_session", return_value="sess-after-del"):
+                await run_slash_command(app, "/session delete active1234")
+                await pilot.pause()
+            assert welcome.display
+            assert not chat_scroll.display
+
+    async def test_layout_and_alignment_wide_and_narrow(self) -> None:
+        for size in ((180, 40), (80, 30)):
+            width, _height = size
+            with self.subTest(size=size):
+                repl_mock = make_mock_repl()
+                app = OllamaAgentApp(repl_mock)
+                async with app.run_test(size=size) as pilot:
+                    chat_scroll, agent_msg = app.mount_turn_widgets("Check layout alignment")
+                    agent_msg.append_text("Agent response on the left.")
+                    agent_msg.flush_text()
+                    await pilot.pause()
+
+                    header = app.query_one(AgentHeader)
+                    footer = app.query_one(AgentFooter)
+                    user_msg = chat_scroll.query_one(UserMessage)
+                    user_role = user_msg.query_one(".user-role")
+                    user_content = user_msg.query_one(".user-content")
+                    input_container = app.query_one("#input-container")
+
+                    assert header.region.x == 0
+                    assert header.region.width == width
+                    assert header.styles.text_align == "center"
+
+                    assert footer.region.x == 0
+                    assert footer.region.width == width
+                    assert footer.styles.text_align == "center"
+
+                    assert user_msg.region.width == chat_scroll.content_region.width
+                    assert user_role.styles.text_align == "right"
+                    assert user_content.styles.text_align == "right"
+
+                    assert agent_msg.region.x == 2
+
+                    expected_input_width = (
+                        width - input_container.styles.margin.left - input_container.styles.margin.right
+                    )
+                    assert input_container.region.x == input_container.styles.margin.left
+                    assert input_container.region.width == expected_input_width
+
+    async def test_tool_call_pre_mount_stop_orphan_isolation_and_subagent_resume(self) -> None:
+        repl_mock = make_mock_repl()
+        app = OllamaAgentApp(repl_mock)
+        async with app.run_test() as pilot:
+            chat_scroll, agent_msg = app.mount_turn_widgets("Run subagent")
+
+            # 1. finish_generation() before ToolCallMessage.on_mount() must never leak a spinner timer
+            pre_mount_tool = agent_msg.add_tool_call("read_file", summary="a.py", call_id="c-early")
+            agent_msg.finish_generation()
+            await pilot.pause()
+            assert pre_mount_tool._status == "stopped"
+            assert pre_mount_tool._spinner_timer is None
+            assert "•" in str(pre_mount_tool.render())
+
+            # 2. Orphan complete_tool_call with mismatched call_id must NOT hijack an active outer task
+            outer_task = agent_msg.add_tool_call("task", agent="reviewer", summary="Check PR", call_id="c-task")
+            await pilot.pause()
+            orphan = agent_msg.complete_tool_call(42, agent="helper", name="grep", call_id="c-unknown")
+            await pilot.pause()
+            assert orphan is not outer_task
+            assert outer_task._status == "running"
+            assert outer_task in agent_msg._active_tools
+
+            # 3. Interrupt pause preserves active outer task and resume deduplicates by call_id
+            agent_msg.finish_generation(preserve_active=True)
+            assert outer_task._spinner_timer is None
+            assert outer_task._status == "running"
+            resumed = agent_msg.add_tool_call("task", agent="reviewer", summary="Check PR", call_id="c-task")
+            await pilot.pause()
+            assert resumed is outer_task
+            assert outer_task._spinner_timer is not None
+            assert len(list(agent_msg.query(ToolCallMessage))) == 3
+
+            # 4. Completing outer task finishes cleanly and stale pending approvals clear on finish_generation
+            agent_msg.complete_tool_call(320, agent="reviewer", name="task", call_id="c-task", duration_ms=1200)
+            assert outer_task._status == "ok"
+            agent_msg.add_approval_outcome(
+                variant="approved",
+                tool_name="write_file",
+                arg_summary="stale.txt",
+                outcome_label="Approved",
+            )
+            assert len(agent_msg._pending_approvals) == 1
+            agent_msg.finish_generation()
+            assert agent_msg._pending_approvals == []
+            assert chat_scroll.display
+
+    async def test_approval_panel_edit_outcome_displays_edited_arguments(self) -> None:
+        repl_mock = make_mock_repl()
+        app = OllamaAgentApp(repl_mock)
+        async with app.run_test() as pilot:
+            chat_scroll, agent_msg = app.mount_turn_widgets("Edit command")
+            panel = app.query_one(ApprovalPanel)
+            groups = [
+                InterruptGroup(
+                    interrupt_id="intr-edit",
+                    actions=(
+                        PendingAction(
+                            name="execute",
+                            args={"command": "rm -rf ./tmp"},
+                            allowed_decisions=("approve", "edit", "reject"),
+                        ),
+                    ),
+                )
+            ]
+            with patch.object(app, "_handle_approval_decision", new_callable=AsyncMock):
+                panel.start(groups, scroll=chat_scroll, agent_msg=agent_msg)
+                await pilot.pause()
+                await pilot.press("e")
+                await pilot.pause()
+                inp = panel.query_one("#approval-input", Input)
+                inp.value = "ls -la ./tmp"
+                await pilot.press("enter")
+                await pilot.pause()
+
+            outcomes = list(agent_msg.query(ApprovalOutcomeMessage))
+            assert len(outcomes) == 1
+            rendered = str(outcomes[0].render())
+            assert "ls -la ./tmp" in rendered
+            assert "rm -rf ./tmp" not in rendered
+            assert "Edited" in rendered
 
 
 class TestOllamaREPLUnit(unittest.IsolatedAsyncioTestCase):

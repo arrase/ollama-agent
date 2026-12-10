@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
+from ollama_agent.core import summarize_tool_args
 from ollama_agent.core.common import (
     QUICK_PREVIEW_LIMIT,
     atomic_write_text,
@@ -58,6 +59,76 @@ class TestCommonUtilities(unittest.TestCase):
         shortened = shorten(long_text)
         assert len(shortened) == QUICK_PREVIEW_LIMIT
         assert shortened.endswith("...")
+
+    def test_summarize_tool_args_primary_keys(self) -> None:
+        assert summarize_tool_args("execute", {"command": "pytest -q"}) == "pytest -q"
+        assert summarize_tool_args("write_file", {"file_path": "/app/main.py", "content": "print(1)"}) == "/app/main.py"
+        assert summarize_tool_args("read_file", {"file_path": "README.md", "offset": 0}) == "README.md"
+        assert summarize_tool_args("ls", {"path": "/workspace/src"}) == "/workspace/src"
+        assert summarize_tool_args("rag_search", {"query": "streaming architecture", "top_k": 5}) == (
+            "streaming architecture"
+        )
+        assert summarize_tool_args("fetch_url", {"url": "https://example.com"}) == "https://example.com"
+        assert summarize_tool_args("ask_user", {"question": "Which env?"}) == "Which env?"
+        assert summarize_tool_args("web_search", {"q": "python asyncio"}) == "python asyncio"
+        assert summarize_tool_args("session_tool", {"session_id": "sess-42"}) == "sess-42"
+        assert summarize_tool_args("named_tool", {"name": "alpha"}) == "alpha"
+
+    def test_summarize_tool_args_glob_and_grep(self) -> None:
+        assert summarize_tool_args("glob", {"pattern": "**/*.py", "path": "ollama_agent"}) == "**/*.py (ollama_agent)"
+        assert summarize_tool_args("glob", {"pattern": "**/*.py", "path": "."}) == "**/*.py"
+        assert summarize_tool_args("glob", {"pattern": "**/*.py"}) == "**/*.py"
+        assert summarize_tool_args("grep", {"pattern": "TODO", "path": "tests"}) == "TODO (tests)"
+        assert summarize_tool_args("grep", {"pattern": "TODO", "path": "."}) == "TODO"
+        assert summarize_tool_args("grep", {"pattern": "TODO"}) == "TODO"
+        assert summarize_tool_args("glob", {"pattern": "*.md", "path": "   "}) == "*.md"
+        assert summarize_tool_args("grep", {"pattern": 404, "path": "logs"}) == "404 (logs)"
+        assert summarize_tool_args("glob", {"path": "src"}) == "src"
+
+    def test_summarize_tool_args_task_skips_subagent_type(self) -> None:
+        assert (
+            summarize_tool_args("task", {"subagent_type": "reviewer", "description": "Audit auth flow"})
+            == "Audit auth flow"
+        )
+        assert summarize_tool_args("task", {"subagent_type": "reviewer"}) == ""
+        assert (
+            summarize_tool_args("task", {"subagent_type": "reviewer", "prompt": "Check tests"}) == "prompt=Check tests"
+        )
+
+    def test_summarize_tool_args_fallback_and_non_scalars(self) -> None:
+        assert summarize_tool_args("execute", {}) == ""
+        assert summarize_tool_args("mcp_github", {"repo": "ollama-agent", "limit": 10}) == "repo=ollama-agent"
+        assert summarize_tool_args("mcp_github", {"offset": 0}) == "offset=0"
+        assert summarize_tool_args("mcp_github", {"threshold": 0.75}) == "threshold=0.75"
+        assert (
+            summarize_tool_args(
+                "mcp_custom",
+                {"flag": True, "enabled": False, "items": [1, 2], "meta": {"a": 1}, "empty": None, "blank": "   "},
+            )
+            == ""
+        )
+        assert summarize_tool_args("mcp_custom", {"flag": True, "items": ["x"], "target": "ok"}) == "target=ok"
+        assert (
+            summarize_tool_args("custom", {"command": True, "path": "   ", "query": "fallback query"})
+            == "fallback query"
+        )
+
+    def test_summarize_tool_args_truncates_and_collapses_newlines(self) -> None:
+        long_cmd = "echo " + "x" * QUICK_PREVIEW_LIMIT
+        shortened = summarize_tool_args("execute", {"command": long_cmd})
+        assert len(shortened) == QUICK_PREVIEW_LIMIT
+        assert shortened.endswith("...")
+
+        long_glob = summarize_tool_args("glob", {"pattern": "*" * QUICK_PREVIEW_LIMIT, "path": "subdir"})
+        assert len(long_glob) == QUICK_PREVIEW_LIMIT
+        assert long_glob.endswith("...")
+
+        long_mcp = summarize_tool_args("mcp_custom", {"payload": "y" * QUICK_PREVIEW_LIMIT})
+        assert len(long_mcp) == QUICK_PREVIEW_LIMIT
+        assert long_mcp.startswith("payload=")
+        assert long_mcp.endswith("...")
+
+        assert summarize_tool_args("execute", {"command": "line1\nline2"}) == "line1 line2"
 
     def test_validate_identifier_valid_names(self) -> None:
         assert validate_identifier("valid_name-123", "identifier") == "valid_name-123"

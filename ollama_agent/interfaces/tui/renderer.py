@@ -52,13 +52,19 @@ class _TUIStreamingRenderer(StreamingRenderer):
         self.widget.add_tool_call(
             name=event["name"],
             agent=event.get("agent_name"),
+            summary=event.get("summary", ""),
+            call_id=event.get("call_id"),
         )
         self._scroll()
 
     def on_tool_output(self, event: dict[str, Any]) -> None:
-        self.widget.add_tool_output(
+        self.widget.complete_tool_call(
             output_len=event["output_len"],
             agent=event.get("agent_name"),
+            name=event.get("name"),
+            call_id=event.get("call_id"),
+            duration_ms=event.get("duration_ms"),
+            is_error=bool(event.get("is_error", False)),
         )
         self._scroll()
 
@@ -76,5 +82,5 @@ class _TUIStreamingRenderer(StreamingRenderer):
 
     def close(self) -> None:
         self._timer.stop()
-        self.widget.finish_generation()
+        self.widget.finish_generation(preserve_active=self.last_interrupt is not None)
         self._do_scroll()

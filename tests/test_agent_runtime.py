@@ -95,10 +95,21 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
             assert res.content == "done"
             # Verify stream_writer was called for tool_call and tool_output
             assert mock_runtime.stream_writer.call_count == 2
-            call_args_list = mock_runtime.stream_writer.call_args_list
-            assert call_args_list[0][0][0]["type"] == "tool_call"
-            assert call_args_list[0][0][0]["name"] == "web_search"
-            assert call_args_list[1][0][0]["type"] == "tool_output"
+            call_event = mock_runtime.stream_writer.call_args_list[0][0][0]
+            out_event = mock_runtime.stream_writer.call_args_list[1][0][0]
+            assert call_event == {
+                "type": "tool_call",
+                "name": "web_search",
+                "call_id": "call-1",
+                "summary": "python",
+            }
+            assert out_event["type"] == "tool_output"
+            assert out_event["name"] == "web_search"
+            assert out_event["call_id"] == "call-1"
+            assert out_event["output_len"] == len("done")
+            assert isinstance(out_event["duration_ms"], int)
+            assert out_event["duration_ms"] >= 0
+            assert out_event["is_error"] is False
 
     async def test_stream_tool_events_task_subagent_type(self) -> None:
         mock_runtime = MagicMock()
@@ -122,10 +133,21 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
 
         assert res == "simple string result"
         call_event = mock_runtime.stream_writer.call_args_list[0][0][0]
-        assert call_event["agent_name"] == "analyst"
+        assert call_event == {
+            "type": "tool_call",
+            "name": "task",
+            "call_id": "call-2b",
+            "agent_name": "analyst",
+        }
         out_event = mock_runtime.stream_writer.call_args_list[1][0][0]
+        assert out_event["type"] == "tool_output"
+        assert out_event["name"] == "task"
+        assert out_event["call_id"] == "call-2b"
         assert out_event["agent_name"] == "analyst"
         assert out_event["output_len"] == len("simple string result")
+        assert isinstance(out_event["duration_ms"], int)
+        assert out_event["duration_ms"] >= 0
+        assert out_event["is_error"] is False
 
     async def test_stream_tool_events_inside_subagent_uses_lc_agent_name(self) -> None:
         mock_runtime = MagicMock()
@@ -155,9 +177,25 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
 
         assert res == "file content"
         call_event = mock_runtime.stream_writer.call_args_list[0][0][0]
-        assert call_event == {"type": "tool_call", "name": "read_file", "agent_name": "code-reviewer"}
+        assert call_event == {
+            "type": "tool_call",
+            "name": "read_file",
+            "call_id": "sub-call-1",
+            "summary": "main.py",
+            "agent_name": "code-reviewer",
+        }
         out_event = mock_runtime.stream_writer.call_args_list[1][0][0]
-        assert out_event == {"type": "tool_output", "output_len": len("file content"), "agent_name": "code-reviewer"}
+        assert isinstance(out_event["duration_ms"], int)
+        assert out_event["duration_ms"] >= 0
+        assert out_event == {
+            "type": "tool_output",
+            "name": "read_file",
+            "call_id": "sub-call-1",
+            "output_len": len("file content"),
+            "duration_ms": out_event["duration_ms"],
+            "is_error": False,
+            "agent_name": "code-reviewer",
+        }
 
     async def test_stream_tool_events_task_command_output_len_and_no_timeout(self) -> None:
         mock_runtime = MagicMock()
@@ -182,7 +220,12 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
 
         assert isinstance(res, Command)
         out_event = mock_runtime.stream_writer.call_args_list[1][0][0]
+        assert out_event["name"] == "task"
+        assert out_event["call_id"] == "call-2d"
         assert out_event["output_len"] == len("subagent final report")
+        assert isinstance(out_event["duration_ms"], int)
+        assert out_event["duration_ms"] >= 0
+        assert out_event["is_error"] is False
 
     async def test_stream_tool_events_timeout_returns_tool_message(self) -> None:
         async def slow_handler(_req: object) -> str:
@@ -205,8 +248,57 @@ class TestAgentRuntimeComponents(unittest.IsolatedAsyncioTestCase):
         assert result.status == "error"
         assert "timed out after 0.01s" in result.content
         assert mock_runtime.stream_writer.call_count == 2
-        call_events = [c[0][0]["type"] for c in mock_runtime.stream_writer.call_args_list]
-        assert call_events == ["tool_call", "tool_output"]
+        call_event = mock_runtime.stream_writer.call_args_list[0][0][0]
+        out_event = mock_runtime.stream_writer.call_args_list[1][0][0]
+        assert call_event == {"type": "tool_call", "name": "slow_tool", "call_id": "call-3"}
+        assert out_event["type"] == "tool_output"
+        assert out_event["name"] == "slow_tool"
+        assert out_event["call_id"] == "call-3"
+        assert out_event["is_error"] is True
+        assert isinstance(out_event["duration_ms"], int)
+        assert out_event["duration_ms"] >= 0
+
+    async def test_stream_tool_events_detects_error_results(self) -> None:
+        async def error_dict_handler(_req: object) -> dict[str, Any]:
+            return {"success": False, "error": "No RAG database loaded"}
+
+        async def ok_dict_handler(_req: object) -> dict[str, Any]:
+            return {"success": True, "context": "ok"}
+
+        async def error_command_handler(_req: object) -> Command[Any]:
+            return Command(
+                update={"messages": [ToolMessage(content="boom", tool_call_id="call-err-cmd", status="error")]}
+            )
+
+        for call_id, handler, expected_error in (
+            ("call-err-dict", error_dict_handler, True),
+            ("call-ok-dict", ok_dict_handler, False),
+            ("call-err-cmd", error_command_handler, True),
+        ):
+            mock_runtime = MagicMock()
+            req = ToolCallRequest(
+                tool_call={"name": "rag_search", "args": {"query": "missing db"}, "id": call_id},
+                tool=None,
+                state={},
+                runtime=mock_runtime,
+            )
+            with patch("ollama_agent.agent.middleware.get_tool_timeout", return_value=5):
+                await _stream_tool_events(req, handler)
+
+            call_event = mock_runtime.stream_writer.call_args_list[0][0][0]
+            out_event = mock_runtime.stream_writer.call_args_list[1][0][0]
+            assert call_event == {
+                "type": "tool_call",
+                "name": "rag_search",
+                "call_id": call_id,
+                "summary": "missing db",
+            }
+            assert out_event["type"] == "tool_output"
+            assert out_event["name"] == "rag_search"
+            assert out_event["call_id"] == call_id
+            assert isinstance(out_event["duration_ms"], int)
+            assert out_event["duration_ms"] >= 0
+            assert out_event["is_error"] is expected_error
 
     async def test_stream_tool_events_inner_timeout_error_propagates(self) -> None:
         async def failing_handler(_req: object) -> str:

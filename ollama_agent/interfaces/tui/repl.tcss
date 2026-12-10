@@ -1,79 +1,114 @@
-/* ── Theme & Base ──────────────────────────────────────────────────────── */
+/* ── Theme Tokens ──────────────────────────────────────────────────────── */
+$bg-canvas: #0d1117;
+$bg-surface: #161b22;
+$bg-user-turn: #131c28;
+$bg-inline-code: #1f2937;
+$bg-highlight: #1f3a5f;
+$border-subtle: #21262d;
+$border-rail: #30363d;
+$border-default: #30363d;
+$border-approval: #d29922;
+$fg-primary: #e6edf3;
+$fg-strong: #f0f6fc;
+$fg-secondary: #8b949e;
+$fg-muted: #6e7681;
+$accent-sky: #38bdf8;
+$accent-emerald: #34d399;
+$accent-violet: #a78bfa;
+$accent-amber: #fbbf24;
+$accent-coral: #f87171;
+$accent-stealth: #c084fc;
+$accent-code: #79c0ff;
+
+/* ── Base ──────────────────────────────────────────────────────────────── */
 Screen {
-    background: #0d1117;
-    color: #e6edf3;
+    background: $bg-canvas;
+    color: $fg-primary;
     layout: vertical;
 }
 
 /* ── Header ────────────────────────────────────────────────────────────── */
 AgentHeader {
-    background: #161b22;
-    color: #e6edf3;
+    width: 100%;
     height: 2;
-    content-align: left top;
+    background: $bg-surface;
+    color: $fg-primary;
+    content-align: center top;
+    text-align: center;
     padding: 0 2;
-    border-bottom: solid #30363d;
+    border-bottom: solid $border-subtle;
+}
+
+/* ── Welcome Banner ────────────────────────────────────────────────────── */
+WelcomeBanner {
+    width: 100%;
+    height: 1fr;
+    content-align: center middle;
+    text-align: center;
+    padding: 2;
+    background: $bg-canvas;
 }
 
 /* ── Chat Scroll Area ──────────────────────────────────────────────────── */
 #chat-scroll {
-    background: #0d1117;
+    width: 100%;
     height: 1fr;
     padding: 1 2;
+    background: $bg-canvas;
     scrollbar-size: 1 1;
-    scrollbar-color: #30363d;
-    scrollbar-color-active: #38bdf8;
+    scrollbar-color: $border-default;
+    scrollbar-color-active: $accent-sky;
     scrollbar-color-hover: #58a6ff;
 }
 
 /* ── Autocomplete Popup ────────────────────────────────────────────────── */
 #autocomplete-list {
-    background: #161b22;
-    border: round #30363d;
+    background: $bg-surface;
+    border: round $border-default;
     height: auto;
     max-height: 8;
     display: none;
-    color: #e6edf3;
+    color: $fg-primary;
     scrollbar-size: 1 1;
-    scrollbar-color: #30363d;
-    width: 70%;
+    scrollbar-color: $border-default;
+    width: 100%;
     margin: 0 2 1 2;
     padding: 0 1;
 }
 
 #autocomplete-list > .option-list--option-highlighted {
-    background: #264f78;
-    color: #e6edf3;
+    background: $bg-highlight;
+    color: $fg-strong;
 }
 
 #autocomplete-list > .option-list--option-hover {
     background: rgba(56, 189, 248, 0.12);
 }
 
-/* ── Prompt Queue Widget ────────────────────────────────────────────────── */
+/* ── Prompt Queue Widget ───────────────────────────────────────────────── */
 PromptQueueWidget, #prompt-queue {
     display: none;
     height: auto;
-    background: #161b22;
-    border: round #30363d;
+    background: $bg-surface;
+    border: round $border-default;
     margin: 0 2 1 2;
     padding: 0 1;
-    color: #e6edf3;
+    color: $fg-primary;
 }
 
-/* ── System Output Widget ────────────────────────────────────────────────── */
+/* ── System Output Widget ──────────────────────────────────────────────── */
 SystemOutputWidget, #system-output {
     display: none;
     height: auto;
-    background: #161b22;
-    border: round #30363d;
+    background: $bg-surface;
+    border: round $border-default;
     margin: 0 2 1 2;
     padding: 0 1;
-    color: #e6edf3;
+    color: $fg-primary;
     overflow-y: auto;
     scrollbar-size: 1 1;
-    scrollbar-color: #30363d;
-    scrollbar-color-active: #38bdf8;
+    scrollbar-color: $border-default;
+    scrollbar-color-active: $accent-sky;
     scrollbar-color-hover: #58a6ff;
 }
 
@@ -82,26 +117,26 @@ SystemOutputWidget, #system-output {
     height: auto;
     min-height: 3;
     max-height: 10;
-    background: #161b22;
-    border: round #30363d;
+    background: $bg-surface;
+    border: round $border-default;
     margin: 0 2;
     padding: 0 1;
 }
 
 #input-container:focus-within {
-    border: round #38bdf8;
+    border: round $accent-sky;
 }
 
 #input-container.yolo-mode:focus-within {
-    border: round #f87171;
+    border: round $accent-coral;
 }
 
 #input-container.stealth-mode:focus-within {
-    border: round #c084fc;
+    border: round $accent-stealth;
 }
 
 #input-container.yolo-mode.stealth-mode:focus-within {
-    border: round #fbbf24;
+    border: round $accent-amber;
 }
 
 #input-bar {
@@ -113,7 +148,7 @@ SystemOutputWidget, #system-output {
 
 #prompt-char {
     width: 2;
-    color: #38bdf8;
+    color: $accent-sky;
     text-style: bold;
     content-align: left top;
     padding: 0;
@@ -123,7 +158,7 @@ SystemOutputWidget, #system-output {
 ReplInput {
     background: transparent !important;
     border: none !important;
-    color: #e6edf3 !important;
+    color: $fg-primary !important;
     width: 1fr;
     height: auto;
     min-height: 1;
@@ -134,13 +169,13 @@ ReplInput {
 
 ReplInput:focus {
     background: transparent !important;
-    color: #e6edf3 !important;
+    color: $fg-primary !important;
     border: none !important;
 }
 
 ReplInput .text-area--cursor {
-    background: #38bdf8 !important;
-    color: #0d1117 !important;
+    background: $accent-sky !important;
+    color: $bg-canvas !important;
 }
 
 ReplInput .text-area--cursor-line {
@@ -148,23 +183,25 @@ ReplInput .text-area--cursor-line {
 }
 
 ReplInput .text-area--selection {
-    background: #264f78 !important;
-    color: #ffffff !important;
+    background: $bg-highlight !important;
+    color: $fg-strong !important;
 }
 
 ReplInput .text-area--placeholder {
-    color: #6e7681 !important;
+    color: $fg-muted !important;
     text-style: italic;
 }
 
 /* ── Footer ────────────────────────────────────────────────────────────── */
 AgentFooter {
-    background: #0d1117;
-    color: #8b949e;
+    width: 100%;
+    background: $bg-canvas;
+    color: $fg-muted;
     height: 1;
-    content-align: left middle;
+    content-align: center middle;
+    text-align: center;
     padding: 0 2;
-    margin: 1 0 0 0;
+    margin: 0;
 }
 
 /* ── Message Roles & Containers ────────────────────────────────────────── */
@@ -178,135 +215,149 @@ AgentFooter {
 .msg-content {
     padding: 0 0 0 2;
     height: auto;
-    color: #e6edf3;
+    color: $fg-primary;
 }
 
 /* ── User Message ──────────────────────────────────────────────────────── */
 UserMessage {
-    margin: 0 0 1 0;
-    padding: 0;
+    width: 100%;
     height: auto;
-    background: transparent;
+    background: $bg-user-turn;
+    border-right: heavy $accent-sky;
+    padding: 0 2;
+    margin: 1 0 1 0;
+}
+
+UserMessage:first-child {
+    margin: 0 0 1 0;
 }
 
 .user-role {
-    color: #38bdf8;
+    width: 100%;
+    text-align: right;
+    color: $accent-sky;
 }
 
 .user-content {
-    color: #f0f6fc;
+    width: 100%;
+    text-align: right;
+    color: $fg-strong;
+    padding: 0;
 }
 
 /* ── Agent Response ────────────────────────────────────────────────────── */
 AgentResponse {
-    margin: 0 0 1 0;
-    padding: 0;
+    width: 100%;
     height: auto;
     background: transparent;
+    margin: 0 0 1 0;
+    padding: 0;
 }
 
 .agent-role {
-    color: #34d399;
+    color: $accent-emerald;
 }
 
 .agent-content {
-    color: #e6edf3;
+    color: $fg-primary;
     padding: 0 0 0 2;
+    margin: 0;
 }
 
-/* ── Agent Thinking (Collapsible) ──────────────────────────────────────── */
-.thinking-body {
-    color: #8b949e;
-    text-style: italic;
-    margin: 0 0 0 2;
+.agent-content.after-activity {
+    margin-top: 1;
+}
+
+/* ── Activity Rail ─────────────────────────────────────────────────────── */
+.activity-step {
+    margin: 0;
     padding: 0 0 0 1;
-    border-left: solid #21262d;
+    border-left: solid $border-rail;
+    height: auto;
+    background: transparent !important;
 }
 
-Collapsible {
+Collapsible.thinking-step {
     background: transparent !important;
     border: none !important;
-    margin: 0 0 0 2;
+    border-left: solid $border-rail !important;
+    margin: 0;
+    padding: 0 0 0 1;
+}
+
+Collapsible.thinking-step > Contents {
+    background: transparent !important;
+    border: none !important;
+    margin: 0;
     padding: 0;
 }
 
-Collapsible > Contents {
+Collapsible.thinking-step CollapsibleTitle {
     background: transparent !important;
     border: none !important;
-    margin: 0 0 1 0;
-    padding: 0;
-}
-
-CollapsibleTitle {
-    background: transparent !important;
-    border: none !important;
-    color: #a78bfa !important;
+    color: $fg-secondary !important;
     text-style: italic !important;
     padding: 0;
 }
 
-CollapsibleTitle:hover,
-CollapsibleTitle:focus {
+Collapsible.thinking-active CollapsibleTitle {
+    color: $accent-violet !important;
+}
+
+Collapsible.thinking-step CollapsibleTitle:hover,
+Collapsible.thinking-step CollapsibleTitle:focus {
     background: transparent !important;
     color: #c4b5fd !important;
 }
 
-/* ── Tool Events ───────────────────────────────────────────────────────── */
-ToolCallMessage {
-    margin: 1 0 0 2;
-    padding: 0;
-    height: auto;
-    color: #e6edf3;
-    background: transparent;
+.thinking-body {
+    color: $fg-secondary;
+    text-style: italic;
+    margin: 0 0 1 0;
+    padding: 0 0 0 2;
 }
 
-ToolOutputMessage {
-    margin: 0 0 1 2;
-    padding: 0;
-    height: auto;
-    color: #8b949e;
-    background: transparent;
-}
-
+ToolCallMessage,
 ApprovalOutcomeMessage {
-    margin: 0 0 0 2;
-    padding: 0;
+    color: $fg-primary;
+}
+
+.system-message {
+    margin: 1 0 0 0;
+    padding: 0 0 0 1;
+    border-left: solid $accent-coral;
+    color: $fg-primary;
     height: auto;
     background: transparent;
 }
 
-/* ── System Messages ───────────────────────────────────────────────────── */
-.system-message {
-    margin: 1 0 1 2;
-    padding: 0;
-    color: #e6edf3;
-    height: auto;
-    background: transparent;
+.system-message.warning-message {
+    border-left: solid $accent-amber;
 }
 
 /* ── Docked Approval Panel ─────────────────────────────────────────────── */
 ApprovalPanel, #approval-panel {
     display: none;
     height: auto;
-    max-height: 60%;
-    background: #161b22;
-    border: round #d29922;
+    max-height: 50%;
+    background: $bg-surface;
+    border: round $border-approval;
     margin: 0 2 1 2;
     padding: 0 1;
     layout: vertical;
     overflow-y: auto;
     scrollbar-size: 1 1;
-    scrollbar-color: #30363d;
-    scrollbar-color-active: #38bdf8;
+    scrollbar-color: $border-default;
+    scrollbar-color-active: $accent-sky;
     scrollbar-color-hover: #58a6ff;
 }
 
 ApprovalPanel.question-mode, #approval-panel.question-mode {
-    border: round #38bdf8;
+    border: round $accent-sky;
 }
 
 .approval-title {
-    color: #d29922;
+    color: $border-approval;
     text-style: bold;
     height: auto;
     margin: 0;
@@ -314,26 +365,26 @@ ApprovalPanel.question-mode, #approval-panel.question-mode {
 }
 
 ApprovalPanel.question-mode .approval-title {
-    color: #38bdf8;
+    color: $accent-sky;
 }
 
 .approval-details {
     height: auto;
     max-height: 4;
-    color: #e6edf3;
+    color: $fg-primary;
     background: transparent;
     margin: 0;
     padding: 0 1;
     overflow-y: auto;
     scrollbar-size: 1 1;
-    scrollbar-color: #30363d;
-    scrollbar-color-active: #38bdf8;
+    scrollbar-color: $border-default;
+    scrollbar-color-active: $accent-sky;
     scrollbar-color-hover: #58a6ff;
 }
 
 #approval-details {
     height: auto;
-    color: #e6edf3;
+    color: $fg-primary;
     background: transparent;
     padding: 0;
 }
@@ -343,11 +394,11 @@ ApprovalPanel.question-mode .approval-title {
     border: none;
     height: auto;
     max-height: 7;
-    color: #e6edf3;
+    color: $fg-primary;
     padding: 0;
     margin: 0;
     scrollbar-size: 1 1;
-    scrollbar-color: #30363d;
+    scrollbar-color: $border-default;
 }
 
 #approval-options:focus {
@@ -355,8 +406,8 @@ ApprovalPanel.question-mode .approval-title {
 }
 
 #approval-options > .option-list--option-highlighted {
-    background: #264f78;
-    color: #e6edf3;
+    background: $bg-highlight;
+    color: $fg-strong;
     text-style: bold;
 }
 
@@ -366,34 +417,34 @@ ApprovalPanel.question-mode .approval-title {
 
 .approval-input {
     display: none;
-    background: #0d1117;
-    border: solid #30363d;
-    color: #e6edf3;
+    background: $bg-canvas;
+    border: solid $border-default;
+    color: $fg-primary;
     height: 3;
     margin: 0;
 }
 
 .approval-input:focus {
-    border: solid #38bdf8;
+    border: solid $accent-sky;
 }
 
 .approval-editor {
     display: none;
-    background: #0d1117;
-    border: solid #30363d;
-    color: #e6edf3;
+    background: $bg-canvas;
+    border: solid $border-default;
+    color: $fg-primary;
     height: 5;
     margin: 0;
 }
 
 .approval-editor:focus {
-    border: solid #38bdf8;
+    border: solid $accent-sky;
 }
 
 .approval-error {
     display: none;
     height: auto;
-    color: #f87171;
+    color: $accent-coral;
     margin: 0;
     padding: 0 1;
 }
@@ -416,61 +467,97 @@ ApprovalPanel.question-mode .approval-title {
 .approval-hint {
     height: 1;
     content-align: left middle;
-    color: #8b949e;
+    color: $fg-secondary;
     padding: 0 1;
 }
-
 
 /* ── Markdown Elements ─────────────────────────────────────────────────── */
 Markdown {
     background: transparent;
-    color: #e6edf3;
-    padding: 0;
+    color: $fg-primary;
+    padding: 0 0 0 2;
+    margin: 0;
+}
+
+Markdown MarkdownBlock:dark > .code_inline,
+Markdown MarkdownBlock > .code_inline {
+    background: $bg-inline-code;
+    color: $accent-code;
 }
 
 MarkdownFence {
-    background: #12151d;
-    border: solid #21262d;
-    color: #e6edf3;
+    background: $bg-surface;
+    border: solid $border-subtle;
+    color: $fg-primary;
     margin: 1 0;
-    padding: 0 1;
+    padding: 0;
+}
+
+MarkdownFence > Label {
+    padding: 1 2;
 }
 
 MarkdownBlockQuote {
-    background: #161b22;
-    border-left: solid #38bdf8;
-    color: #8b949e;
+    background: #131922;
+    border-left: heavy $accent-sky;
+    color: #9ca3af;
     margin: 1 0;
-    padding: 0 1;
+    padding: 0 2;
 }
 
 MarkdownH1 {
-    color: #f0f6fc;
+    content-align: left middle;
+    color: $fg-strong;
     text-style: bold;
-    margin: 1 0 0 0;
+    border-bottom: solid $border-subtle;
+    margin: 1 0 1 0;
 }
 
 MarkdownH2 {
-    color: #34d399;
+    color: $accent-emerald;
     text-style: bold;
     margin: 1 0 0 0;
 }
 
 MarkdownH3 {
-    color: #6ee7b7;
+    color: $accent-code;
     text-style: bold;
     margin: 1 0 0 0;
 }
 
+MarkdownH4,
+MarkdownH5,
+MarkdownH6 {
+    color: #c9d1d9;
+    text-style: bold;
+    margin: 1 0 0 0;
+}
+
+MarkdownBullet {
+    color: $accent-sky;
+}
+
 MarkdownTable {
-    background: #161b22;
-    border: solid #21262d;
+    background: $bg-surface;
     margin: 1 0;
 }
 
-MarkdownHeader {
-    background: #21262d;
-    color: #38bdf8;
+MarkdownTableContent {
+    keyline: thin $border-default;
+}
+
+MarkdownTableContent > .header {
+    color: $accent-sky;
     text-style: bold;
 }
 
+MarkdownHorizontalRule {
+    border-bottom: solid $border-default;
+    margin: 1 0;
+    padding: 0;
+    height: 1;
+}
+
+Markdown > *:last-child {
+    margin-bottom: 0;
+}

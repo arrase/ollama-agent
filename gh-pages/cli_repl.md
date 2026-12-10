@@ -45,7 +45,7 @@ flowchart TD
 | :--- | :--- | :--- |
 | **Primary Use Case** | Deep exploration, pair programming, debugging | Scripts, cron jobs, git hooks, one-off questions |
 | **Session Memory** | Stateful multi-turn history saved to SQLite | Ephemeral single-turn (exits immediately on finish) |
-| **User Interface** | Full TUI with syntax highlighting, modals, & status bar | Standard terminal output (`stdout`), pipe-friendly |
+| **User Interface** | Full TUI with syntax highlighting, docked panels, & status bar | Standard terminal output (`stdout`), pipe-friendly |
 | **Tool Approvals** | Docked bottom approval panel (`y`/`e`/`n`/`r`/`d`/`a`/`c`) | Interactive CLI prompts (aborts in non-TTY unless `-y` / `--yolo`) |
 | **Prompt Queuing** | Submit follow-up prompts while streaming | Not applicable |
 | **Tab Completion** | 3-level completion for commands, models, files | Bash / Zsh shell autocompletion |
@@ -57,35 +57,41 @@ flowchart TD
 Launch the REPL by typing `ollama-agent` without prompt flags. You are greeted with a full-screen, responsive terminal interface.
 
 ```text
-● ollama-agent │ Model: gemma4:26b │ Context: 2.1k/10.0k (21%) │ Effort: default │ YOLO: OFF │ STEALTH: OFF
+◆ ollama-agent │ Model: gemma4:26b │ Context: 2.1k/10.0k (21%) │ Effort: default
 ```
 
 ### TUI Interface Tour
 
 The interactive workspace is organized into four core visual areas:
 
-1. **Dynamic Header Bar**:
-   - **Model Indicator**: Displays the active Ollama model.
+1. **Centered Dynamic Header Bar**:
+   - **Brand & Model**: Displays the `◆ ollama-agent` brand mark and active Ollama model.
    - **Real-Time Token Gauge**: Shows consumed tokens versus your configured context window limit (e.g., `2.1k/10.0k (21%)`). The gauge dynamically updates after each interaction and uses color-coded warning thresholds:
      - 🔵 **Cyan (`≤ 75%`)**: Healthy context utilization.
      - 🟡 **Amber (`76% – 90%`)**: Elevated context usage.
      - 🔴 **Red (`> 90%`)**: Approaching context limits (automatic summarization will activate).
-   - **Effort & RAG Badges**: Displays current reasoning effort (`default`, `high`, etc.) and active RAG knowledge base.
-   - **Mode Badges**: Visual indicators for **YOLO** (auto-approve tools) and **STEALTH** (in-memory, no disk history).
+   - **Effort & RAG Indicators**: Displays current reasoning effort (`default`, `high`, etc.) and the active RAG knowledge base whenever loaded.
+   - **Active-Only Mode Pills**: High-contrast **`YOLO: ON`** (red) and **`STEALTH: ON`** (purple) status pills appear only when those modes are enabled, keeping the default bar uncluttered.
 
-2. **Markdown Chat Stream**:
-   - Live streaming responses rendered with GitHub-flavored Markdown.
-   - Syntax-highlighted code blocks with copy-friendly formatting.
-   - Formatted tables, bullet points, and blockquotes.
+2. **Welcome Screen**:
+   - On launch—and after starting a fresh thread with `/new` or `/clear`—the viewport opens to a centered empty-state welcome screen displaying the active model, reasoning effort, loaded RAG database (if any), current working directory, and quick keyboard shortcut hints (`/ commands · @ files · tab complete · \+enter newline`).
 
-3. **Thinking Containers**:
-   - When using reasoning models (such as DeepSeek-R1, Qwen 2.5/3, or Gemma 4), internal chain-of-thought traces are neatly contained in expandable containers so you can inspect the model's inner reasoning without cluttering your chat stream.
+   ![Welcome Screen](assets/img/agent_repl_welcome.png)
 
-4. **Docked Approval Panel & Input Container**:
-   - When a sensitive tool or clarifying question requires input, a **docked bottom approval panel** appears directly above the input box and stays fixed while you scroll through chat history.
-   - Multi-line input area that expands dynamically up to 8 lines.
-   - Live queue counter (`⏳ N queued`) when background prompts are pending.
-   - Status bar showing context-aware keybindings and current activity.
+3. **Conversation View & Live Activity Timeline**:
+   - **Right-Aligned User Turns**: Each submitted prompt renders inside a full-width right-aligned turn band with a blue accent edge, cleanly separating your instructions from agent output.
+   - **Left-Aligned Agent Turns & Activity Rail**: Agent responses anchor on the left with a continuous vertical activity rail uniting:
+     - **Collapsible Thinking Blocks**: For reasoning models (such as DeepSeek-R1, Qwen 2.5/3, or Gemma 4), chain-of-thought traces fold into collapsible blocks showing animated progress while reasoning and elapsed duration upon completion (e.g., `Thought process · 0.8s`).
+     - **Unified Single-Line Tool Timeline**: Each tool call renders as a single live line transitioning from an amber spinner (`⠋`) to `✓` or `✗`, complete with a concise key argument summary, output size, execution duration, and—when reviewed through HITL—merged `Approved` / `Allowed for session & approved` / `Edited` tags right on the tool line.
+     - **2-Line `ask_user` Q&A Cards**: Interactive clarifying questions preserve both the question and your reply inline (`💬 <question>` followed by `↳ <answer>`).
+   - **Refined GitHub Dark Markdown**: Final answers stream in GitHub-flavored Markdown with blue inline code pills, syntax-highlighted code fences, styled blockquotes, bullet/numbered lists, and crisp tables.
+
+   ![Interactive REPL Conversation](assets/img/agent_repl_main.png)
+
+4. **Docked Approval Panel, Input Container & Centered Footer**:
+   - **Docked Bottom Panels**: Sensitive tool approvals, clarifying questions, autocomplete menus, prompt queue previews, and slash-command outputs dock full-width directly above the input box so they remain accessible while you scroll through chat history.
+   - **Multiline Input Container**: Full-width input box that expands dynamically up to 8 lines as you write.
+   - **Centered Context-Aware Footer**: Displays live keyboard shortcuts for idle, streaming, and approval states, along with a queue badge (`⏳ N queued`) whenever background prompts are waiting.
 
 ---
 
@@ -207,20 +213,9 @@ sequenceDiagram
 
 When the agent (or a subagent) requests a sensitive tool—the built-in **`execute`**, **`write_file`**, **`edit_file`**, and **`delete`** tools, external **MCP tools**, or any tool/path configured under [`hitl`](configuration.md#human-in-the-loop-hitl-approval-policies)—execution pauses and opens the **docked Action Approval panel** anchored above the input box:
 
-```text
-╭─ ⚠ Action Approval · execute ───────────────────────────────────────────────╮
-│ $ pytest tests/test_api.py                                                  │
-│                                                                             │
-│ 1. Approve (y)                                                              │
-│ 2. Edit arguments (e)                                                       │
-│ 3. Reject (n)                                                               │
-│ 4. Reject with reason (r)                                                   │
-│ 5. Allow 'execute' for session (a)                                          │
-│ 6. Cancel (c)                                                               │
-╰─────────────────────────────────────────────────────────────────────────────╯
-```
+![Docked Action Approval Panel](assets/img/agent_repl_approval.png)
 
-Because the panel is docked outside the chat viewport, it **stays visible while you scroll** through earlier messages and diffs to verify context. Once you make a decision, the panel closes (or advances to the next pending action) and records a compact **1-line outcome summary** in the chat transcript (for example, `✓ execute — Approved`, `✎ write_file — Edited`, or `✗ delete — Rejected: keep fixture`).
+Because the panel is docked outside the chat viewport, it **stays visible while you scroll** through earlier messages and diffs to verify context. Once you make a decision, the panel closes (or advances to the next pending action): approved, allowed, and edited decisions merge directly into the tool's live single-line activity entry (for example, `✓ write_file  notes.txt  · Approved · 52 chars · 14ms`), while rejections and cancellations stay recorded as compact 1-line outcomes on the activity rail (for example, `✗ delete  notes.txt  · Rejected: keep fixture`).
 
 #### Unified Keyboard Controls (TUI & CLI)
 
@@ -247,7 +242,7 @@ If the agent emits multiple sensitive tool calls in a single turn—or multiple 
 
 When blocked by genuine ambiguity or missing requirements, the agent (or a subagent) can invoke the built-in `ask_user` tool (`respond` decision):
 
-* **Interactive TUI & CLI**: Displays a blue `💬 Agent Question` prompt in the docked panel (or an `Answer:` prompt in interactive CLI). Type your answer and press <kbd>Enter</kbd> to resume, or <kbd>Esc</kbd> to cancel. Your reply is logged as a 1-line summary in the transcript.
+* **Interactive TUI & CLI**: Displays a blue `💬 Agent Question` prompt in the docked panel (or an `Answer:` prompt in interactive CLI). Type your answer and press <kbd>Enter</kbd> to resume, or <kbd>Esc</kbd> to cancel. In the TUI, the exchange is recorded on the activity rail as a **2-line Q&A card** preserving both the question and your reply (`💬 <question>` followed by `↳ <answer>`).
 * **YOLO Mode**: `ask_user` **never pauses YOLO runs**—instead, it immediately returns an autonomous fallback telling the agent to proceed using reasonable defaults and note its assumptions in the final response.
 * **Non-Interactive (Non-TTY) Runs**: When `stdin` is not a TTY (such as pipes, scripts, or CI jobs), `ask_user` is omitted from the toolset and system prompt altogether so headless executions never stall on questions.
 

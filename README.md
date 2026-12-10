@@ -137,9 +137,12 @@ ollama-agent -m "qwen3.8:27b" -e "high" -y -p "Analyze the logs in @/var/log/sys
 The interactive terminal interface is built with **Textual** and **Rich** to provide a fast, keyboard-first environment:
 
 ```text
-● ollama-agent │ Model: qwen3.8:27b │ Context: 3.4k/32.0k (11%) │ Effort: high │ YOLO: OFF │ STEALTH: OFF
+◆ ollama-agent │ Model: qwen3.8:27b │ Context: 3.4k/32.0k (11%) │ Effort: high
 ```
+*(Active-only `YOLO: ON` and `STEALTH: ON` status pills appear in the centered header whenever enabled.)*
 
+- **Centered Workspace & Welcome Screen**: Launches into a clean welcome screen showing the active model, effort, working directory, and shortcut hints, framed by a centered header and centered context-aware footer.
+- **Conversation View & Live Activity Rail**: Full-width right-aligned user turn bands pair with left-aligned agent turns featuring a continuous vertical activity rail for collapsible thinking blocks (with elapsed time) and a live single-line tool execution timeline showing argument summaries, merged approval tags, output size, and duration.
 - **Non-Blocking Prompt Queue**: Never wait for generation to finish. Type follow-up prompts or execute read-only slash commands while the model is actively streaming or waiting for tool confirmation.
 - **Multiline Editing**: Type `\` followed by `Enter` (`\ + Enter`) to create clean newlines. The input area expands dynamically up to 8 lines.
 - **3-Level Tab Autocompletion**: Autocompletes slash commands, subcommands, entities (models, sessions, tasks, skills, RAG databases), and `@-mention` file paths.
@@ -151,7 +154,7 @@ The interactive terminal interface is built with **Textual** and **Rich** to pro
 ## ✨ Key Features
 
 ### 🛡️ Human-in-the-Loop (HITL), YOLO & Stealth Modes
-- **Action Approval Dialog**: Sensitive tool operations (running shell commands, writing/editing files) require keyboard confirmation (`y` approve, `n` reject, `a` allow for session, `c` cancel).
+- **Docked Action Approval Panel**: Sensitive tool operations (running shell commands, writing/editing/deleting files, external MCP tools) pause for keyboard confirmation (`y` approve, `e` edit arguments, `n` reject, `r` reject with reason, `a` allow for session, `c`/`Esc` cancel), and agents can ask inline clarifying questions via `ask_user`.
 - **YOLO Mode (`-y` / `/yolo`)**: Bypass confirmation pauses for fully autonomous agent runs.
 - **Stealth Mode (`-s` / `/stealth`)**: Run conversations in-memory without saving conversation turns or checkpoints to SQLite history.
 

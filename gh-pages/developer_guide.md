@@ -192,8 +192,8 @@ Ollama Agent coordinates user interfaces, runtime state graphs, external tools, 
 ```mermaid
 flowchart TD
     subgraph UI ["interfaces/"]
-        CLI["CLI Command Dispatcher (cli.py, dispatch.py)"]
-        TUI["Interactive Textual REPL (repl.py, tui_components.py)"]
+        CLI["CLI & Shared Commands (cli.py, commands/)"]
+        TUI["Interactive Textual TUI (tui/app.py, tui/widgets/)"]
     end
 
     subgraph Core ["core/ & settings/"]
@@ -228,21 +228,27 @@ flowchart TD
 - **`ollama_agent/agent/`**: The orchestration core.
   - `agent.py`: `AgentRuntime` lifecycle, checkpointer initialization, `_build_backends_and_memory` (`CompositeBackend(artifacts_root="/agent/artifacts")` virtual filesystem mounting and declarative `FilesystemPermission` rules), subagent `LiveMemoryMiddleware` injection, graph construction, and subgraph-aware streaming (`subgraphs=True` in `run_streamed` and `_handle_stream_event`, propagating `custom` tool events from all namespaces while restricting `messages` token streaming to the root namespace `not ns`).
   - `builtin_tools.py`: Native agent tools (`rag_search`, `search_past_conversations` with keyword search and `session_id` transcript retrieval) and runtime context injection.
-  - `middleware.py`: Real-time tool event streaming and execution timeout guards (`stream_tool_events_mw`, attributing `agent_name` via `subagent_type` on `task` delegation or `lc_agent_name` when `lc_subagent_tool_call_id` is present in runtime config metadata), plus turn-boundary memory reloading (`LiveMemoryMiddleware`).
+  - `middleware.py`: Real-time enriched tool event streaming (`tool_call` / `tool_output` with `call_id`, `summary`, `output_len`, `duration_ms`, and `is_error`) and execution timeout guards (`stream_tool_events_mw`, attributing `agent_name` via `subagent_type` on `task` delegation or `lc_agent_name` when `lc_subagent_tool_call_id` is present in runtime config metadata), plus turn-boundary memory reloading (`LiveMemoryMiddleware`).
   - `subagents.py`: Isolated subagent state graphs with delegated toolsets.
   - `episodic_memory.py`: Episodic search engine over stored SQLite conversation checkpoints (indexing user/assistant messages, `tool_calls`, and `ToolMessage` outputs, plus full transcript retrieval via `get_past_conversation_transcript` and prefix resolution via `resolve_session_id`).
 - **`ollama_agent/core/`**: Shared foundational primitives.
-  - `common.py`: Shared dataclasses, payload text extraction, and identifier validation.
+  - `common.py`: Shared type aliases, payload text extraction, identifier validation, and tool argument summarization (`summarize_tool_args`).
   - `models.py`: ChatOllama initialization, model context window resolution, and dynamic API-driven reasoning controls.
   - `prompt_processor.py`: Command-line @-mention file resolution, image encoding, and prompt templating.
   - `resource_manager.py`: Generic `BaseFileStoreManager` abstraction for tasks and skills.
-- **`ollama_agent/interfaces/`**: User-facing entry points.
+- **`ollama_agent/interfaces/`**: User-facing entry points and terminal UI.
   - `cli.py`: Non-interactive CLI argument parser, file input streaming, and command routing.
-  - `repl.py`: Interactive full-screen terminal UI built with Textual.
-  - `tui_components.py`: Widgets for conversation messages, prompt history, approvals, and headers.
-  - `repl.css`: Textual style definitions and theme tokens.
-  - `dispatch.py`: Unified command dispatcher shared by both CLI and REPL.
   - `clipboard.py`: Cross-platform clipboard backend (macOS, Wayland, X11, Windows).
+  - `commands/`: Unified command handlers shared by both CLI and REPL (`dispatch.py`, `models.py`, `params.py`, `sessions.py`).
+  - `tui/`: Modular interactive full-screen terminal UI built with Textual:
+    - `app.py`: Main `OllamaAgentApp` lifecycle, keybindings, autocomplete, streaming orchestration, and prompt queue.
+    - `repl.py`: `OllamaREPL` controller connecting `AgentRuntime`, RAG/skills/tasks contexts, and the Textual app.
+    - `commands.py`: Interactive REPL slash-command execution and thread replay into chat widgets.
+    - `completion.py`: 3-level Tab autocompletion for slash commands, dynamic entities, and `@`-mention file paths.
+    - `renderer.py`: `_TUIStreamingRenderer` translating streaming events into live Textual widget updates.
+    - `theme.py` & `repl.tcss`: Shared color palette tokens and Textual stylesheet definitions.
+    - `screens.py`: `MainScreen` wrapper guarding against detached-widget text-selection crashes.
+    - `widgets/`: Composable TUI widgets (`messages.py`, `header.py`, `footer.py`, `welcome.py`, `approval.py`, `input.py`, `system.py`).
 - **`ollama_agent/rag/`**: Local retrieval-augmented generation engine.
   - `manager.py`: Embedded Qdrant client, chunking strategies, and Ollama embedding pipelines.
   - `commands.py`: CLI and REPL commands for indexing, clearing, and querying RAG databases.

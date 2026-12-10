@@ -113,11 +113,13 @@ class TestStealthMode(unittest.IsolatedAsyncioTestCase):
         header = AgentHeader(repl=repl)
         header.update = MagicMock()  # type: ignore[method-assign]
 
-        # 1. Normal (both off)
+        # 1. Normal (both off): active-only pills are hidden
         header.update_header()
         rendered_text = header.update.call_args[0][0]
-        assert "YOLO: OFF" in rendered_text
-        assert "STEALTH: OFF" in rendered_text
+        assert "YOLO: ON" not in rendered_text
+        assert "STEALTH: ON" not in rendered_text
+        assert "YOLO" not in rendered_text
+        assert "STEALTH" not in rendered_text
 
         # 2. YOLO on, Stealth off
         runtime.yolo_mode = True
@@ -125,14 +127,16 @@ class TestStealthMode(unittest.IsolatedAsyncioTestCase):
         header.update_header()
         rendered_text = header.update.call_args[0][0]
         assert "YOLO: ON" in rendered_text
-        assert "STEALTH: OFF" in rendered_text
+        assert "STEALTH: ON" not in rendered_text
+        assert "STEALTH" not in rendered_text
 
         # 3. YOLO off, Stealth on
         runtime.yolo_mode = False
         runtime.stealth_mode = True
         header.update_header()
         rendered_text = header.update.call_args[0][0]
-        assert "YOLO: OFF" in rendered_text
+        assert "YOLO: ON" not in rendered_text
+        assert "YOLO" not in rendered_text
         assert "STEALTH: ON" in rendered_text
 
         # 4. Both on

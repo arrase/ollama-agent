@@ -14,11 +14,20 @@ from textual.containers import Container, Horizontal, ScrollableContainer, Verti
 from textual.widgets import Button, Input, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
+from ....core import summarize_tool_args
 from ....i18n import _
 from ....streaming import InterruptGroup, PendingAction, build_decision, build_resume_payload
+from ..theme import (
+    ACCENT_AMBER,
+    ACCENT_CORAL,
+    ACCENT_EMERALD,
+    ACCENT_SKY,
+    ACCENT_STEALTH,
+    FG_SECONDARY,
+)
 from .footer import AgentFooter
 from .input import ReplInput
-from .messages import AgentResponse
+from .messages import AgentResponse, OutcomeVariant
 
 _ApprovalView = Literal["menu", "reject_reason", "edit_command", "edit_json", "respond", "custom"]
 
@@ -41,15 +50,11 @@ class _ReviewStep:
     custom_payload: Any = None
 
 
-def _action_prefix(action: PendingAction) -> str:
-    return f"[{action.agent_name}] " if action.agent_name else ""
-
-
 def _format_arg_lines(args: dict[str, Any]) -> list[str]:
     lines: list[str] = []
     for key, val in args.items():
         val_str = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
-        lines.append(f"[bold #8b949e]{escape(str(key))}:[/bold #8b949e] {escape(val_str)}")
+        lines.append(f"[bold {FG_SECONDARY}]{escape(str(key))}:[/bold {FG_SECONDARY}] {escape(val_str)}")
     return lines
 
 
@@ -58,7 +63,7 @@ def _format_action_details(action: PendingAction) -> str:
     if action.description:
         lines.append(f"[dim]{escape(action.description)}[/dim]")
     if action.name == "execute" and "command" in action.args:
-        lines.append(f"[bold #34d399]$[/bold #34d399] {escape(str(action.args['command']))}")
+        lines.append(f"[bold {ACCENT_EMERALD}]$[/bold {ACCENT_EMERALD}] {escape(str(action.args['command']))}")
         extra = {k: v for k, v in action.args.items() if k != "command"}
         lines.extend(_format_arg_lines(extra))
     elif action.args:
@@ -213,14 +218,23 @@ class ApprovalPanel(Container):
         if not self._active:
             return
         agent_msg = self._agent_msg
-        current_label = self._current_step_label()
+        action = self._current_step().action
         self._reset()
         app = self._tui_app
         app._clear_approval_state()
 
         if agent_msg is not None:
-            summary = f"{current_label} — {_('Cancelled')}" if current_label else _("Cancelled")
-            agent_msg.add_approval_outcome(summary, variant="cancelled")
+            agent_msg.finish_generation()
+            if action is not None:
+                agent_msg.add_approval_outcome(
+                    variant="cancelled",
+                    tool_name=action.name,
+                    agent_name=action.agent_name,
+                    arg_summary=summarize_tool_args(action.name, action.args),
+                    outcome_label=_("Cancelled"),
+                )
+            else:
+                agent_msg.add_approval_outcome(_("Cancelled"), variant="cancelled")
 
         if app._prompt_queue:
             app._prompt_queue.clear()
@@ -252,10 +266,6 @@ class ApprovalPanel(Container):
             raise RuntimeError("Expected an action step")
         return action
 
-    def _current_step_label(self) -> str:
-        action = self._current_step().action
-        return f"{_action_prefix(action)}{action.name}" if action is not None else ""
-
     def _progress_suffix(self) -> str:
         return f" ({self._step_index + 1}/{len(self._steps)})" if len(self._steps) > 1 else ""
 
@@ -264,7 +274,7 @@ class ApprovalPanel(Container):
 
     def _set_error(self, message: str) -> None:
         err = self.query_one(_ERROR_ID, Static)
-        err.update(f"[bold #f87171]✕ {escape(message)}[/bold #f87171]" if message else "")
+        err.update(f"[bold {ACCENT_CORAL}]✕ {escape(message)}[/bold {ACCENT_CORAL}]" if message else "")
         err.display = bool(message)
 
     def _set_subview_visibility(
@@ -296,10 +306,10 @@ class ApprovalPanel(Container):
         self._view = "menu"
         self._respond_from_menu = False
         self.remove_class("question-mode")
-        parts = [f"[bold #fbbf24]⚠ {_('Action Approval')}{self._progress_suffix()}[/bold #fbbf24]"]
+        parts = [f"[bold {ACCENT_AMBER}]⚠ {_('Action Approval')}{self._progress_suffix()}[/bold {ACCENT_AMBER}]"]
         if action.agent_name:
-            parts.append(f"[bold #c084fc]{escape(f'[{action.agent_name}]')}[/bold #c084fc]")
-        parts.append(f"[bold #38bdf8]{escape(action.name)}[/bold #38bdf8]")
+            parts.append(f"[bold {ACCENT_STEALTH}]{escape(f'[{action.agent_name}]')}[/bold {ACCENT_STEALTH}]")
+        parts.append(f"[bold {ACCENT_SKY}]{escape(action.name)}[/bold {ACCENT_SKY}]")
         self.query_one(_HEADER_ID, Static).update(" [dim]·[/dim] ".join(parts))
         self.query_one(_DETAILS_ID, Static).update(_format_action_details(action))
 
@@ -335,12 +345,12 @@ class ApprovalPanel(Container):
     def _show_respond_view(self, action: PendingAction, *, from_menu: bool = False) -> None:
         self._respond_from_menu = from_menu
         self.add_class("question-mode")
-        parts = [f"[bold #38bdf8]💬 {_('Agent Question')}{self._progress_suffix()}[/bold #38bdf8]"]
+        parts = [f"[bold {ACCENT_SKY}]💬 {_('Agent Question')}{self._progress_suffix()}[/bold {ACCENT_SKY}]"]
         if action.agent_name:
-            parts.append(f"[bold #c084fc]{escape(f'[{action.agent_name}]')}[/bold #c084fc]")
-        question = str(action.args.get("question", "")).strip()
+            parts.append(f"[bold {ACCENT_STEALTH}]{escape(f'[{action.agent_name}]')}[/bold {ACCENT_STEALTH}]")
+        question = str(action.args.get("question") or "").strip()
         if not question:
-            parts.append(f"[bold #38bdf8]{escape(action.name)}[/bold #38bdf8]")
+            parts.append(f"[bold {ACCENT_SKY}]{escape(action.name)}[/bold {ACCENT_SKY}]")
         self.query_one(_HEADER_ID, Static).update(" [dim]·[/dim] ".join(parts))
 
         if question:
@@ -368,7 +378,7 @@ class ApprovalPanel(Container):
     def _show_custom_view(self, payload: Any) -> None:
         self._respond_from_menu = False
         self.add_class("question-mode")
-        header = f"[bold #38bdf8]💬 {_('Input Required')}{self._progress_suffix()}[/bold #38bdf8]"
+        header = f"[bold {ACCENT_SKY}]💬 {_('Input Required')}{self._progress_suffix()}[/bold {ACCENT_SKY}]"
         self.query_one(_HEADER_ID, Static).update(header)
         self.query_one(_DETAILS_ID, Static).update(_format_custom_payload(payload))
         self._open_input_view(
@@ -382,7 +392,7 @@ class ApprovalPanel(Container):
         if action.name == "execute":
             self._open_input_view(
                 "edit_command",
-                value=str(action.args.get("command", "")),
+                value=str(action.args.get("command") or ""),
                 placeholder=_("Edit command — Enter to run, Esc to back"),
                 footer_mode="input",
             )
@@ -404,13 +414,26 @@ class ApprovalPanel(Container):
         decision: dict[str, Any],
         outcome: str,
         *,
-        variant: str,
+        variant: OutcomeVariant,
     ) -> None:
         step = self._current_step()
         self._group_responses[step.group_index].append(decision)
         if self._agent_msg is not None:
-            summary = f"{_action_prefix(action)}{action.name} — {outcome}"
-            self._agent_msg.add_approval_outcome(summary, variant=variant)
+            edited = decision.get("edited_action")
+            eff_name = action.name
+            eff_args = action.args
+            if isinstance(edited, dict):
+                if "name" in edited:
+                    eff_name = str(edited["name"])
+                if isinstance(edited.get("args"), dict):
+                    eff_args = edited["args"]
+            self._agent_msg.add_approval_outcome(
+                variant=variant,
+                tool_name=eff_name,
+                agent_name=action.agent_name,
+                arg_summary=summarize_tool_args(eff_name, eff_args),
+                outcome_label=outcome,
+            )
         self._advance_or_finish()
 
     def _apply_immediate_decision(self, action: PendingAction, option_id: str) -> None:
@@ -487,12 +510,21 @@ class ApprovalPanel(Container):
         action = self._current_action()
         self._group_responses[step.group_index].append(build_decision(action, "respond", response_text=answer))
         if self._agent_msg is not None:
-            label = (
-                f"{_action_prefix(action)}{_('Answer:')} {answer}"
-                if "question" in action.args
-                else f"{_action_prefix(action)}{action.name} — {_('Response:')} {answer}"
-            )
-            self._agent_msg.add_approval_outcome(label, variant="answered")
+            question = str(action.args.get("question") or "").strip()
+            if question:
+                self._agent_msg.add_approval_outcome(
+                    answer,
+                    variant="answered",
+                    agent_name=action.agent_name,
+                    question=question,
+                )
+            else:
+                label = (
+                    f"{_('Answer:')} {answer}"
+                    if "question" in action.args
+                    else f"{action.name} — {_('Response:')} {answer}"
+                )
+                self._agent_msg.add_approval_outcome(label, variant="answered", agent_name=action.agent_name)
         self._advance_or_finish()
 
     def _submit_custom(self, value: str) -> None:

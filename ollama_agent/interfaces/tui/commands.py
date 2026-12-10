@@ -45,6 +45,7 @@ from .completion import (
     CMD_TASK,
     CMD_YOLO,
 )
+from .theme import ACCENT_CORAL, ACCENT_SKY
 from .widgets.approval import ApprovalPanel
 from .widgets.footer import AgentFooter
 from .widgets.header import AgentHeader
@@ -117,7 +118,7 @@ def _mount_history_messages(scroll: ScrollableContainer, messages: list[Any]) ->
 async def _resume_slash_session(app: Any, args: list[str], scroll: ScrollableContainer) -> None:
     if len(args) < _MIN_SESSION_RESUME_ARGS:
         usage_msg = _("Usage: /session resume <session_id>")
-        app.show_system_notice(f"[bold #f87171]✕ {usage_msg}[/bold #f87171]")
+        app.show_system_notice(f"[bold {ACCENT_CORAL}]✕ {usage_msg}[/bold {ACCENT_CORAL}]")
         return
     try:
         with app.repl.console.capture() as capture:
@@ -137,13 +138,14 @@ async def _resume_slash_session(app: Any, args: list[str], scroll: ScrollableCon
     _mount_history_messages(scroll, messages)
     resumed_label = escape(f"{resolved[:8]} ({resolved})")
     notice = _("Resumed session: {session_id}", session_id=resumed_label)
-    app.show_system_notice(f"[bold #38bdf8]✓ {notice}[/bold #38bdf8]")
+    app.show_system_notice(f"[bold {ACCENT_SKY}]✓ {notice}[/bold {ACCENT_SKY}]")
     app.query_one(AgentHeader).update_header()
     pending = await app.repl.runtime.get_pending_interrupts(resolved)
     if pending:
         agent_msg = AgentResponse()
         await scroll.mount(agent_msg)
         app.show_approval_panel({"type": "interrupt", "interrupts": pending}, scroll, agent_msg)
+    app.sync_welcome(show=not scroll.children)
     app._deferred_scroll()
 
 
@@ -161,7 +163,7 @@ async def _export_slash_session(app: Any, args: list[str]) -> None:
         return
     if out_file:
         export_msg = _("Session exported to: {path}", path=escape(str(out_file)))
-        app.show_system_notice(f"[bold #38bdf8]✓ {export_msg}[/bold #38bdf8]")
+        app.show_system_notice(f"[bold {ACCENT_SKY}]✓ {export_msg}[/bold {ACCENT_SKY}]")
     else:
         app.show_system_notice(Text.from_ansi(capture.get().strip()))
 
@@ -170,8 +172,9 @@ async def _handle_slash_session(app: Any, cmd: str, args: list[str], scroll: Scr
     if cmd in (CMD_CLEAR, CMD_NEW) or (cmd == CMD_SESSION and args and args[0] == "new"):
         app.repl._handle_new_session()
         await scroll.remove_children()
+        app.sync_welcome(show=True)
         notice = _("New session started: {session_id}", session_id=escape(app.repl.runtime.thread_id[:8]))
-        app.show_system_notice(f"[bold #38bdf8]✓ {notice}[/bold #38bdf8]")
+        app.show_system_notice(f"[bold {ACCENT_SKY}]✓ {notice}[/bold {ACCENT_SKY}]")
         app.query_one(AgentHeader).update_header()
         return True
 
@@ -250,7 +253,7 @@ def _parse_task_run_args(sub_args: list[str]) -> tuple[list[str], bool]:
 async def _handle_task_run(app: Any, cmd_line: str, sub_args: list[str], scroll: ScrollableContainer) -> None:
     positional, yolo_requested = _parse_task_run_args(sub_args)
     if not positional:
-        app.show_system_notice(f"[bold #f87171]✕ {_('Usage: /task run <id> [-y]')}[/bold #f87171]")
+        app.show_system_notice(f"[bold {ACCENT_CORAL}]✕ {_('Usage: /task run <id> [-y]')}[/bold {ACCENT_CORAL}]")
         return
     target_id = positional[0]
     var_args = positional[1:]
@@ -337,7 +340,7 @@ async def _execute_repl_command(
     commands = app.repl._get_commands()
     if cmd not in commands:
         notice = escape(_("Unknown command: {cmd}", cmd=cmd))
-        app.show_system_notice(f"[bold #f87171]✕ {notice}[/bold #f87171]")
+        app.show_system_notice(f"[bold {ACCENT_CORAL}]✕ {notice}[/bold {ACCENT_CORAL}]")
         return
 
     handler = commands[cmd]
@@ -360,6 +363,7 @@ async def _execute_repl_command(
         app._update_queue_ui()
     elif cmd in (CMD_MODEL, CMD_EFFORT, CMD_CONTEXT, CMD_RAG):
         app.query_one(AgentHeader).update_header()
+        app.refresh_welcome()
     elif (
         cmd == CMD_SESSION
         and len(args) > 1
@@ -371,6 +375,7 @@ async def _execute_repl_command(
             app.query_one(ApprovalPanel).dismiss()
         app.repl._handle_new_session()
         await scroll.remove_children()
+        app.sync_welcome(show=True)
         app.query_one(AgentHeader).update_header()
 
 
@@ -422,7 +427,7 @@ async def run_slash_command(app: Any, cmd_line: str) -> None:
     except Exception as exc:  # noqa: BLE001
         _log.exception("Unhandled error running slash command %r", cmd_line)
         notice = escape(_("Command failed: {exc}", exc=exc))
-        app.show_system_notice(f"[bold #f87171]✕ {notice}[/bold #f87171]")
+        app.show_system_notice(f"[bold {ACCENT_CORAL}]✕ {notice}[/bold {ACCENT_CORAL}]")
     finally:
         # Only non-immediate commands claim the generation slot via _start_slash.
         if not is_immediate:

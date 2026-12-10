@@ -10,6 +10,8 @@ compatible with DeepAgents' ``middleware=`` parameter.
 from __future__ import annotations
 
 import asyncio
+import time
+from collections.abc import Mapping
 from typing import Any, cast
 
 from deepagents.middleware.memory import MemoryMiddleware, MemoryState, MemoryStateUpdate
@@ -19,6 +21,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
+from ..core import summarize_tool_args
 from ..i18n import _
 from .builtin_tools import get_tool_timeout
 
@@ -32,6 +35,16 @@ def _compute_output_len(result: object) -> int:
     if content is None:
         return len(result) if isinstance(result, str) else 0
     return len(str(content))
+
+
+def _is_tool_error(result: object) -> bool:
+    if getattr(result, "status", None) == "error":
+        return True
+    if isinstance(result, Command) and isinstance(result.update, dict):
+        messages = result.update.get("messages")
+        if messages and getattr(messages[-1], "status", None) == "error":
+            return True
+    return isinstance(result, Mapping) and result.get("success") is False
 
 
 async def _invoke_with_timeout(
@@ -73,13 +86,27 @@ async def _stream_tool_events(request: Any, handler: Any) -> Any:  # noqa: ANN40
         agent_name = metadata["lc_agent_name"] if "lc_subagent_tool_call_id" in metadata else None
 
     event: dict[str, Any] = {"type": "tool_call", "name": tool_name}
+    if tool_call_id:
+        event["call_id"] = tool_call_id
+    summary = summarize_tool_args(tool_name, args)
+    if summary:
+        event["summary"] = summary
     if agent_name:
         event["agent_name"] = agent_name
     request.runtime.stream_writer(event)
 
+    started = time.monotonic()
     result = await _invoke_with_timeout(request, handler, tool_name, tool_call_id)
 
-    out_event: dict[str, Any] = {"type": "tool_output", "output_len": _compute_output_len(result)}
+    out_event: dict[str, Any] = {
+        "type": "tool_output",
+        "name": tool_name,
+        "output_len": _compute_output_len(result),
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "is_error": _is_tool_error(result),
+    }
+    if tool_call_id:
+        out_event["call_id"] = tool_call_id
     if agent_name:
         out_event["agent_name"] = agent_name
     request.runtime.stream_writer(out_event)

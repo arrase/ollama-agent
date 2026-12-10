@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +77,54 @@ def shorten(text: str) -> str:
     if len(flat) <= QUICK_PREVIEW_LIMIT:
         return flat
     return flat[: QUICK_PREVIEW_LIMIT - 3] + "..."
+
+
+_PRIMARY_ARG_KEYS: tuple[str, ...] = (
+    "command",
+    "file_path",
+    "path",
+    "pattern",
+    "query",
+    "url",
+    "question",
+    "description",
+    "session_id",
+    "q",
+    "name",
+)
+
+
+def _scalar_text(value: object) -> str:
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return ""
+    return str(value).strip()
+
+
+def _summarize_search_args(args: Mapping[str, Any]) -> str:
+    pattern = _scalar_text(args.get("pattern"))
+    if not pattern:
+        return ""
+    raw_path = args.get("path")
+    path = raw_path.strip() if isinstance(raw_path, str) else ""
+    if path and path != ".":
+        return shorten(f"{pattern} ({path})")
+    return shorten(pattern)
+
+
+def summarize_tool_args(tool_name: str, args: Mapping[str, Any]) -> str:
+    """Return a concise single-line preview of a tool call's primary argument."""
+    if not args:
+        return ""
+    if tool_name in ("glob", "grep") and (search_summary := _summarize_search_args(args)):
+        return search_summary
+    primary = next((text for key in _PRIMARY_ARG_KEYS if (text := _scalar_text(args.get(key)))), "")
+    if primary:
+        return shorten(primary)
+    fallback = next(
+        (f"{key}={text}" for key, val in args.items() if key != "subagent_type" and (text := _scalar_text(val))),
+        "",
+    )
+    return shorten(fallback)
 
 
 def atomic_write_text(path: Path, text: str) -> None:

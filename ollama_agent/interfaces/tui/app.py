@@ -33,6 +33,7 @@ from .completion import (
 )
 from .renderer import _TUIStreamingRenderer
 from .screens import MainScreen
+from .theme import ACCENT_AMBER, ACCENT_CORAL, ACCENT_SKY, ACCENT_STEALTH
 from .widgets import (
     AgentFooter,
     AgentHeader,
@@ -42,6 +43,7 @@ from .widgets import (
     ReplInput,
     SystemOutputWidget,
     UserMessage,
+    WelcomeBanner,
 )
 
 _log = logging.getLogger(__name__)
@@ -81,7 +83,7 @@ class OllamaAgentApp(App[None]):
         if self._prompt_queue:
             self._prompt_queue.clear()
             self._update_queue_ui()
-            self.show_system_notice(f"[bold #f87171]🛑 {_('Prompt queue cleared.')}[/bold #f87171]")
+            self.show_system_notice(f"[bold {ACCENT_CORAL}]🛑 {_('Prompt queue cleared.')}[/bold {ACCENT_CORAL}]")
         if self._is_generating and self._current_worker is not None:
             self._current_worker.cancel()
         elif self._is_approval_pending:
@@ -133,6 +135,7 @@ class OllamaAgentApp(App[None]):
 
     def compose(self) -> ComposeResult:
         yield AgentHeader(self.repl)
+        yield WelcomeBanner(self.repl, id="welcome-banner")
         yield ScrollableContainer(id=_CHAT_SCROLL_ID.lstrip("#"))
         yield OptionList(id=_AUTOCOMPLETE_LIST_ID.lstrip("#"))
         yield PromptQueueWidget(id="prompt-queue")
@@ -142,6 +145,19 @@ class OllamaAgentApp(App[None]):
             yield Static("❯ ", id="prompt-char")
             yield ReplInput(id="repl-input")
         yield AgentFooter()
+
+    def sync_welcome(self, *, show: bool) -> None:
+        welcome = self.query_one(WelcomeBanner)
+        scroll = self.query_one(_CHAT_SCROLL_ID, ScrollableContainer)
+        welcome.display = show
+        scroll.display = not show
+        if show:
+            welcome.update_welcome()
+
+    def refresh_welcome(self) -> None:
+        welcome = self.query_one(WelcomeBanner)
+        if welcome.display:
+            welcome.update_welcome()
 
     def show_system_output(self, content: str | Text, title: str | None = None) -> None:
         self.query_one(SystemOutputWidget).show_output(content, title=title)
@@ -154,6 +170,7 @@ class OllamaAgentApp(App[None]):
 
     def on_mount(self) -> None:
         self.query_one(ReplInput).focus()
+        self.sync_welcome(show=True)
         self.update_mode_ui()
         # exit_on_error=False: a startup failure must be reported in the UI, not crash the app.
         self.run_worker(self._warmup_agent(), group="warmup", exit_on_error=False)
@@ -167,9 +184,10 @@ class OllamaAgentApp(App[None]):
         except Exception as exc:  # noqa: BLE001
             _log.exception("Agent warmup failed")
             notice = escape(_("Agent startup failed: {exc}", exc=exc))
-            self.show_system_notice(f"[bold #f87171]✕ {notice}[/bold #f87171]")
+            self.show_system_notice(f"[bold {ACCENT_CORAL}]✕ {notice}[/bold {ACCENT_CORAL}]")
             return
         self.query_one(AgentHeader).update_header()
+        self.refresh_welcome()
 
     def update_mode_ui(self) -> None:
         prompt_char = self.query_one("#prompt-char")
@@ -181,16 +199,15 @@ class OllamaAgentApp(App[None]):
         input_container.set_class(stealth, "stealth-mode")
 
         if yolo and stealth:
-            prompt_char.styles.color = "#fbbf24"  # Amber / Dual mode
+            prompt_char.styles.color = ACCENT_AMBER
         elif yolo:
-            prompt_char.styles.color = "#f87171"  # Red / Coral
+            prompt_char.styles.color = ACCENT_CORAL
         elif stealth:
-            prompt_char.styles.color = "#c084fc"  # Purple / Violet
+            prompt_char.styles.color = ACCENT_STEALTH
         else:
-            prompt_char.styles.color = "#38bdf8"  # Sky Blue
+            prompt_char.styles.color = ACCENT_SKY
 
-        header = self.query_one(AgentHeader)
-        header.update_header()
+        self.query_one(AgentHeader).update_header()
 
     def _update_queue_ui(self) -> None:
         footer = self.query_one(AgentFooter)
@@ -244,6 +261,7 @@ class OllamaAgentApp(App[None]):
     ) -> tuple[ScrollableContainer, AgentResponse]:
         if scroll is None:
             scroll = self.query_one(_CHAT_SCROLL_ID, ScrollableContainer)
+        self.sync_welcome(show=False)
         scroll.mount(UserMessage(user_text))
         agent_msg = AgentResponse()
         scroll.mount(agent_msg)
@@ -356,7 +374,7 @@ class OllamaAgentApp(App[None]):
 
     async def cancel_approval(self) -> None:
         self._clear_approval_state()
-        self.show_system_notice(f"[bold #f87171]🛑 {_('Approval cancelled.')}[/bold #f87171]")
+        self.show_system_notice(f"[bold {ACCENT_CORAL}]🛑 {_('Approval cancelled.')}[/bold {ACCENT_CORAL}]")
         self.query_one(ReplInput).focus()
         await self._run_post_stream_cleanup()
         self.query_one(AgentHeader).update_header()
@@ -403,7 +421,9 @@ class OllamaAgentApp(App[None]):
             try:
                 await stream_agent_events(self.repl.runtime, prompt, renderer, pinned_skills=pinned_skills)
             except asyncio.CancelledError:
-                self.show_system_notice(f"[bold #f87171]🛑 {_('Execution interrupted by user.')}[/bold #f87171]")
+                self.show_system_notice(
+                    f"[bold {ACCENT_CORAL}]🛑 {_('Execution interrupted by user.')}[/bold {ACCENT_CORAL}]"
+                )
                 if self._prompt_queue:
                     self._prompt_queue.clear()
                     self._update_queue_ui()
