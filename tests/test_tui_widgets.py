@@ -15,10 +15,12 @@ from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
 from textual.containers import ScrollableContainer
+from textual.content import Content
 from textual.widgets import Collapsible, Markdown, OptionList, Static
 from textual.widgets.text_area import Selection
 
 from ollama_agent.agent.episodic_memory import HistoryError
+from ollama_agent.i18n import _, set_locale
 from ollama_agent.interfaces.tui import OllamaREPL
 from ollama_agent.interfaces.tui.app import OllamaAgentApp
 from ollama_agent.interfaces.tui.renderer import _TUIStreamingRenderer
@@ -34,6 +36,7 @@ from ollama_agent.interfaces.tui.widgets import (
     WelcomeBanner,
 )
 from ollama_agent.interfaces.tui.widgets.messages import (
+    _OUTCOME_STYLES,
     _SPINNER_FRAMES,
     ApprovalOutcomeMessage,
     ToolCallMessage,
@@ -223,6 +226,86 @@ class TestHeaderFooterAndWelcome(unittest.TestCase):
 
         widget.clear_output()
         assert not widget.display
+
+    def test_widgets_preserve_adversarial_markup_and_backslashes(self) -> None:
+        adversarial = "[A-Z] [$HOME] [ @click=app.exit]click [/unclosed C:\\"
+
+        repl = OllamaREPL(runtime=make_mock_runtime())
+        repl.runtime.settings.model.name = f"model_{adversarial}"
+        repl._rag_ctx = MagicMock(rag_manager=MagicMock(current_database=adversarial))
+
+        header = AgentHeader(repl)
+        header.update_header()
+        header_render = header.render()
+        assert isinstance(header_render, Content)
+        assert adversarial in str(header_render)
+        assert all("@click" not in str(span.style) for span in header_render.spans)
+
+        banner = WelcomeBanner(repl)
+        with patch("ollama_agent.interfaces.tui.widgets.welcome._format_cwd", return_value=adversarial):
+            banner.update_welcome()
+        banner_render = banner.render()
+        assert isinstance(banner_render, Content)
+        assert adversarial in str(banner_render)
+        assert all("@click" not in str(span.style) for span in banner_render.spans)
+
+        queue_widget = PromptQueueWidget()
+        queue_widget.update_queue([adversarial])
+        queue_render = queue_widget.render()
+        assert isinstance(queue_render, Content)
+        assert adversarial in str(queue_render)
+        assert all("@click" not in str(span.style) for span in queue_render.spans)
+
+        sys_widget = SystemOutputWidget()
+        sys_widget.show_output(adversarial, title=adversarial)
+        out_render = sys_widget.render()
+        assert isinstance(out_render, Content)
+        assert str(out_render).count(adversarial) == 2
+        assert all("@click" not in str(span.style) for span in out_render.spans)
+
+        # Rich Text works even outside a running Textual App
+        sys_widget.show_output(Text(adversarial, style="bold cyan"), title="ansi")
+        assert adversarial in str(sys_widget.render())
+
+        sys_widget.show_notice(Content.styled(adversarial, "yellow"))
+        assert str(sys_widget.render()) == adversarial
+
+        sys_widget.show_notice(Text(adversarial, style="yellow"))
+        assert str(sys_widget.render()) == adversarial
+
+        sys_widget.show_notice("[bold red]Safe notice[/bold red]")
+        assert str(sys_widget.render()) == "Safe notice"
+
+        user_msg = UserMessage(adversarial)
+        assert str(list(user_msg.compose())[1].render()) == adversarial
+
+        tool = ToolCallMessage(adversarial, agent_name=adversarial, summary=adversarial)
+        tool_render = tool.render()
+        assert isinstance(tool_render, Content)
+        assert str(tool_render).count(adversarial) == 3
+        assert all("@click" not in str(span.style) for span in tool_render.spans)
+
+        outcome_tool = ApprovalOutcomeMessage(
+            variant="approved",
+            tool_name=adversarial,
+            agent_name=adversarial,
+            arg_summary=adversarial,
+            outcome_label=adversarial,
+        )
+        assert str(outcome_tool.render()).count(adversarial) == 4
+
+        outcome_qa = ApprovalOutcomeMessage(
+            adversarial,
+            variant="answered",
+            agent_name=adversarial,
+            question=adversarial,
+        )
+        assert str(outcome_qa.render()).count(adversarial) == 3
+
+    def test_approval_outcome_requires_variant_and_drops_info(self) -> None:
+        assert "info" not in _OUTCOME_STYLES
+        with pytest.raises(TypeError):
+            ApprovalOutcomeMessage("missing variant")  # type: ignore[call-arg]
 
 
 class TestAgentResponseAndMessages(unittest.IsolatedAsyncioTestCase):
@@ -480,6 +563,77 @@ class TestAgentResponseAndMessages(unittest.IsolatedAsyncioTestCase):
             assert agent_msg.current_text_widget is None
             assert agent_msg.current_thinking is not None
 
+    async def test_agent_response_preserves_adversarial_markup_in_error_warning_and_thinking(self) -> None:
+        adversarial = "[A-Z] [$HOME] [ @click=app.exit]click [/unclosed C:\\"
+        app = _ResponseHarnessApp(collapse_thinking=False)
+        async with app.run_test() as pilot:
+            agent_msg = app.query_one(AgentResponse)
+            agent_msg.append_thinking(adversarial)
+            agent_msg.flush_thinking()
+            thinking_text = agent_msg.current_thinking_text
+            assert isinstance(thinking_text, Static)
+            assert str(thinking_text.render()) == adversarial
+
+            agent_msg.add_error(adversarial)
+            agent_msg.add_warning(adversarial)
+            await pilot.pause()
+            sys_msgs = list(agent_msg.query(".system-message"))
+            assert len(sys_msgs) == 2
+            for widget in sys_msgs:
+                assert isinstance(widget, Static)
+                rendered = widget.render()
+                assert isinstance(rendered, Content)
+                assert adversarial in str(rendered)
+                assert all("@click" not in str(span.style) for span in rendered.spans)
+
+    async def test_pre_mount_pause_on_approval_does_not_start_spinner_until_resumed(self) -> None:
+        app = _ResponseHarnessApp()
+        async with app.run_test() as pilot:
+            agent_msg = app.query_one(AgentResponse)
+            tool = agent_msg.add_tool_call("task", summary="work", call_id="c-pause")
+            agent_msg.finish_generation(preserve_active=True)
+            await pilot.pause()
+
+            assert tool._status == "running"
+            assert tool._spinner_paused
+            assert tool._spinner_timer is None
+
+            resumed = agent_msg.add_tool_call("task", summary="work", call_id="c-pause")
+            await pilot.pause()
+            assert resumed is tool
+            assert not tool._spinner_paused
+            assert tool._spinner_timer is not None
+
+    async def test_on_unmount_clears_state_and_detached_markdown_never_updates(self) -> None:
+        app = _ResponseHarnessApp(collapse_thinking=False)
+        async with app.run_test() as pilot:
+            agent_msg = app.query_one(AgentResponse)
+            agent_msg.append_thinking("thought")
+            agent_msg.append_text("First")
+            await pilot.pause()
+            md = agent_msg.current_text_widget
+            assert isinstance(md, Markdown)
+            agent_msg.append_text(" Second")
+
+            await agent_msg.remove()
+            await pilot.pause()
+
+            assert not agent_msg._text_dirty
+            assert agent_msg.current_text_widget is None
+            assert agent_msg.current_thinking is None
+            assert agent_msg.current_thinking_text is None
+            assert not md.is_attached
+
+            # Even if a deferred flush or manual flush runs against a detached Markdown whose
+            # is_mounted flag remains True, widget.update must NOT be invoked.
+            agent_msg.current_text_widget = md
+            agent_msg._text_dirty = True
+            agent_msg._deferred_markdown[md] = "stale"
+            with patch.object(md, "update") as mock_update:
+                agent_msg._flush_deferred_markdown(md)
+                agent_msg.flush_text()
+                mock_update.assert_not_called()
+
 
 class TestReplInput(unittest.IsolatedAsyncioTestCase):
     """Tests for ReplInput history merging, multiline wrapping, paste, and keys."""
@@ -491,11 +645,14 @@ class TestReplInput(unittest.IsolatedAsyncioTestCase):
         inp.add_history_entry("second message")
         assert inp._history == ["first message", "second message"]
 
-        assert inp._handle_history_key(events.Key("up", "up"))
+        handled = inp._handle_history_key(events.Key("up", "up"))
+        assert handled
         assert inp.text == "second message"
-        assert inp._handle_history_key(events.Key("up", "up"))
+        handled = inp._handle_history_key(events.Key("up", "up"))
+        assert handled
         assert inp.text == "first message"
-        assert inp._handle_history_key(events.Key("down", "down"))
+        handled = inp._handle_history_key(events.Key("down", "down"))
+        assert handled
         assert inp.text == "second message"
 
     async def test_multiline_wrapping_backslash_continuation_and_history_cursor(self) -> None:
@@ -537,11 +694,14 @@ class TestReplInput(unittest.IsolatedAsyncioTestCase):
                 inp.text = "first line\nsecond line"
                 await pilot.pause()
                 inp.cursor_location = (1, 0)
-                assert not inp._handle_history_key(events.Key("up", "up"))
+                handled = inp._handle_history_key(events.Key("up", "up"))
+                assert not handled
                 inp.cursor_location = (0, 5)
-                assert inp._handle_history_key(events.Key("up", "up"))
+                handled = inp._handle_history_key(events.Key("up", "up"))
+                assert handled
                 assert inp.cursor_location == (0, 0)
-                assert inp._handle_history_key(events.Key("up", "up"))
+                handled = inp._handle_history_key(events.Key("up", "up"))
+                assert handled
                 assert inp.text == "line one\nline two longer"
                 assert inp.cursor_location == (1, len("line two longer"))
 
@@ -604,6 +764,116 @@ class TestReplInput(unittest.IsolatedAsyncioTestCase):
                 mock_notice.assert_called_once()
                 assert "Prompt history unavailable" in str(mock_notice.call_args[0][0])
                 assert inp._history == []
+
+    def test_paste_bindings_localize_dynamically_at_instantiation(self) -> None:
+        try:
+            set_locale("es")
+            inp = ReplInput()
+            expected = _("Paste")
+            assert expected != "Paste"
+            for key in ("ctrl+v", "super+v", "shift+insert"):
+                bindings = inp._bindings.key_to_bindings[key]
+                assert len(bindings) == 1
+                assert bindings[0].action == "paste"
+                assert bindings[0].description == expected
+            # Inherited TextArea bindings remain intact
+            assert "up" in inp._bindings.key_to_bindings
+        finally:
+            set_locale("en")
+
+    def test_add_history_entry_resets_cursor_and_draft_for_slash_commands(self) -> None:
+        inp = ReplInput()
+        inp.add_history_entry("first prompt")
+        inp.add_history_entry("second prompt")
+        inp.text = "in progress draft"
+        inp._handle_history_key(events.Key("up", "up"))
+        inp._handle_history_key(events.Key("up", "up"))
+        assert inp._history_index == 0
+        assert inp._temp_input == "in progress draft"
+
+        inp.add_history_entry("/model list")
+        assert inp._history == ["first prompt", "second prompt"]
+        assert inp._history_index == 2
+        assert inp._temp_input == ""
+
+        inp.text = ""
+        inp._handle_history_key(events.Key("up", "up"))
+        assert inp.text == "second prompt"
+
+    async def test_on_resize_updates_height_after_refresh(self) -> None:
+        app = _InputHarnessApp()
+        with patch("ollama_agent.interfaces.tui.widgets.input.load_past_user_prompts", return_value=[]):
+            async with app.run_test(size=(80, 20)) as pilot:
+                await pilot.pause()
+                inp = app.query_one(ReplInput)
+                inp.text = "a" * 50
+                await pilot.pause()
+                assert inp.styles.height is not None
+                assert inp.styles.height.value == 1
+
+                await pilot.resize_terminal(20, 20)
+                await pilot.pause()
+                assert inp.styles.height is not None
+                assert inp.styles.height.value > 1
+
+                await pilot.resize_terminal(80, 20)
+                await pilot.pause()
+                assert inp.styles.height is not None
+                assert inp.styles.height.value == 1
+
+    async def test_soft_wrapped_visual_row_history_navigation(self) -> None:
+        app = _InputHarnessApp()
+        with patch("ollama_agent.interfaces.tui.widgets.input.load_past_user_prompts", return_value=[]):
+            async with app.run_test(size=(20, 20)) as pilot:
+                await pilot.pause()
+                inp = app.query_one(ReplInput)
+                inp.add_history_entry("older prompt")
+                long_line = "a" * 50
+                inp.text = long_line
+                await pilot.pause()
+                assert inp.document.line_count == 1
+                assert inp.wrapped_document.height > 1
+
+                # Cursor on last visual row: Up moves visually instead of jumping to history
+                inp.move_cursor_to_end()
+                handled = inp._handle_history_key(events.Key("up", "up"))
+                assert not handled
+                assert inp.text == long_line
+
+                # Cursor on first visual row after col 0: first Up goes to line start, second recalls history
+                inp.cursor_location = (0, 5)
+                handled = inp._handle_history_key(events.Key("up", "up"))
+                assert handled
+                assert inp.cursor_location == (0, 0)
+                assert inp.text == long_line
+                handled = inp._handle_history_key(events.Key("up", "up"))
+                assert handled
+                assert inp.text == "older prompt"
+
+                # Put a long line into history and test Down on wrapped visual rows
+                inp.add_history_entry(long_line)
+                inp.text = "draft"
+                handled = inp._handle_history_key(events.Key("up", "up"))
+                assert handled
+                assert inp.text == long_line
+                await pilot.pause()
+
+                # Cursor on first visual row: Down moves visually instead of advancing history
+                inp.cursor_location = (0, 5)
+                handled = inp._handle_history_key(events.Key("down", "down"))
+                assert not handled
+                assert inp.text == long_line
+
+                # Cursor on last visual row before end: first Down moves to end, second restores draft
+                inp.cursor_location = (0, len(long_line) - 2)
+                assert inp.wrapped_document.location_to_offset(inp.cursor_location).y == inp.wrapped_document.height - 1
+                handled = inp._handle_history_key(events.Key("down", "down"))
+                assert handled
+                assert inp.cursor_location == inp.document.end
+                assert inp.text == long_line
+                handled = inp._handle_history_key(events.Key("down", "down"))
+                assert handled
+                assert inp.text == "draft"
 
 
 class TestRendererAndMainScreen(unittest.IsolatedAsyncioTestCase):
@@ -716,6 +986,7 @@ class TestRendererAndMainScreen(unittest.IsolatedAsyncioTestCase):
 
     def test_main_screen_forward_event_reraises_other_attribute_errors(self) -> None:
         screen = MainScreen()
+        event = MagicMock()
         with (
             patch(
                 "textual.screen.Screen._forward_event",
@@ -723,7 +994,7 @@ class TestRendererAndMainScreen(unittest.IsolatedAsyncioTestCase):
             ),
             pytest.raises(AttributeError),
         ):
-            screen._forward_event(MagicMock())
+            screen._forward_event(event)
 
     async def test_system_output_caps_height_at_80x24_keeping_input_and_footer_visible(self) -> None:
         app = OllamaAgentApp(OllamaREPL(runtime=make_mock_runtime()))

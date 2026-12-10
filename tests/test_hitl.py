@@ -128,6 +128,10 @@ class TestHITLPoliciesAndIntegration(unittest.IsolatedAsyncioTestCase):
             "find . -name '*.py' -exec rm {} +",
             "find . -execdir sh -c true +",
             "find . -delete",
+            "find . -fprint /tmp/pwn",
+            "find . -fprint0 /tmp/pwn",
+            "find . -fprintf /tmp/pwn '%p\\n'",
+            "find . -fls /tmp/pwn",
             "git diff --output=/tmp/pwn",
             "git diff --output /tmp/pwn",
         ]
@@ -135,10 +139,23 @@ class TestHITLPoliciesAndIntegration(unittest.IsolatedAsyncioTestCase):
             for cmd in unsafe_samples:
                 assert not is_safe_command(cmd, prefixes), f"Expected unsafe: {cmd!r}"
 
-        # On Windows cmd.exe, %, ^, and ! are metacharacters even inside quotes.
+        # On Windows cmd.exe, %, ^, ! are metacharacters and single quotes / backslashes
+        # do not escape shell operators (&, |, >, <), while backslash paths stay allowed.
         with patch("ollama_agent.agent.hitl.sys.platform", "win32"):
             assert is_safe_command("git status -s", prefixes)
-            for win_cmd in ("git status %PATH%", "git status ^& whoami", "git status !SECRET!"):
+            assert is_safe_command(r"pytest tests\test_config.py", prefixes)
+            for win_cmd in (
+                "git status %PATH%",
+                "git status ^& whoami",
+                "git status !SECRET!",
+                "git status '& calc'",
+                "git status '| calc'",
+                "git status '> out.txt'",
+                "git status '< in.txt'",
+                r"git status \& calc",
+                r"git status \| calc",
+                r'git status "a\" & calc"',
+            ):
                 assert not is_safe_command(win_cmd, prefixes), f"Expected unsafe on win32: {win_cmd!r}"
 
         assert not is_safe_command("git status", [])
@@ -152,9 +169,12 @@ class TestHITLPoliciesAndIntegration(unittest.IsolatedAsyncioTestCase):
             tool_call={"id": "tc-2", "name": "execute", "args": {"command": "git status && rm -rf /"}}
         )
         dollar_req = MagicMock(tool_call={"id": "tc-3", "name": "execute", "args": {"command": "ls $SECRET"}})
-        assert not runtime._should_interrupt_tool(safe_req, (), backend)
-        assert runtime._should_interrupt_tool(unsafe_req, (), backend)
-        assert runtime._should_interrupt_tool(dollar_req, (), backend)
+        safe_interrupt = runtime._should_interrupt_tool(safe_req, (), backend)
+        unsafe_interrupt = runtime._should_interrupt_tool(unsafe_req, (), backend)
+        dollar_interrupt = runtime._should_interrupt_tool(dollar_req, (), backend)
+        assert not safe_interrupt
+        assert unsafe_interrupt
+        assert dollar_interrupt
 
     def test_is_denied_write_call_parity_with_deepagents_and_dotfiles(self) -> None:
         ro = ["/system_skills/**", "/agent/AGENTS.md", "/project/**"]
@@ -213,6 +233,11 @@ class TestHITLPoliciesAndIntegration(unittest.IsolatedAsyncioTestCase):
         assert runtime._paused_tool_call_ids == set()
 
     def test_build_fs_interrupt_configs_covers_dotfiles_and_dotdirs(self) -> None:
+        assert expand_read_only_patterns(["/project/**"]) == [
+            "/project/**",
+            "/project/**/.**",
+            "/project/**/.*/**",
+        ]
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             agent_dir = root / "agent"
@@ -224,25 +249,65 @@ class TestHITLPoliciesAndIntegration(unittest.IsolatedAsyncioTestCase):
             hitl = HITLSettings(interrupt_read_paths=["/agent/**"], interrupt_write_paths=["/agent/**"])
             fs_cfgs = build_fs_interrupt_configs(hitl, ("/agent/",), backend)
 
-            for path in ("/agent/.env", "/agent/.ssh/id_rsa", "/agent/sub/.env"):
+            for path in (
+                "/agent/.env",
+                "/agent/.ssh/id_rsa",
+                "/agent/.ssh/.env",
+                "/agent/.a/.b/c",
+                "/agent/sub/.env",
+            ):
                 read_req = MagicMock(tool_call={"name": "read_file", "args": {"file_path": path}, "id": "r1"})
                 write_req = MagicMock(
                     tool_call={"name": "write_file", "args": {"file_path": path, "content": "x"}, "id": "w1"}
                 )
+                edit_req = MagicMock(
+                    tool_call={
+                        "name": "edit_file",
+                        "args": {"file_path": path, "old_string": "a", "new_string": "b"},
+                        "id": "e1",
+                    }
+                )
                 assert fs_cfgs["read_file"]["when"](read_req), f"Expected read interrupt for {path}"
                 assert fs_cfgs["write_file"]["when"](write_req), f"Expected write interrupt for {path}"
+                assert fs_cfgs["edit_file"]["when"](edit_req), f"Expected edit interrupt for {path}"
+
+            outside_req = MagicMock(tool_call={"name": "read_file", "args": {"file_path": "/.ssh/.env"}, "id": "r2"})
+            assert not fs_cfgs["read_file"]["when"](outside_req)
 
     def test_ask_user_override_true_preserves_respond_decision(self) -> None:
+        tool_fn = MagicMock(return_value=True)
         ask_fn = MagicMock(return_value=True)
         cfg = build_interrupt_config(
             [],
-            lambda _: True,
+            tool_fn,
             should_interrupt_ask_user=ask_fn,
             tool_overrides={"ask_user": True},
             include_ask_user=True,
         )
         assert cfg["ask_user"]["allowed_decisions"] == ["respond"]
         assert cfg["ask_user"]["when"] is ask_fn
+
+        # When include_ask_user=False, tool_overrides must NOT re-add ask_user
+        for override in (True, ["respond"]):
+            disabled_cfg = build_interrupt_config(
+                [],
+                tool_fn,
+                should_interrupt_ask_user=ask_fn,
+                tool_overrides={"ask_user": override},
+                include_ask_user=False,
+            )
+            assert "ask_user" not in disabled_cfg
+
+        # When should_interrupt_ask_user is None, ask_user must NOT fall back to should_interrupt_tool
+        no_when_cfg = build_interrupt_config(
+            [],
+            tool_fn,
+            should_interrupt_ask_user=None,
+            tool_overrides={"ask_user": True},
+            include_ask_user=True,
+        )
+        assert no_when_cfg["ask_user"]["allowed_decisions"] == ["respond"]
+        assert "when" not in no_when_cfg["ask_user"]
 
     def test_tool_override_not_weakened_by_fs_interrupt_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -900,7 +965,8 @@ class TestHITLPoliciesAndIntegration(unittest.IsolatedAsyncioTestCase):
                 ],
             )
 
-            assert not any([e["type"] == "interrupt" async for e in runtime.run_streamed("Read normal")])
+            ev_normal = [e async for e in runtime.run_streamed("Read normal")]
+            assert not any(e["type"] == "interrupt" for e in ev_normal)
 
             ev_mem = [e async for e in runtime.run_streamed("Read memory")]
             groups = parse_interrupts(_find_interrupt_event(ev_mem))
@@ -910,11 +976,13 @@ class TestHITLPoliciesAndIntegration(unittest.IsolatedAsyncioTestCase):
             assert any(e["type"] == "text_delta" and "Read memory 1." in e["content"] for e in resumed)
 
             runtime.yolo_mode = True
-            assert not any([e["type"] == "interrupt" async for e in runtime.run_streamed("Read memory yolo")])
+            ev_yolo = [e async for e in runtime.run_streamed("Read memory yolo")]
+            assert not any(e["type"] == "interrupt" for e in ev_yolo)
 
             runtime.yolo_mode = False
             runtime.auto_approved_tools.add("read_file")
-            assert not any([e["type"] == "interrupt" async for e in runtime.run_streamed("Read memory allowed")])
+            ev_allowed = [e async for e in runtime.run_streamed("Read memory allowed")]
+            assert not any(e["type"] == "interrupt" for e in ev_allowed)
 
             runtime.auto_approved_tools.clear()
             ev_sub = [e async for e in runtime.run_streamed("Delegate inspector")]

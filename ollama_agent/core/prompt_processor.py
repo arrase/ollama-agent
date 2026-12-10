@@ -10,7 +10,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
@@ -25,28 +25,37 @@ class ContextLimitExceededError(PromptProcessingError):
     """Raised when context limits are exceeded."""
 
 
-class ResolvedContext(NamedTuple):
-    """Context data resolved from files or directories."""
-
-    text_contents: dict[Path, str]
-    attachments: list[dict[str, Any]]
-    warnings: list[str]
-    total_size: int
-
-
 _MULTIMODAL_KINDS: dict[str, set[str]] = {
     "image": {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".heic", ".heif"},
-    "audio": {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".aiff"},
-    "video": {".mp4", ".mpeg", ".mov", ".avi", ".flv", ".mpg", ".webm", ".wmv", ".3gpp"},
-    "file": {".pdf", ".ppt", ".pptx"},
 }
 
 _MIME_FALLBACKS: dict[str, str] = {
     "image": "image/png",
-    "video": "video/mp4",
-    "audio": "audio/mpeg",
-    "file": "application/pdf",
 }
+
+_UNSUPPORTED_MEDIA_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".mp3",
+        ".wav",
+        ".ogg",
+        ".flac",
+        ".m4a",
+        ".aac",
+        ".aiff",
+        ".mp4",
+        ".mpeg",
+        ".mov",
+        ".avi",
+        ".flv",
+        ".mpg",
+        ".webm",
+        ".wmv",
+        ".3gpp",
+        ".pdf",
+        ".ppt",
+        ".pptx",
+    }
+)
 
 _IGNORED_DIRS: frozenset[str] = frozenset(
     {
@@ -72,6 +81,7 @@ _BOM_ENCODINGS: tuple[tuple[bytes, str], ...] = (
 
 _MENTION_RE = re.compile(r"(?:^|(?<=[\s\(\[\{<]))@(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'\(\)\[\]\{\}<>,;]+))")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
+_NOT_FOUND_MSG = "File or directory not found: '{path_str}'"
 
 
 @dataclass(slots=True)
@@ -86,15 +96,14 @@ class _MentionState:
     attachments: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     total_size: int = 0
-    initial_count: int = 0
 
     @property
     def file_count(self) -> int:
-        return self.initial_count + len(self.text_contents) + len(self.attachments)
+        return len(self.text_contents) + len(self.attachments)
 
 
 def classify_multimodal_file(file_path: Path) -> str | None:
-    """Classify file into image, video, audio, or file, or None for text."""
+    """Classify supported multimodal file (currently image), or None."""
     suffix = file_path.suffix.lower()
     for kind, extensions in _MULTIMODAL_KINDS.items():
         if suffix in extensions:
@@ -112,15 +121,6 @@ def _detect_bom_encoding(sample: bytes) -> str | None:
         if sample.startswith(bom):
             return encoding
     return None
-
-
-def is_binary_file(file_path: Path) -> bool:
-    """Return True if file contains null bytes in the first 1024 bytes (excluding UTF-16/32 BOMs)."""
-    with file_path.open("rb") as f:
-        sample = f.read(1024)
-    if _detect_bom_encoding(sample) is not None:
-        return False
-    return b"\x00" in sample
 
 
 def _check_file_size(file_path: Path, max_file_size: int) -> int:
@@ -155,6 +155,8 @@ def read_binary_file_b64(file_path: Path) -> str:
 
 def _load_validated_file(file_path: Path, state: _MentionState) -> None:
     """Validate size and load file into *state*, updating total_size."""
+    if file_path.suffix.lower() in _UNSUPPORTED_MEDIA_EXTENSIONS:
+        raise PromptProcessingError(_("Unsupported file type: {file_path}", file_path=file_path))
     size = _check_file_size(file_path, state.max_file_size)
     if state.total_size + size > state.max_total_size:
         raise ContextLimitExceededError(
@@ -163,6 +165,8 @@ def _load_validated_file(file_path: Path, state: _MentionState) -> None:
     kind = classify_multimodal_file(file_path)
     if kind:
         b64_data = read_binary_file_b64(file_path)
+        if not b64_data:
+            raise PromptProcessingError(_("File is empty: {file_path}", file_path=file_path))
         mime = get_file_type(file_path) or _MIME_FALLBACKS[kind]
         state.attachments.append({"type": kind, "base64": b64_data, "mime_type": mime})
     else:
@@ -172,13 +176,13 @@ def _load_validated_file(file_path: Path, state: _MentionState) -> None:
 
 def _resolve_single_file(target_path: Path, state: _MentionState) -> None:
     """Resolve a single file into *state*."""
-    resolved_file = target_path.resolve()
-    if resolved_file in state.seen_files:
-        return
     if state.file_count >= state.max_files:
         raise ContextLimitExceededError(_("Mentions limit exceeded: max {max_files} files.", max_files=state.max_files))
-    _load_validated_file(target_path, state)
-    state.seen_files.add(resolved_file)
+    try:
+        _load_validated_file(target_path, state)
+    except OSError as exc:
+        raise PromptProcessingError(_("Failed to read file {file_path}: {e}", file_path=target_path, e=exc)) from exc
+    state.seen_files.add(target_path)
 
 
 def _iter_directory_files(target_path: Path) -> Iterator[Path]:
@@ -219,42 +223,6 @@ def _resolve_directory(target_path: Path, state: _MentionState) -> None:
             state.warnings.append(str(exc))
 
 
-def resolve_context_files(
-    target_path: Path,
-    max_file_size: int = 1024 * 1024,
-    max_files: int = 100,
-    max_total_size: int = 10 * 1024 * 1024,
-    *,
-    initial_count: int = 0,
-    initial_size: int = 0,
-    seen_files: set[Path] | None = None,
-    resolved_base: Path | None = None,
-    allow_traversal: bool = True,
-) -> ResolvedContext:
-    """Resolve a target file or directory into context data."""
-    state = _MentionState(
-        resolved_base=resolved_base if resolved_base is not None else target_path.resolve(),
-        max_file_size=max_file_size,
-        max_files=max_files,
-        max_total_size=max_total_size,
-        allow_traversal=allow_traversal,
-        seen_files=seen_files if seen_files is not None else set(),
-        total_size=initial_size,
-        initial_count=initial_count,
-    )
-    if target_path.is_file():
-        _resolve_single_file(target_path, state)
-    else:
-        _resolve_directory(target_path, state)
-
-    return ResolvedContext(
-        state.text_contents,
-        state.attachments,
-        list(dict.fromkeys(state.warnings)),
-        state.total_size - initial_size,
-    )
-
-
 def _extract_mention_path(match: re.Match[str]) -> tuple[str, int, bool]:
     """Extract path string, handling unquoted punctuation stripping, and end index."""
     q1, q2, unquoted = match.groups()
@@ -265,13 +233,13 @@ def _extract_mention_path(match: re.Match[str]) -> tuple[str, int, bool]:
 
     path_str = unquoted
     end = match.end()
-    while path_str and path_str[-1] in ".,?:;!":
-        if (
-            path_str in (".", "..")
-            or path_str.endswith(("/..", "\\..", "/.", "\\."))
-            or re.match(r"^[a-zA-Z]:$", path_str)
-        ):
+    stripped_dot = False
+    while path_str and path_str[-1] in ".?:!":
+        is_dot_ref = path_str in (".", "..") or path_str.endswith(("/..", "\\..", "/.", "\\."))
+        if (not stripped_dot and is_dot_ref) or re.match(r"^[a-zA-Z]:$", path_str):
             break
+        if path_str[-1] == ".":
+            stripped_dot = True
         path_str = path_str[:-1]
         end -= 1
     return path_str, end, False
@@ -280,7 +248,7 @@ def _extract_mention_path(match: re.Match[str]) -> tuple[str, int, bool]:
 def _parse_file_uri(path_str: str) -> str:
     parsed = urlparse(path_str)
     if not parsed.path or (parsed.netloc and parsed.netloc.lower() != "localhost"):
-        raise PromptProcessingError(_("File or directory not found: '{path_str}'", path_str=path_str))
+        raise PromptProcessingError(_(_NOT_FOUND_MSG, path_str=path_str))
     return url2pathname(parsed.path)
 
 
@@ -288,6 +256,25 @@ def _is_explicit_path(path_str: str) -> bool:
     return path_str.startswith(("./", "../", ".\\", "..\\", "/", "\\", "~/", "~\\", "file:")) or bool(
         _WINDOWS_DRIVE_RE.match(path_str)
     )
+
+
+def _expand_and_resolve(path_str: str, resolved_base: Path, *, is_quoted: bool) -> Path | None:
+    target = _parse_file_uri(path_str) if path_str.startswith(("file://", "file:")) else path_str
+    try:
+        expanded = Path(target).expanduser()
+    except RuntimeError as exc:
+        # expanduser() raises RuntimeError when the home directory cannot be determined.
+        raise PromptProcessingError(
+            _("Cannot expand home directory in path '{path_str}': {exc}", path_str=path_str, exc=exc)
+        ) from exc
+    try:
+        return (resolved_base / expanded).resolve()
+    except ValueError as exc:
+        if is_quoted or _is_explicit_path(path_str):
+            raise PromptProcessingError(_(_NOT_FOUND_MSG, path_str=path_str)) from exc
+        return None
+    except OSError as exc:
+        raise PromptProcessingError(_("Failed to read file {file_path}: {e}", file_path=path_str, e=exc)) from exc
 
 
 def _resolve_mention_target(
@@ -301,15 +288,9 @@ def _resolve_mention_target(
     if not path_str:
         return None
 
-    target = _parse_file_uri(path_str) if path_str.startswith(("file://", "file:")) else path_str
-    try:
-        expanded = Path(target).expanduser()
-    except RuntimeError as exc:
-        # expanduser() raises RuntimeError when the home directory cannot be determined.
-        raise PromptProcessingError(
-            _("Cannot expand home directory in path '{path_str}': {exc}", path_str=path_str, exc=exc)
-        ) from exc
-    path = (resolved_base / expanded).resolve()
+    path = _expand_and_resolve(path_str, resolved_base, is_quoted=is_quoted)
+    if path is None:
+        return None
 
     if not allow_traversal and not path.is_relative_to(resolved_base):
         raise PromptProcessingError(
@@ -318,7 +299,7 @@ def _resolve_mention_target(
 
     if not path.exists():
         if is_quoted or _is_explicit_path(path_str):
-            raise PromptProcessingError(_("File or directory not found: '{path_str}'", path_str=path_str))
+            raise PromptProcessingError(_(_NOT_FOUND_MSG, path_str=path_str))
         return None
 
     return path

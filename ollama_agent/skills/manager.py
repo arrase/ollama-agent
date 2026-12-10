@@ -23,6 +23,7 @@ _MAX_SKILL_NAME_LEN = 64
 _MAX_SKILL_DESC_LEN = 1024
 _MAX_SKILL_COMPAT_LEN = 500
 _SKILL_FILENAME = "SKILL.md"
+_SYMLINK_SKILL_ERR_MSG = "Skill path must not be a symlink: {path}"
 
 _FRONTMATTER_CLOSE = re.compile(r"^---[ \t]*(?:\r?\n|$)", re.MULTILINE)
 
@@ -62,17 +63,30 @@ def validate_skill_name(name: str) -> str:
     return cleaned
 
 
-def _parse_frontmatter(text: str) -> dict[str, Any]:
-    """Extract the YAML frontmatter dict from a SKILL.md file."""
+def _split_frontmatter(text: str) -> tuple[str | None, str]:
+    """Split leading YAML frontmatter from *text*, returning ``(yaml_str, body)``."""
     if not text.startswith("---"):
-        return {}
+        return None, text
     first_line_end = text.find("\n")
     if first_line_end == -1 or text[:first_line_end].strip() != "---":
-        return {}
+        return None, text
     match = _FRONTMATTER_CLOSE.search(text, first_line_end + 1)
     if not match:
         raise ValueError(_("Unclosed YAML frontmatter"))
-    yaml_str = text[first_line_end + 1 : match.start()]
+    return text[first_line_end + 1 : match.start()], text[match.end() :]
+
+
+def strip_frontmatter(text: str) -> str:
+    """Return the Markdown body of *text* with any leading YAML frontmatter removed."""
+    yaml_str, body = _split_frontmatter(text)
+    return body.lstrip("\r\n") if yaml_str is not None else text
+
+
+def _parse_frontmatter(text: str) -> dict[str, Any]:
+    """Extract the YAML frontmatter dict from a SKILL.md file."""
+    yaml_str, _body = _split_frontmatter(text)
+    if yaml_str is None:
+        return {}
     try:
         meta = yaml.safe_load(yaml_str)
     except yaml.YAMLError as exc:
@@ -126,6 +140,8 @@ def _validate_frontmatter_fields(
 def _read_skill(skill_dir: Path) -> SkillInfo:
     """Read and parse the SKILL.md inside *skill_dir*."""
     skill_file = skill_dir / _SKILL_FILENAME
+    if skill_file.is_symlink():
+        raise ValueError(_(_SYMLINK_SKILL_ERR_MSG, path=skill_file))
     if not skill_file.is_file():
         raise ValueError(_("Missing SKILL.md: {path}", path=skill_dir))
     if skill_file.stat().st_size > _MAX_SKILL_SIZE:
@@ -134,6 +150,13 @@ def _read_skill(skill_dir: Path) -> SkillInfo:
     meta = _parse_frontmatter(raw)
     name, description = _validate_frontmatter_fields(meta, skill_dir.name, skill_file)
     return SkillInfo(name=name, description=description, content=raw)
+
+
+def _is_valid_skill_dir(entry: Path, prefix: str) -> bool:
+    if entry.is_symlink() or not entry.is_dir() or not entry.name.startswith(prefix):
+        return False
+    skill_file = entry / _SKILL_FILENAME
+    return not skill_file.is_symlink() and skill_file.is_file()
 
 
 class SkillManager:
@@ -149,8 +172,7 @@ class SkillManager:
         self.builtin_dir = builtin_skills_dir.resolve()
 
     def _path(self, item_id: str) -> Path:
-        valid_name = validate_skill_name(item_id)
-        return (self.base_dir / valid_name).resolve()
+        return self.base_dir / validate_skill_name(item_id)
 
     def _collect_skills(self, prefix: str = "") -> dict[str, SkillInfo]:
         """Collect all skills matching *prefix*, allowing user skills to override built-ins.
@@ -162,9 +184,7 @@ class SkillManager:
         search_dirs = [d for d in (self.builtin_dir, self.base_dir) if d.is_dir()]
         for directory in search_dirs:
             for d in directory.iterdir():
-                if not d.is_dir() or not d.name.startswith(prefix):
-                    continue
-                if not (d / _SKILL_FILENAME).is_file():
+                if not _is_valid_skill_dir(d, prefix):
                     continue
                 try:
                     info = _read_skill(d)
@@ -206,11 +226,12 @@ class SkillManager:
             raise ValueError(_("Skill description exceeds 1024 characters: {path}", path=skill_file))
         clean_inst = require_text(instructions, _("Instructions"), ValueError)
 
-        if skill_dir.exists():
-            if not skill_dir.is_dir():
-                raise ValueError(_("Skill path exists and is not a directory: {path}", path=skill_dir))
-            if not overwrite:
-                raise FileExistsError(_("Skill already exists: {skill_id}", skill_id=clean_name))
+        if skill_dir.is_symlink():
+            raise ValueError(_(_SYMLINK_SKILL_ERR_MSG, path=skill_dir))
+        if skill_dir.exists() and not skill_dir.is_dir():
+            raise ValueError(_("Skill path exists and is not a directory: {path}", path=skill_dir))
+        if skill_dir.is_dir() and not overwrite:
+            raise FileExistsError(_("Skill already exists: {skill_id}", skill_id=clean_name))
 
         frontmatter = yaml.safe_dump(
             {"name": clean_name, "description": clean_desc},
@@ -228,6 +249,8 @@ class SkillManager:
     def delete(self, item_id: str) -> None:
         """Delete a skill directory entirely. Raise FileNotFoundError if missing."""
         user_dir = self._path(item_id)
+        if user_dir.is_symlink():
+            raise ValueError(_(_SYMLINK_SKILL_ERR_MSG, path=user_dir))
         if user_dir.is_dir():
             shutil.rmtree(user_dir)
             return

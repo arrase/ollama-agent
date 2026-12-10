@@ -16,7 +16,6 @@ from ollama_agent.interfaces.clipboard import (
     copy_to_system_clipboard,
     copy_to_system_clipboard_async,
     get_system_clipboard,
-    get_system_clipboard_async,
 )
 from ollama_agent.interfaces.tui.app import OllamaAgentApp
 from ollama_agent.interfaces.tui.widgets import UserMessage
@@ -34,6 +33,7 @@ def _proc(returncode: int = 0, stdout: str = "", stderr: str = "") -> MagicMock:
 def _mock_win32_clipboard(
     *,
     open_result: int | Sequence[int] = 1,
+    empty_result: int = 1,
     global_alloc: int = 12345,
     global_lock: int = 67890,
     set_data: int = 12345,
@@ -45,6 +45,7 @@ def _mock_win32_clipboard(
         mock_u32.OpenClipboard.return_value = open_result
     else:
         mock_u32.OpenClipboard.side_effect = list(open_result)
+    mock_u32.EmptyClipboard.return_value = empty_result
     mock_u32.SetClipboardData.return_value = set_data
     mock_u32.GetClipboardData.return_value = get_data
     mock_k32.GlobalAlloc.return_value = global_alloc
@@ -222,6 +223,7 @@ class TestClipboard(unittest.TestCase):
             mock_memmove.assert_not_called()
 
         mock_k32.GlobalFree.assert_called_once_with(12345)
+        mock_u32.EmptyClipboard.assert_not_called()
         mock_u32.CloseClipboard.assert_called_once()
 
     def test_copy_win32_open_clipboard_failure_raises(self) -> None:
@@ -243,7 +245,37 @@ class TestClipboard(unittest.TestCase):
         ):
             copy_to_system_clipboard("hello windows")
         mock_k32.GlobalUnlock.assert_called_once_with(12345)
+        mock_k32.GlobalFree.assert_called_once_with(12345)
+        mock_u32.EmptyClipboard.assert_not_called()
         mock_u32.CloseClipboard.assert_called_once()
+
+    def test_copy_win32_empty_clipboard_failure_frees_memory_and_raises(self) -> None:
+        with (
+            _mock_win32_clipboard(empty_result=0) as (mock_u32, mock_k32, _mock_win_dll, _mock_sleep),
+            patch("ctypes.memmove"),
+            pytest.raises(ClipboardError, match="EmptyClipboard"),
+        ):
+            copy_to_system_clipboard("hello windows")
+        mock_u32.SetClipboardData.assert_not_called()
+        mock_k32.GlobalFree.assert_called_once_with(12345)
+        mock_u32.CloseClipboard.assert_called_once()
+
+    def test_copy_lone_surrogates_replaced_on_command_and_win32(self) -> None:
+        surrogate_text = "bad\ud800text"
+        with (
+            patch("sys.platform", "darwin"),
+            patch("subprocess.run", return_value=_proc()) as mock_run,
+        ):
+            copy_to_system_clipboard(surrogate_text)
+        assert mock_run.call_args.kwargs["input"] == b"bad?text"
+
+        expected_utf16 = "bad?text".encode("utf-16-le") + b"\x00\x00"
+        with (
+            _mock_win32_clipboard() as (_mock_u32, _mock_k32, _mock_win_dll, _mock_sleep),
+            patch("ctypes.memmove") as mock_memmove,
+        ):
+            copy_to_system_clipboard(surrogate_text)
+        mock_memmove.assert_called_once_with(67890, expected_utf16, len(expected_utf16))
 
     def test_copy_win32_set_data_failure_raises(self) -> None:
         with (
@@ -252,6 +284,7 @@ class TestClipboard(unittest.TestCase):
             pytest.raises(ClipboardError),
         ):
             copy_to_system_clipboard("hello windows")
+        mock_u32.EmptyClipboard.assert_called_once()
         mock_k32.GlobalFree.assert_called_once_with(12345)
         mock_u32.CloseClipboard.assert_called_once()
 
@@ -377,17 +410,6 @@ class TestAsyncClipboard(unittest.IsolatedAsyncioTestCase):
             pytest.raises(ClipboardError, match="boom"),
         ):
             await copy_to_system_clipboard_async("async copy")
-
-    async def test_get_system_clipboard_async_delegates_and_propagates_error(self) -> None:
-        with patch("ollama_agent.interfaces.clipboard.get_system_clipboard", return_value="async paste") as mock_get:
-            assert await get_system_clipboard_async() == "async paste"
-        mock_get.assert_called_once_with()
-
-        with (
-            patch("ollama_agent.interfaces.clipboard.get_system_clipboard", side_effect=ClipboardError("empty")),
-            pytest.raises(ClipboardError, match="empty"),
-        ):
-            await get_system_clipboard_async()
 
 
 class TestAppClipboardIntegration(unittest.IsolatedAsyncioTestCase):

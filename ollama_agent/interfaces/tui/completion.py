@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
 import threading
 import time
@@ -19,28 +18,20 @@ from ...core import shorten
 from ...core.models import OllamaChatModel, format_thinking_value, get_model_thinking_config
 from ...i18n import _
 from ...rag import RAGError
+from ...settings.config import SAMPLING_PARAM_BOUNDS
 from ...skills import SkillError
 from ...tasks import TaskError
 from ..commands.models import format_model_size
 from ..commands.registry import (
-    CMD_AGENTS,
-    CMD_CLEAR,
     CMD_CONTEXT,
     CMD_EFFORT,
-    CMD_EXIT,
-    CMD_MCP,
     CMD_MODEL,
-    CMD_NEW,
     CMD_PARAMS,
     CMD_QUEUE,
-    CMD_QUIT,
     CMD_RAG,
     CMD_SESSION,
     CMD_SKILL,
-    CMD_STEALTH,
     CMD_TASK,
-    CMD_YOLO,
-    NO_ARG_COMMANDS,
     get_root_commands,
     get_subcommands,
 )
@@ -50,24 +41,6 @@ from .theme import ACCENT_SKY, FG_PRIMARY, FG_SECONDARY
 
 __all__ = [
     "AT_MENTION_RE",
-    "CMD_AGENTS",
-    "CMD_CLEAR",
-    "CMD_CONTEXT",
-    "CMD_EFFORT",
-    "CMD_EXIT",
-    "CMD_MCP",
-    "CMD_MODEL",
-    "CMD_NEW",
-    "CMD_PARAMS",
-    "CMD_QUEUE",
-    "CMD_QUIT",
-    "CMD_RAG",
-    "CMD_SESSION",
-    "CMD_SKILL",
-    "CMD_STEALTH",
-    "CMD_TASK",
-    "CMD_YOLO",
-    "NO_ARG_COMMANDS",
     "file_completions",
     "is_exact_completion_match",
     "slash_completions",
@@ -76,7 +49,7 @@ __all__ = [
 _log = logging.getLogger(__name__)
 
 # @-mention regex: matches @"quoted", @'quoted', or @bare at word boundaries.
-AT_MENTION_RE = re.compile(r"""(?:^|[\s\(\[\{<])@(?:"([^"]*)|'([^']*)|([^\s"'\(\[\{<>,;]*))$""")
+AT_MENTION_RE = re.compile(r"""(?:^|[\s\(\[\{<])@(?:"([^"]*)|'([^']*)|([^\s"'\(\)\[\]\{\}<>,;]*))$""")
 _EXCLUDED_COMPLETION_DIRS: frozenset[str] = frozenset(
     {
         ".git",
@@ -94,6 +67,7 @@ _EXCLUDED_COMPLETION_DIRS: frozenset[str] = frozenset(
 _MODEL_CACHE_TTL = 10.0
 _SUBCOMMAND_PARTS_COUNT = 2
 _ARGUMENT_PARTS_COUNT = 3
+_model_cache_lock = threading.Lock()
 _model_cache: dict[str, tuple[float, list[ollama.ListResponse.Model]]] = {}
 _model_refresh_inflight: set[str] = set()
 
@@ -101,6 +75,8 @@ _model_refresh_inflight: set[str] = set()
 def is_exact_completion_match(text: str, option_id: str) -> bool:
     """Return True when *text* already ends with an exact completion match for *option_id*."""
     if text.strip() == option_id:
+        return True
+    if option_id.startswith("/") and " ".join(text.split()).lower() == option_id.lower():
         return True
     match = AT_MENTION_RE.search(text)
     return bool(match and match.group(3) == option_id and not option_id.endswith("/"))
@@ -117,26 +93,31 @@ def _format_completion(label: str, meta: str = "", *, width: int = 12, color: st
 def _list_models_sync(base_url: str) -> list[ollama.ListResponse.Model]:
     """Fetch the list of available Ollama models synchronously."""
     client = ollama.Client(host=base_url, timeout=2.0)
-    response = client.list()
-    return list(response.models)
+    try:
+        return list(client.list().models)
+    finally:
+        client.close()  # type: ignore[no-untyped-call]
 
 
 def _refresh_models_in_background(base_url: str, *, on_complete: Callable[[], None] | None = None) -> None:
-    if base_url in _model_refresh_inflight:
-        return
-    _model_refresh_inflight.add(base_url)
+    with _model_cache_lock:
+        if base_url in _model_refresh_inflight:
+            return
+        _model_refresh_inflight.add(base_url)
     fetch = _list_models_sync
 
     def _worker() -> None:
+        models: list[ollama.ListResponse.Model] | None = None
         try:
             models = fetch(base_url)
         except Exception as exc:  # noqa: BLE001
             _log.debug("Background model list refresh failed for %s: %s", base_url, exc)
-            return
         finally:
-            _model_refresh_inflight.discard(base_url)
-        _model_cache[base_url] = (time.monotonic(), models)
-        if on_complete is not None:
+            with _model_cache_lock:
+                if models is not None:
+                    _model_cache[base_url] = (time.monotonic(), models)
+                _model_refresh_inflight.discard(base_url)
+        if models is not None and on_complete is not None:
             on_complete()
 
     threading.Thread(target=_worker, daemon=True).start()
@@ -148,8 +129,10 @@ def _get_cached_models(
     on_complete: Callable[[], None] | None = None,
 ) -> list[ollama.ListResponse.Model]:
     now = time.monotonic()
-    if base_url in _model_cache:
-        ts, models = _model_cache[base_url]
+    with _model_cache_lock:
+        entry = _model_cache.get(base_url)
+    if entry is not None:
+        ts, models = entry
         if now - ts >= _MODEL_CACHE_TTL:
             _refresh_models_in_background(base_url, on_complete=on_complete)
         return models
@@ -172,11 +155,14 @@ def _complete_effort(prefix: str, token: str, runtime_model: OllamaChatModel | N
     results: list[tuple[str, Text]] = []
     if "default".startswith(token_lower):
         results.append((f"{prefix} default", _format_completion("default", _("(model default)"), color=ACCENT_SKY)))
-    if not (thinking_cfg and "values" in thinking_cfg):
+    if not thinking_cfg:
+        return results
+    raw_values = thinking_cfg.get("values")
+    if not isinstance(raw_values, (list, tuple)):
         return results
 
     default = thinking_cfg.get("default")
-    for val in thinking_cfg["values"]:
+    for val in raw_values:
         v_str = format_thinking_value(val)
         if v_str.lower().startswith(token_lower):
             def_label = _("(default)") if val == default else ""
@@ -222,6 +208,15 @@ def _complete_context_args(root_cmd: str, sub_cmd: str, arg_token: str) -> list[
         (f"{root_cmd} {sub_cmd} {p}", _format_completion(p, tok_label, width=10))
         for p in presets
         if p.startswith(arg_token)
+    ]
+
+
+def _complete_params_args(root_cmd: str, sub_cmd: str, arg_token: str) -> list[tuple[str, Text]]:
+    token_lower = arg_token.lower()
+    return [
+        (f"{root_cmd} {sub_cmd} {name}", _format_completion(name, f"{low}..{high}", width=20))
+        for name, (low, high) in SAMPLING_PARAM_BOUNDS.items()
+        if name.startswith(token_lower)
     ]
 
 
@@ -312,6 +307,7 @@ def _complete_arguments(
 
     static_handlers: dict[str, tuple[tuple[str, ...], Callable[[str, str, str], list[tuple[str, Text]]]]] = {
         CMD_CONTEXT: (("set",), _complete_context_args),
+        CMD_PARAMS: (("set",), _complete_params_args),
         CMD_SESSION: (("resume", "switch", "delete"), _complete_session_args),
     }
     if (static := static_handlers.get(root_cmd)) is not None and sub_cmd in static[0]:
@@ -356,9 +352,7 @@ def slash_completions(
                 CMD_EFFORT, tokens[1], repl.runtime.model
             )
         if root_cmd == CMD_MODEL:
-            base_url = repl.runtime.settings.model.base_url
-            if base_url not in _model_cache or time.monotonic() - _model_cache[base_url][0] >= _MODEL_CACHE_TTL:
-                _refresh_models_in_background(base_url, on_complete=on_models_loaded)
+            _get_cached_models(repl.runtime.settings.model.base_url, on_complete=on_models_loaded)
         return _complete_subcommands(root_cmd, tokens[1])
 
     # Level 2: Arguments / Dynamic entities (e.g., "/task run ")
@@ -382,89 +376,74 @@ def _format_file_meta(path: Path) -> str:
         return _("file")
 
 
-def _should_skip_dir(dirname: str, *, show_hidden: bool) -> bool:
-    return dirname in _EXCLUDED_COMPLETION_DIRS or (not show_hidden and dirname.startswith("."))
-
-
-def _matches_prefix(name: str, rel_lower: str, prefix_lower: str) -> bool:
-    return name.lower().startswith(prefix_lower) or rel_lower.startswith(prefix_lower)
-
-
-def _match_subdirs(
-    root_path: Path,
-    dirs: list[str],
+def _match_dir_entry(
+    entry: Path,
     cwd: Path,
     prefix_lower: str,
     *,
     show_hidden: bool,
-) -> tuple[list[str], list[tuple[str, str]]]:
-    next_dirs: list[str] = []
-    matched: list[tuple[str, str]] = []
-    dir_label = _("dir")
-    for dirname in sorted(dirs):
-        if _should_skip_dir(dirname, show_hidden=show_hidden):
-            continue
-        rel = (root_path / dirname).relative_to(cwd).as_posix() + "/"
-        rel_lower = rel.lower()
-        matches_dir = _matches_prefix(dirname, rel_lower, prefix_lower)
-        if not matches_dir and not prefix_lower.startswith(rel_lower):
-            continue
-        next_dirs.append(dirname)
-        if matches_dir and rel_lower != prefix_lower:
-            matched.append((rel, dir_label))
-    return next_dirs, matched
+) -> tuple[bool, str] | None:
+    name = entry.name
+    if not show_hidden and name.startswith("."):
+        return None
+    if not name.lower().startswith(prefix_lower):
+        return None
+    try:
+        resolved = entry.resolve()
+        is_dir = entry.is_dir()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(cwd) or (is_dir and name in _EXCLUDED_COMPLETION_DIRS):
+        return None
+    return is_dir, entry.relative_to(cwd).as_posix()
 
 
-def _iter_matching_files(
-    root_path: Path,
-    files: list[str],
-    cwd: Path,
-    prefix_lower: str,
-    *,
-    show_hidden: bool,
-) -> Iterator[tuple[str, str]]:
-    for filename in sorted(files):
-        if not show_hidden and filename.startswith("."):
-            continue
-        file_path = root_path / filename
-        rel = file_path.relative_to(cwd).as_posix()
-        if _matches_prefix(filename, rel.lower(), prefix_lower):
-            yield rel, _format_file_meta(file_path)
-
-
-def _iter_file_matches(
+def _iter_dir_completions(
     search_dir: Path,
     cwd: Path,
     prefix_lower: str,
     *,
     show_hidden: bool,
 ) -> Iterator[tuple[str, str]]:
-    for root, dirs, files in os.walk(search_dir):
-        root_path = Path(root)
-        next_dirs, matched_dirs = _match_subdirs(root_path, dirs, cwd, prefix_lower, show_hidden=show_hidden)
-        dirs[:] = next_dirs
-        yield from matched_dirs
-        yield from _iter_matching_files(root_path, files, cwd, prefix_lower, show_hidden=show_hidden)
+    try:
+        entries = list(search_dir.iterdir())
+    except OSError:
+        return
+
+    dirs: list[tuple[str, str]] = []
+    files: list[tuple[str, str]] = []
+    dir_label = _("dir")
+    for entry in entries:
+        matched = _match_dir_entry(entry, cwd, prefix_lower, show_hidden=show_hidden)
+        if matched is None:
+            continue
+        is_dir, rel = matched
+        if is_dir:
+            dirs.append((f"{rel}/", dir_label))
+        else:
+            files.append((rel, _format_file_meta(entry)))
+
+    yield from sorted(dirs)
+    yield from sorted(files)
 
 
 def file_completions(token: str, max_completions: int = 15) -> Iterator[tuple[str, Text]]:
     """Yield `@`-mention file and directory completions matching *token*."""
-    cwd = Path.cwd().resolve()
     normalized = token.replace("\\", "/")
+    if normalized.startswith("/"):
+        return
+
+    cwd = Path.cwd().resolve()
     dir_part, sep, prefix = normalized.rpartition("/")
-    search_dir = (cwd / dir_part).resolve() if sep else cwd
-
     try:
+        search_dir = (cwd / dir_part).resolve() if sep else cwd
         rel_dir = search_dir.relative_to(cwd)
-    except ValueError:
+    except (OSError, ValueError):
         return
 
-    if not search_dir.is_dir():
+    if not search_dir.is_dir() or any(part in _EXCLUDED_COMPLETION_DIRS for part in rel_dir.parts):
         return
 
-    show_hidden = prefix.startswith(".")
-    prefix_lower = ("" if rel_dir == Path() else f"{rel_dir.as_posix().lower()}/") + prefix.lower()
-    matches = _iter_file_matches(search_dir, cwd, prefix_lower, show_hidden=show_hidden)
-
+    matches = _iter_dir_completions(search_dir, cwd, prefix.lower(), show_hidden=prefix.startswith("."))
     for rel, meta in islice(matches, max_completions):
         yield rel, _format_completion(rel, meta, width=30, color=ACCENT_SKY)

@@ -155,14 +155,19 @@ class TestSessionCommands(unittest.IsolatedAsyncioTestCase):
         self._init_sample_db()
         console = Console(file=io.StringIO(), record=True)
 
-        assert resume_session(console, "session-1", db_path=self.db_path) == "session-12345678"
-        assert resume_session(console, "session-87654321", db_path=self.db_path) == "session-87654321"
+        resumed_prefix = resume_session(console, "session-1", db_path=self.db_path)
+        assert resumed_prefix == "session-12345678"
+        resumed_exact = resume_session(console, "session-87654321", db_path=self.db_path)
+        assert resumed_exact == "session-87654321"
 
-        assert resume_session(console, "session-", db_path=self.db_path) is None
+        resumed_ambiguous = resume_session(console, "session-", db_path=self.db_path)
+        assert resumed_ambiguous is None
         assert "Ambiguous session ID" in console.export_text()
 
-        assert resume_session(console, "missing-id", db_path=self.db_path) is None
-        assert resume_session(console, "", db_path=self.db_path) is None
+        resumed_missing = resume_session(console, "missing-id", db_path=self.db_path)
+        assert resumed_missing is None
+        resumed_empty = resume_session(console, "", db_path=self.db_path)
+        assert resumed_empty is None
 
     def test_delete_session_returns_resolved_thread_id_or_none(self) -> None:
         self._init_sample_db()
@@ -175,7 +180,8 @@ class TestSessionCommands(unittest.IsolatedAsyncioTestCase):
         assert len(sessions_after) == 1
         assert sessions_after[0]["thread_id"] == "session-87654321"
 
-        assert delete_session(console, "missing-id", db_path=self.db_path) is None
+        deleted_missing = delete_session(console, "missing-id", db_path=self.db_path)
+        assert deleted_missing is None
 
     async def test_export_session_offline_from_sqlite(self) -> None:
         self._init_sample_db()
@@ -353,7 +359,8 @@ class TestSessionCommands(unittest.IsolatedAsyncioTestCase):
     async def test_delete_and_export_session_ambiguous_prefix(self) -> None:
         self._init_sample_db()
         console_del = Console(file=io.StringIO(), record=True)
-        assert delete_session(console_del, "session-", db_path=self.db_path) is None
+        deleted_ambiguous = delete_session(console_del, "session-", db_path=self.db_path)
+        assert deleted_ambiguous is None
         assert "Ambiguous session ID" in console_del.export_text()
 
         console_exp = Console(file=io.StringIO(), record=True)
@@ -381,6 +388,50 @@ class TestSessionCommands(unittest.IsolatedAsyncioTestCase):
             result = await export_session(console, None, session_id, output_path=target)
         assert result is None
         assert "Failed to export" in console.export_text()
+
+    async def test_export_session_path_resolution_errors_reported_not_raised(self) -> None:
+        session_id = "abc12345"
+        fake_sessions = [{"thread_id": session_id, "steps": 1, "timestamp": ""}]
+        fake_messages = [HumanMessage(content="hi")]
+
+        console_home = Console(file=io.StringIO(), record=True)
+        with (
+            patch("ollama_agent.interfaces.commands.sessions.get_available_sessions", return_value=fake_sessions),
+            patch("ollama_agent.interfaces.commands.sessions.load_thread_messages", return_value=fake_messages),
+            patch.object(Path, "expanduser", side_effect=RuntimeError("Could not determine home directory.")),
+        ):
+            result = await export_session(console_home, None, session_id, output_path="~/out.md")
+        assert result is None
+        out_home = console_home.export_text()
+        assert "Failed to export session to ~/out.md" in out_home
+        assert "Could not determine home directory." in out_home
+
+        console_null = Console(file=io.StringIO(), record=True)
+        with (
+            patch("ollama_agent.interfaces.commands.sessions.get_available_sessions", return_value=fake_sessions),
+            patch("ollama_agent.interfaces.commands.sessions.load_thread_messages", return_value=fake_messages),
+        ):
+            result_null = await export_session(console_null, None, session_id, output_path="bad\x00out.md")
+        assert result_null is None
+        assert "Failed to export" in console_null.export_text()
+
+    async def test_export_session_uses_atomic_write(self) -> None:
+        self._init_sample_db()
+        self._insert_messages("session-12345678", [HumanMessage(content="atomic check")])
+        console = Console(file=io.StringIO(), record=True)
+        out_file = Path(self.tmpdir.name) / "atomic_export.md"
+
+        with patch(
+            "ollama_agent.interfaces.commands.sessions.atomic_write_text",
+            wraps=lambda p, text: p.write_text(text, encoding="utf-8"),
+        ) as mock_atomic:
+            exported = await export_session(
+                console, None, "session-1234", output_path=str(out_file), db_path=self.db_path
+            )
+        assert exported == out_file.resolve()
+        mock_atomic.assert_called_once()
+        assert mock_atomic.call_args.args[0] == out_file.resolve()
+        assert "atomic check" in mock_atomic.call_args.args[1]
 
 
 if __name__ == "__main__":

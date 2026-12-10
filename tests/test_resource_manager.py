@@ -61,6 +61,21 @@ class TestResourceManagerHelpers(unittest.TestCase):
         )
         assert match == ("test", "v1")
 
+    def test_resolve_unique_match_strips_prefix_whitespace(self) -> None:
+        match = resolve_unique_match(
+            [("test", "v1"), ("test-all", "v2")],
+            "  test  ",
+            label="Item",
+            error=ItemDomainError,
+        )
+        assert match == ("test", "v1")
+
+        with pytest.raises(ItemDomainError, match=r"Item not found: missing$"):
+            resolve_unique_match([], "  missing  ", label="Item", error=ItemDomainError)
+
+        with pytest.raises(ItemDomainError, match="Ambiguous prefix: id -> id1, id2"):
+            resolve_unique_match([("id1", "v1"), ("id2", "v2")], "  id  ", label="Item", error=ItemDomainError)
+
     def test_resolve_from_matches_success_and_errors(self) -> None:
         items = {"tool-a": "alpha", "tool-b": "beta"}
 

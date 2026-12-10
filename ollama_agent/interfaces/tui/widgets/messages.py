@@ -5,10 +5,9 @@ from __future__ import annotations
 import time
 from typing import Any, Literal, cast
 
-from rich.markup import escape
-from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Container
+from textual.content import Content
 from textual.timer import Timer
 from textual.widgets import Collapsible, Markdown, Static
 
@@ -31,7 +30,7 @@ _MS_PER_SECOND = 1000
 _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 _SPINNER_INTERVAL = 0.1
 
-OutcomeVariant = Literal["approved", "edited", "rejected", "allowed", "answered", "cancelled", "info"]
+OutcomeVariant = Literal["approved", "edited", "rejected", "allowed", "answered", "cancelled"]
 
 _OUTCOME_STYLES: dict[OutcomeVariant, tuple[str, str]] = {
     "approved": (ACCENT_EMERALD, "✓"),
@@ -40,7 +39,6 @@ _OUTCOME_STYLES: dict[OutcomeVariant, tuple[str, str]] = {
     "allowed": (ACCENT_SKY, "✓"),
     "answered": (ACCENT_SKY, "💬"),
     "cancelled": (ACCENT_CORAL, "✗"),
-    "info": (FG_SECONDARY, "•"),
 }
 _MERGEABLE_VARIANTS: frozenset[OutcomeVariant] = frozenset({"approved", "allowed", "edited"})
 
@@ -62,10 +60,10 @@ class UserMessage(Container):
 
     def compose(self) -> ComposeResult:
         yield Static(
-            f"[bold {ACCENT_SKY}]❯ {escape(_('you'))}[/bold {ACCENT_SKY}]",
+            Content.styled(f"❯ {_('you')}", f"bold {ACCENT_SKY}"),
             classes="msg-role user-role",
         )
-        yield Static(self.text, markup=False, classes="msg-content user-content")
+        yield Static(Content(self.text), classes="msg-content user-content")
 
 
 class ApprovalOutcomeMessage(Static):
@@ -75,7 +73,7 @@ class ApprovalOutcomeMessage(Static):
         self,
         summary: str = "",
         *,
-        variant: OutcomeVariant = "info",
+        variant: OutcomeVariant,
         tool_name: str | None = None,
         agent_name: str | None = None,
         arg_summary: str = "",
@@ -91,25 +89,37 @@ class ApprovalOutcomeMessage(Static):
         self.call_id = call_id
         self.mergeable = variant in _MERGEABLE_VARIANTS and tool_name is not None and bool(outcome_label)
 
-        prefix = f"[{ACCENT_STEALTH}]{escape(f'[{agent_name}]')}[/{ACCENT_STEALTH}] " if agent_name else ""
+        prefix: list[str | tuple[str, str]] = [(f"[{agent_name}]", ACCENT_STEALTH), " "] if agent_name else []
         if question:
-            markup = (
-                f"[{ACCENT_SKY}]💬[/{ACCENT_SKY}] {prefix}[{FG_PRIMARY}]{escape(question)}[/{FG_PRIMARY}]\n"
-                f"  [{FG_MUTED}]↳[/{FG_MUTED}] [bold {ACCENT_SKY}]{escape(summary)}[/bold {ACCENT_SKY}]"
+            content = Content.assemble(
+                ("💬", ACCENT_SKY),
+                " ",
+                *prefix,
+                (question, FG_PRIMARY),
+                "\n  ",
+                ("↳", FG_MUTED),
+                " ",
+                (summary, f"bold {ACCENT_SKY}"),
             )
         elif tool_name and outcome_label:
             color, icon = _OUTCOME_STYLES[variant]
-            arg_part = f"  [{FG_SECONDARY}]{escape(arg_summary)}[/{FG_SECONDARY}]" if arg_summary else ""
-            markup = (
-                f"[bold {color}]{icon}[/bold {color}] {prefix}"
-                f"[bold {FG_PRIMARY}]{escape(tool_name)}[/bold {FG_PRIMARY}]{arg_part}  "
-                f"[{FG_MUTED}]·[/{FG_MUTED}] [{color}]{escape(outcome_label)}[/{color}]"
+            arg_parts: list[str | tuple[str, str]] = ["  ", (arg_summary, FG_SECONDARY)] if arg_summary else []
+            content = Content.assemble(
+                (icon, f"bold {color}"),
+                " ",
+                *prefix,
+                (tool_name, f"bold {FG_PRIMARY}"),
+                *arg_parts,
+                "  ",
+                ("·", FG_MUTED),
+                " ",
+                (outcome_label, color),
             )
         else:
             color, icon = _OUTCOME_STYLES[variant]
-            markup = f"[bold {color}]{icon}[/bold {color}] {prefix}[{color}]{escape(summary)}[/{color}]"
+            content = Content.assemble((icon, f"bold {color}"), " ", *prefix, (summary, color))
 
-        super().__init__(markup, **kwargs)
+        super().__init__(content, **kwargs)
         self.add_class("activity-step")
 
 
@@ -138,22 +148,29 @@ class ToolCallMessage(Static):
         self._duration_ms: int | None = None
         self._frame = 0
         self._spinner_timer: Timer | None = None
-        super().__init__(self._format_markup(), **kwargs)
+        self._spinner_paused = False
+        super().__init__(self._format_content(), **kwargs)
         self.add_class("activity-step")
 
     def on_mount(self) -> None:
-        self.resume_spinner()
+        if not self._spinner_paused:
+            self.resume_spinner()
 
     def on_unmount(self) -> None:
         self.stop_spinner()
 
     def _tick_spinner(self) -> None:
         self._frame = (self._frame + 1) % len(_SPINNER_FRAMES)
-        self.update(self._format_markup())
+        self.update(self._format_content())
 
     def resume_spinner(self) -> None:
+        self._spinner_paused = False
         if self._status == "running" and self._spinner_timer is None and self.is_attached:
             self._spinner_timer = self.set_interval(_SPINNER_INTERVAL, self._tick_spinner)
+
+    def pause_spinner(self) -> None:
+        self._spinner_paused = True
+        self.stop_spinner()
 
     def stop_spinner(self) -> None:
         if self._spinner_timer is not None:
@@ -164,7 +181,7 @@ class ToolCallMessage(Static):
         self.stop_spinner()
         if self._status == "running":
             self._status = "stopped"
-            self.update(self._format_markup())
+            self.update(self._format_content())
 
     def complete(
         self,
@@ -177,34 +194,38 @@ class ToolCallMessage(Static):
         self._status = "error" if is_error else "ok"
         self._output_len = output_len
         self._duration_ms = duration_ms
-        self.update(self._format_markup())
+        self.update(self._format_content())
 
-    def _status_style(self) -> tuple[str, str]:
+    def _status_style(self) -> tuple[tuple[str, str], str]:
         if self._status == "running":
-            return f"[{ACCENT_AMBER}]{_SPINNER_FRAMES[self._frame]}[/{ACCENT_AMBER}]", FG_PRIMARY
+            return (_SPINNER_FRAMES[self._frame], ACCENT_AMBER), FG_PRIMARY
         if self._status == "ok":
-            return f"[{ACCENT_EMERALD}]✓[/{ACCENT_EMERALD}]", FG_PRIMARY
+            return ("✓", ACCENT_EMERALD), FG_PRIMARY
         if self._status == "stopped":
-            return f"[{FG_MUTED}]•[/{FG_MUTED}]", FG_SECONDARY
-        return f"[{ACCENT_CORAL}]✗[/{ACCENT_CORAL}]", ACCENT_CORAL
+            return ("•", FG_MUTED), FG_SECONDARY
+        return ("✗", ACCENT_CORAL), ACCENT_CORAL
 
-    def _format_markup(self) -> str:
+    def _format_content(self) -> Content:
         icon, name_color = self._status_style()
-        prefix = f"[{ACCENT_STEALTH}]{escape(f'[{self.agent_name}]')}[/{ACCENT_STEALTH}] " if self.agent_name else ""
-        summary_part = f"  [{FG_SECONDARY}]{escape(self.summary)}[/{FG_SECONDARY}]" if self.summary else ""
-        meta: list[str] = []
+        parts: list[str | Content | tuple[str, str]] = [icon, " "]
+        if self.agent_name:
+            parts.extend([(f"[{self.agent_name}]", ACCENT_STEALTH), " "])
+        parts.append((self.tool_name, f"bold {name_color}"))
+        if self.summary:
+            parts.extend(["  ", (self.summary, FG_SECONDARY)])
+
+        meta: list[Content] = []
         if self.approval_tag:
             tag_color = _OUTCOME_STYLES[self.approval_variant][0]
-            meta.append(f"[{tag_color}]{escape(self.approval_tag)}[/{tag_color}]")
+            meta.append(Content.styled(self.approval_tag, tag_color))
         if self._output_len is not None:
-            meta.append(f"[{FG_MUTED}]{escape(_('{output_len} chars', output_len=self._output_len))}[/{FG_MUTED}]")
+            meta.append(Content.styled(_("{output_len} chars", output_len=self._output_len), FG_MUTED))
         if dur := _format_duration(self._duration_ms):
-            meta.append(f"[{FG_MUTED}]{dur}[/{FG_MUTED}]")
-        sep = f" [{FG_MUTED}]·[/{FG_MUTED}] "
-        meta_part = f"  [{FG_MUTED}]·[/{FG_MUTED}] {sep.join(meta)}" if meta else ""
-        return (
-            f"{icon} {prefix}[bold {name_color}]{escape(self.tool_name)}[/bold {name_color}]{summary_part}{meta_part}"
-        )
+            meta.append(Content.styled(dur, FG_MUTED))
+        if meta:
+            sep = Content.assemble(" ", ("·", FG_MUTED), " ")
+            parts.extend(["  ", ("·", FG_MUTED), " ", sep.join(meta)])
+        return Content.assemble(*parts)
 
 
 class AgentResponse(Container):
@@ -224,14 +245,13 @@ class AgentResponse(Container):
         self.initial_text = initial_text
         self._collapse_thinking = collapse_thinking
         self._header = Static(
-            f"[bold {ACCENT_EMERALD}]◆ {escape(_('agent'))}[/bold {ACCENT_EMERALD}]",
+            Content.styled(f"◆ {_('agent')}", f"bold {ACCENT_EMERALD}"),
             classes="msg-role agent-role",
         )
         self.current_thinking: Collapsible | None = None
         self.current_thinking_text: Static | None = None
         self._thinking_chunks: list[str] = []
         self._thinking_started: float | None = None
-        self._thinking_dirty = False
         self._thinking_update_timer: Timer | None = None
         self._last_thinking_update = 0.0
         self._thinking_blocks: dict[Collapsible, tuple[Static, list[str]]] = {}
@@ -264,9 +284,6 @@ class AgentResponse(Container):
         if self.thinking_timer is not None:
             self.thinking_timer.stop()
             self.thinking_timer = None
-        if self._thinking_update_timer is not None:
-            self._thinking_update_timer.stop()
-            self._thinking_update_timer = None
         self.flush_thinking()
         if self.current_thinking is not None:
             self.current_thinking.remove_class("thinking-active")
@@ -286,14 +303,13 @@ class AgentResponse(Container):
         if (
             self.current_thinking is None
             or self.current_thinking_text is None
-            or not self._thinking_dirty
+            or self.current_thinking not in self._thinking_dirty_blocks
             or self.current_thinking.collapsed
         ):
             return
-        self._thinking_dirty = False
         self._thinking_dirty_blocks.discard(self.current_thinking)
         self._last_thinking_update = time.monotonic()
-        self.current_thinking_text.update(Text("".join(self._thinking_chunks), style=f"dim italic {FG_SECONDARY}"))
+        self.current_thinking_text.update(Content.styled("".join(self._thinking_chunks), f"dim italic {FG_SECONDARY}"))
 
     def on_collapsible_expanded(self, event: Collapsible.Expanded) -> None:
         """Render thinking content lazily when the user expands a collapsed block."""
@@ -301,10 +317,8 @@ class AgentResponse(Container):
         if entry is None or event.collapsible not in self._thinking_dirty_blocks:
             return
         self._thinking_dirty_blocks.discard(event.collapsible)
-        if event.collapsible is self.current_thinking:
-            self._thinking_dirty = False
         text_widget, chunks = entry
-        text_widget.update(Text("".join(chunks), style=f"dim italic {FG_SECONDARY}"))
+        text_widget.update(Content.styled("".join(chunks), f"dim italic {FG_SECONDARY}"))
 
     def _should_collapse_thinking(self) -> bool:
         if self._collapse_thinking is not None:
@@ -329,7 +343,6 @@ class AgentResponse(Container):
             self.current_thinking = collapsible
             self.current_thinking_text = thinking_text
             self._thinking_chunks = chunks
-            self._thinking_dirty = False
             self._last_thinking_update = 0.0
             self._thinking_blocks[collapsible] = (thinking_text, chunks)
             self.mount(collapsible)
@@ -338,7 +351,6 @@ class AgentResponse(Container):
             self.thinking_timer = self.set_interval(0.5, self._animate_thinking)
 
         self._thinking_chunks.append(delta)
-        self._thinking_dirty = True
         self._thinking_dirty_blocks.add(self.current_thinking)
         if self.current_thinking.collapsed:
             return
@@ -372,7 +384,7 @@ class AgentResponse(Container):
 
     def _flush_deferred_markdown(self, widget: Markdown) -> None:
         content = self._deferred_markdown.pop(widget, None)
-        if content is not None and self.is_mounted and widget.is_mounted:
+        if content is not None and self.is_attached and self.is_mounted and widget.is_attached and widget.is_mounted:
             widget.update(content)
 
     def flush_text(self) -> None:
@@ -385,6 +397,9 @@ class AgentResponse(Container):
         content = "".join(self._text_chunks)
         self._text_dirty = False
         self._last_text_update = time.monotonic()
+        if not (self.is_attached and widget.is_attached):
+            self._deferred_markdown.pop(widget, None)
+            return
         if widget.is_mounted:
             self._deferred_markdown.pop(widget, None)
             widget.update(content)
@@ -405,6 +420,10 @@ class AgentResponse(Container):
         if self.thinking_timer is not None:
             self.thinking_timer.stop()
             self.thinking_timer = None
+        self._text_dirty = False
+        self.current_text_widget = None
+        self.current_thinking = None
+        self.current_thinking_text = None
         self._deferred_markdown.clear()
         self._thinking_blocks.clear()
         self._thinking_dirty_blocks.clear()
@@ -418,7 +437,7 @@ class AgentResponse(Container):
         self._stop_thinking_animation()
         if preserve_active:
             for tool in self._active_tools:
-                tool.stop_spinner()
+                tool.pause_spinner()
             return
         for tool in self._active_tools:
             tool.stop()
@@ -528,8 +547,7 @@ class AgentResponse(Container):
         self._reset_active_stream()
         self.mount(
             Static(
-                f"[bold {ACCENT_CORAL}]✕ {escape(_('Error:'))}[/bold {ACCENT_CORAL}] "
-                f"[{ACCENT_CORAL}]{escape(content)}[/{ACCENT_CORAL}]",
+                Content.assemble((f"✕ {_('Error:')}", f"bold {ACCENT_CORAL}"), " ", (content, ACCENT_CORAL)),
                 classes="system-message",
             )
         )
@@ -538,8 +556,7 @@ class AgentResponse(Container):
         self._reset_active_stream()
         self.mount(
             Static(
-                f"[bold {ACCENT_AMBER}]⚠ {escape(_('Warning:'))}[/bold {ACCENT_AMBER}] "
-                f"[{ACCENT_AMBER}]{escape(content)}[/{ACCENT_AMBER}]",
+                Content.assemble((f"⚠ {_('Warning:')}", f"bold {ACCENT_AMBER}"), " ", (content, ACCENT_AMBER)),
                 classes="system-message warning-message",
             )
         )
@@ -548,7 +565,7 @@ class AgentResponse(Container):
         self,
         summary: str = "",
         *,
-        variant: OutcomeVariant = "info",
+        variant: OutcomeVariant,
         tool_name: str | None = None,
         agent_name: str | None = None,
         arg_summary: str = "",

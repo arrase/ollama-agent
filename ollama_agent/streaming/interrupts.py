@@ -90,19 +90,15 @@ def parse_custom_reply(raw: str) -> Any:  # noqa: ANN401
     return stripped
 
 
-def _parse_description(
-    raw_description: object,
-    explicit_agent: object = None,
-) -> tuple[str | None, str]:
-    agent_name = str(explicit_agent).strip() if explicit_agent is not None else ""
+def _parse_description(raw_description: object) -> tuple[str | None, str]:
+    agent_name: str | None = None
     raw_desc = str(raw_description or "").strip()
     if (match := _AGENT_BADGE_RE.match(raw_desc)) and (badge_agent := match.group(1).strip()):
-        if not agent_name:
-            agent_name = badge_agent
+        agent_name = badge_agent
         raw_desc = (match.group(2) or "").strip()
     if raw_desc.startswith("Tool execution requires approval"):
         raw_desc = ""
-    return (agent_name or None), raw_desc
+    return agent_name, raw_desc
 
 
 def _parse_action_requests(value: Mapping[str, Any]) -> tuple[PendingAction, ...]:
@@ -122,7 +118,7 @@ def _parse_action_requests(value: Mapping[str, Any]) -> tuple[PendingAction, ...
             allowed = normalized_configs[i][1]
         else:
             allowed = config_map.get(name, ("approve", "reject"))
-        agent_name, description = _parse_description(req.get("description"), req.get("agent_name"))
+        agent_name, description = _parse_description(req.get("description"))
         actions.append(
             PendingAction(
                 name=name,
@@ -139,8 +135,7 @@ def parse_interrupts(interrupt_event: Mapping[str, Any]) -> list[InterruptGroup]
     """Unpack a streaming interrupt event into typed groups keyed by interrupt ID."""
     groups: list[InterruptGroup] = []
     for intr in interrupt_event["interrupts"]:
-        raw_id = getattr(intr, "id", "")
-        intr_id = "" if raw_id is None else str(raw_id)
+        intr_id = str(intr.id)
         value = intr.value
         if isinstance(value, Mapping) and "action_requests" in value:
             groups.append(InterruptGroup(interrupt_id=intr_id, actions=_parse_action_requests(value)))

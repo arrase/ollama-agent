@@ -67,9 +67,12 @@ class ConsoleStreamingRenderer(StreamingRenderer):
         elif not start and self._live_active:
             self._flush_markdown(force=True)
             self.live.stop()
+            if not self.console.is_terminal:
+                self.console.line()
             self._live_active = False
             self._text.clear()
             self._text_dirty = False
+            self.live = Live(console=self.console, refresh_per_second=10)
 
     def _end_reasoning(self) -> None:
         if self._reasoning:

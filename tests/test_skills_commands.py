@@ -91,6 +91,25 @@ class TestSkillsCommands(unittest.TestCase):
         assert "git-helper" in out
         assert "Run git status" in out
 
+    def test_show_skill_strips_frontmatter_without_mutating_content(self) -> None:
+        create_skill(
+            self.ctx,
+            "git-helper",
+            description="Assists with git",
+            instructions="Run git status\n\n---\n\nSecond section",
+        )
+        _, skill = self.ctx.resolve_skill("git-helper")
+        assert skill.content.startswith("---\n")
+        assert "description: Assists with git" in skill.content
+
+        self.console.export_text(clear=True)
+        show_skill(self.ctx, "git-helper")
+        out = self.console.export_text()
+        assert "Run git status" in out
+        assert "Second section" in out
+        assert "name: git-helper" not in out
+        assert "description: Assists with git" not in out
+
     def test_list_and_delete_skill(self) -> None:
         create_skill(
             self.ctx,

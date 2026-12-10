@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextvars
 import io
 import tempfile
 import unittest
@@ -9,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from rich.console import Console
 
-from ollama_agent.agent.builtin_tools import get_rag_manager
+from ollama_agent.agent.builtin_tools import get_rag_manager, set_rag_manager
 from ollama_agent.rag import open_rag_session
 from ollama_agent.rag.commands import (
     RAGContext,
@@ -71,29 +72,44 @@ class TestRAGCommands(unittest.IsolatedAsyncioTestCase):
         with pytest.raises(RAGError, match="cannot be empty"):
             ctx.resolve_database("   ")
 
-    def test_rag_command_handlers(self) -> None:
-        list_rag_databases(self.ctx)
+    async def test_rag_context_aresolve_database(self) -> None:
+        mock_mgr = MagicMock()
+        mock_mgr.list_database_names.return_value = ["docs", "code"]
+        ctx = RAGContext(rag_manager=mock_mgr, console=self.console)
+
+        assert await ctx.aresolve_database("co") == "code"
+        with pytest.raises(RAGError):
+            await ctx.aresolve_database("missing")
+
+    async def test_rag_command_handlers(self) -> None:
+        await list_rag_databases(self.ctx)
         assert "No RAG databases found" in self.console.export_text()
 
         show_rag_status(self.ctx)
         assert "No RAG database is currently loaded" in self.console.export_text()
 
-        with patch("ollama_agent.rag.manager.QdrantClient"):
-            create_rag_database(self.ctx, "manual_db")
-            load_rag_database(self.ctx, "manual_db")
+        with patch("ollama_agent.rag.manager.QdrantClient") as mock_qdrant_cls:
+            mock_qdrant_cls.return_value.get_collection.return_value = MagicMock(points_count=4)
+            await create_rag_database(self.ctx, "manual_db")
+            await load_rag_database(self.ctx, "manual_db")
             assert self.manager.current_database == "manual_db"
+
+            await list_rag_databases(self.ctx)
+            list_out = self.console.export_text()
+            assert "manual_db" in list_out
+            assert "4" in list_out
 
             show_rag_status(self.ctx)
             assert "Active RAG database" in self.console.export_text()
 
-            unload_rag_database(self.ctx)
+            await unload_rag_database(self.ctx)
             assert self.manager.current_database is None
 
-            delete_rag_database(self.ctx, "manual_db")
+            await delete_rag_database(self.ctx, "manual_db")
             assert not (self.rag_dir / "manual_db").exists()
 
-    def test_unload_when_not_loaded(self) -> None:
-        unload_rag_database(self.ctx)
+    async def test_unload_when_not_loaded(self) -> None:
+        await unload_rag_database(self.ctx)
         assert "No RAG database is currently loaded" in self.console.export_text()
 
     async def test_add_rag_file_escapes_rich_markup(self) -> None:
@@ -108,30 +124,34 @@ class TestRAGCommands(unittest.IsolatedAsyncioTestCase):
         console = Console(file=io.StringIO(), record=True)
         ctx = RAGContext(rag_manager=mock_mgr, console=console)
 
-        # 1. All succeeded -> green checkmark
+        # 1. All succeeded -> green checkmark, returns True
         mock_mgr.add_directory = AsyncMock(return_value={"added": 3, "skipped": 0, "failed": 0, "truncated": False})
-        await add_rag_directory(ctx, "dir")
+        added = await add_rag_directory(ctx, "dir")
+        assert added is True
         assert "✓" in console.export_text()
 
-        # 2. Partial failures -> yellow warning
+        # 2. Partial failures -> yellow warning, returns True
         console = Console(file=io.StringIO(), record=True)
         ctx = RAGContext(rag_manager=mock_mgr, console=console)
         mock_mgr.add_directory = AsyncMock(return_value={"added": 2, "skipped": 0, "failed": 1, "truncated": False})
-        await add_rag_directory(ctx, "dir")
+        added = await add_rag_directory(ctx, "dir")
+        assert added is True
         assert "⚠" in console.export_text()
 
-        # 3. Total failure -> red cross
+        # 3. Total failure -> red cross, returns False
         console = Console(file=io.StringIO(), record=True)
         ctx = RAGContext(rag_manager=mock_mgr, console=console)
         mock_mgr.add_directory = AsyncMock(return_value={"added": 0, "skipped": 0, "failed": 2, "truncated": False})
-        await add_rag_directory(ctx, "dir")
+        added = await add_rag_directory(ctx, "dir")
+        assert added is False
         assert "✕" in console.export_text()
 
-        # 4. Truncated at cap with zero failures -> yellow warning + limit notice
+        # 4. Truncated at cap with zero failures -> yellow warning + limit notice, returns True
         console = Console(file=io.StringIO(), record=True)
         ctx = RAGContext(rag_manager=mock_mgr, console=console)
         mock_mgr.add_directory = AsyncMock(return_value={"added": 2000, "skipped": 50, "failed": 0, "truncated": True})
-        await add_rag_directory(ctx, "dir")
+        added = await add_rag_directory(ctx, "dir")
+        assert added is True
         out = console.export_text()
         assert "⚠" in out
         assert "✓" not in out
@@ -171,6 +191,40 @@ class TestRAGCommands(unittest.IsolatedAsyncioTestCase):
         with pytest.raises(RAGError):
             await _open_missing()
         assert get_rag_manager() is None
+
+    async def test_open_rag_session_restores_previous_manager_and_shares_across_contexts(self) -> None:
+        app_settings = Settings(rag=self.settings)
+        self.manager.create_database("outer_db")
+        self.manager.create_database("inner_db")
+
+        # Process-wide state must be visible across copied ContextVars contexts (e.g. Textual workers).
+        set_rag_manager(self.manager)
+        try:
+            ctx_copy = contextvars.copy_context()
+            assert ctx_copy.run(get_rag_manager) is self.manager
+
+            async with open_rag_session(app_settings, "outer_db", console=self.console) as outer_mgr:
+                assert get_rag_manager() is outer_mgr
+                assert ctx_copy.run(get_rag_manager) is outer_mgr
+
+                async with open_rag_session(app_settings, "inner_db", console=self.console) as inner_mgr:
+                    assert get_rag_manager() is inner_mgr
+
+                assert get_rag_manager() is outer_mgr
+                assert inner_mgr.current_database is None
+
+                # Failed nested session must not clobber the outer manager.
+                async def _open_missing() -> None:
+                    async with open_rag_session(app_settings, "missing_db", console=self.console):
+                        pass
+
+                with pytest.raises(RAGError):
+                    await _open_missing()
+                assert get_rag_manager() is outer_mgr
+
+            assert get_rag_manager() is self.manager
+        finally:
+            set_rag_manager(None)
 
 
 if __name__ == "__main__":

@@ -11,9 +11,9 @@ from collections.abc import Sequence
 from typing import Any, Literal, Protocol, cast
 
 from rich.console import Console
-from rich.markup import escape
 from rich.text import Text
 from textual.containers import ScrollableContainer
+from textual.content import Content
 
 from ...agent.episodic_memory import HistoryError
 from ...core.common import extract_text, is_pinned_skill_message
@@ -42,7 +42,6 @@ from ..commands.registry import (
     CMD_STEALTH,
     CMD_TASK,
     CMD_YOLO,
-    IMMEDIATE_COMMANDS,
     is_immediate_command,
 )
 from ..commands.sessions import export_session, resume_session
@@ -50,7 +49,7 @@ from .protocols import TUIAppProtocol
 from .theme import ACCENT_CORAL, ACCENT_SKY
 from .widgets.messages import AgentResponse, UserMessage
 
-__all__ = ["IMMEDIATE_COMMANDS", "_is_immediate_command", "is_immediate_command", "run_slash_command"]
+__all__ = ["run_slash_command"]
 
 
 class CommandAppProtocol(TUIAppProtocol, Protocol):
@@ -82,20 +81,18 @@ _log = logging.getLogger(__name__)
 _CHAT_SCROLL_ID = "#chat-scroll"
 _MIN_SESSION_RESUME_ARGS = 2
 _MIN_SCROLL_WIDTH = 10
-_MIN_QUOTED_LEN = 2
-
-_is_immediate_command = is_immediate_command
 
 
 def _split_command_line(cmd_line: str) -> list[str]:
-    is_posix = os.name != "nt"
+    lex = shlex.shlex(cmd_line, posix=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    if os.name == "nt":
+        lex.escape = ""
     try:
-        parts = shlex.split(cmd_line, posix=is_posix)
+        return list(lex)
     except ValueError:
         return cmd_line.split()
-    if is_posix:
-        return parts
-    return [p[1:-1] if len(p) >= _MIN_QUOTED_LEN and p[0] == p[-1] and p[0] in ("'", '"') else p for p in parts]
 
 
 def _make_command_console(app: CommandAppProtocol, scroll: ScrollableContainer) -> tuple[Console, io.StringIO]:
@@ -127,32 +124,51 @@ def _mount_history_messages(scroll: ScrollableContainer, messages: Sequence[Any]
             scroll.mount(AgentResponse(initial_text=content))
 
 
+async def _reset_to_new_session(app: CommandAppProtocol, scroll: ScrollableContainer) -> None:
+    if app.is_approval_pending:
+        app.dismiss_approval()
+    await app.run_post_stream_cleanup()
+    app.repl.start_new_session()
+    await scroll.remove_children()
+    app.sync_welcome(show=True)
+    app.refresh_header()
+
+
 async def _resume_slash_session(app: CommandAppProtocol, args: list[str], scroll: ScrollableContainer) -> None:
+    if app.repl.runtime.stealth_mode:
+        msg = _("Cannot resume saved sessions while stealth mode is active. Disable stealth mode first (/stealth off).")
+        app.show_system_notice(Content.styled(f"✕ {msg}", f"bold {ACCENT_CORAL}"))
+        return
     if len(args) < _MIN_SESSION_RESUME_ARGS:
-        usage_msg = escape(_("Usage: /session resume <session_id>"))
-        app.show_system_notice(f"[bold {ACCENT_CORAL}]✕ {usage_msg}[/bold {ACCENT_CORAL}]")
+        app.show_system_notice(Content.styled(f"✕ {_('Usage: /session resume <session_id>')}", f"bold {ACCENT_CORAL}"))
         return
     cmd_console, buf = _make_command_console(app, scroll)
     try:
         resolved = resume_session(cmd_console, args[1])
     except HistoryError as exc:
-        app.show_system_notice(f"[red]{escape(str(exc))}[/red]")
+        app.show_system_notice(Content.styled(str(exc), "red"))
         return
     if not resolved:
         app.show_system_notice(Text.from_ansi(buf.getvalue().strip()))
         return
 
-    app.repl.runtime.thread_id = resolved
-    app.repl.runtime.reset_session_approvals()
-    await scroll.remove_children()
     messages = await app.repl.runtime.get_thread_messages(resolved)
-    app.repl.runtime.last_context_tokens = await app.repl.runtime.count_effective_tokens(resolved)
-    _mount_history_messages(scroll, messages)
-    resumed_label = escape(f"{resolved[:8]} ({resolved})")
-    notice = _("Resumed session: {session_id}", session_id=resumed_label)
-    app.show_system_notice(f"[bold {ACCENT_SKY}]✓ {notice}[/bold {ACCENT_SKY}]")
-    app.refresh_header()
+    tokens = await app.repl.runtime.count_effective_tokens(resolved)
+    # Must clear approvals before get_pending_interrupts, which seeds _paused_tool_call_ids.
+    app.repl.runtime.reset_session_approvals()
     pending = await app.repl.runtime.get_pending_interrupts(resolved)
+
+    if app.is_approval_pending:
+        app.dismiss_approval()
+    await app.run_post_stream_cleanup()
+    app.repl.runtime.thread_id = resolved
+    app.repl.runtime.last_context_tokens = tokens
+    await scroll.remove_children()
+    _mount_history_messages(scroll, messages)
+    resumed_label = f"{resolved[:8]} ({resolved})"
+    notice = _("Resumed session: {session_id}", session_id=resumed_label)
+    app.show_system_notice(Content.styled(f"✓ {notice}", f"bold {ACCENT_SKY}"))
+    app.refresh_header()
     if pending:
         agent_msg = AgentResponse()
         await scroll.mount(agent_msg)
@@ -171,11 +187,11 @@ async def _export_slash_session(app: CommandAppProtocol, args: list[str], scroll
             output_path=args[1] if len(args) > 1 else None,
         )
     except HistoryError as exc:
-        app.show_system_notice(f"[red]{escape(str(exc))}[/red]")
+        app.show_system_notice(Content.styled(str(exc), "red"))
         return
     if out_file:
-        export_msg = _("Session exported to: {path}", path=escape(str(out_file)))
-        app.show_system_notice(f"[bold {ACCENT_SKY}]✓ {export_msg}[/bold {ACCENT_SKY}]")
+        export_msg = _("Session exported to: {path}", path=out_file)
+        app.show_system_notice(Content.styled(f"✓ {export_msg}", f"bold {ACCENT_SKY}"))
     else:
         app.show_system_notice(Text.from_ansi(buf.getvalue().strip()))
 
@@ -183,23 +199,21 @@ async def _export_slash_session(app: CommandAppProtocol, args: list[str], scroll
 async def _handle_slash_session(
     app: CommandAppProtocol, cmd: str, args: list[str], scroll: ScrollableContainer
 ) -> bool:
-    if cmd in (CMD_CLEAR, CMD_NEW) or (cmd == CMD_SESSION and args and args[0] == "new"):
-        app.repl.start_new_session()
-        await scroll.remove_children()
-        app.sync_welcome(show=True)
-        notice = _("New session started: {session_id}", session_id=escape(app.repl.runtime.thread_id[:8]))
-        app.show_system_notice(f"[bold {ACCENT_SKY}]✓ {notice}[/bold {ACCENT_SKY}]")
-        app.refresh_header()
+    sub = args[0].lower() if args else ""
+    if cmd in (CMD_CLEAR, CMD_NEW) or (cmd == CMD_SESSION and sub == "new"):
+        await _reset_to_new_session(app, scroll)
+        notice = _("New session started: {session_id}", session_id=app.repl.runtime.thread_id[:8])
+        app.show_system_notice(Content.styled(f"✓ {notice}", f"bold {ACCENT_SKY}"))
         return True
 
     if cmd != CMD_SESSION or not args:
         return False
 
-    if args[0] in ("resume", "switch"):
+    if sub in ("resume", "switch"):
         await _resume_slash_session(app, args, scroll)
         return True
 
-    if args[0] == "export":
+    if sub == "export":
         await _export_slash_session(app, args, scroll)
         return True
 
@@ -259,37 +273,41 @@ async def _handle_task_run(
     try:
         target_id, var_args, yolo_requested = _parse_task_run_args(sub_args)
     except TaskError as exc:
-        app.show_system_notice(f"[bold {ACCENT_CORAL}]✕ {escape(str(exc))}[/bold {ACCENT_CORAL}]")
+        app.show_system_notice(Content.styled(f"✕ {exc}", f"bold {ACCENT_CORAL}"))
         return
     if target_id is None:
-        usage = escape(_("Usage: /task run <id> [-y]"))
-        app.show_system_notice(f"[bold {ACCENT_CORAL}]✕ {usage}[/bold {ACCENT_CORAL}]")
+        app.show_system_notice(Content.styled(f"✕ {_('Usage: /task run <id> [-y]')}", f"bold {ACCENT_CORAL}"))
         return
     try:
         variables = parse_var_assignments(var_args)
         _tid, t, rendered_prompt = prepare_task_run(app.repl.task_ctx, target_id, variables)
     except TaskError as exc:
-        app.show_system_notice(f"[red]{escape(str(exc))}[/red]")
+        app.show_system_notice(Content.styled(str(exc), "red"))
         return
 
-    scroll, agent_msg = app.mount_turn_widgets(cmd_line, scroll)
-
     settings = app.repl.runtime.settings
-    prev_yolo = app.repl.runtime.yolo_mode
+    override_yolo = yolo_requested and not app.repl.runtime.yolo_mode
     restore_settings = apply_task_settings(settings, t)
+    reloaded = False
 
     async def _restore_task_settings() -> None:
         restore_settings()
-        app.repl.runtime.yolo_mode = prev_yolo
-        await app.repl.runtime.reload()
-        app.update_mode_ui()
+        if override_yolo:
+            app.repl.runtime.yolo_mode = False
+        try:
+            if reloaded:
+                await app.repl.runtime.reload()
+        finally:
+            app.update_mode_ui()
 
     app.set_post_stream_cleanup(_restore_task_settings)
     try:
-        if yolo_requested:
+        if override_yolo:
             app.repl.runtime.yolo_mode = True
         await app.repl.runtime.reload()
+        reloaded = True
         app.update_mode_ui()
+        scroll, agent_msg = app.mount_turn_widgets(cmd_line, scroll)
         await app.run_stream(rendered_prompt, scroll, agent_msg, manage_generation_slot=False)
     finally:
         if not app.is_approval_pending:
@@ -297,13 +315,13 @@ async def _handle_task_run(
 
 
 async def _handle_slash_task(
-    app: CommandAppProtocol, cmd_line: str, args: list[str], scroll: ScrollableContainer
+    app: CommandAppProtocol, cmd: str, cmd_line: str, args: list[str], scroll: ScrollableContainer
 ) -> bool:
-    cmd = cmd_line.split(maxsplit=1)[0].lower()
     if cmd != CMD_TASK or not args:
         return False
 
-    if args[0] == "create":
+    sub = args[0].lower()
+    if sub == "create":
         await _run_creator_prompt(
             app,
             cmd_line,
@@ -313,7 +331,7 @@ async def _handle_slash_task(
         )
         return True
 
-    if args[0] == "run":
+    if sub == "run":
         await _handle_task_run(app, cmd_line, args[1:], scroll)
         return True
 
@@ -321,10 +339,9 @@ async def _handle_slash_task(
 
 
 async def _handle_slash_skill(
-    app: CommandAppProtocol, cmd_line: str, args: list[str], scroll: ScrollableContainer
+    app: CommandAppProtocol, cmd: str, cmd_line: str, args: list[str], scroll: ScrollableContainer
 ) -> bool:
-    cmd = cmd_line.split(maxsplit=1)[0].lower()
-    if cmd != CMD_SKILL or not args or args[0] != "create":
+    if cmd != CMD_SKILL or not args or args[0].lower() != "create":
         return False
 
     await _run_creator_prompt(
@@ -363,8 +380,7 @@ async def _execute_repl_command(
     cmd_console, buf = _make_command_console(app, scroll)
     commands = app.repl.get_commands(console=cmd_console)
     if cmd not in commands:
-        notice = escape(_("Unknown command: {cmd}", cmd=cmd))
-        app.show_system_notice(f"[bold {ACCENT_CORAL}]✕ {notice}[/bold {ACCENT_CORAL}]")
+        app.show_system_notice(Content.styled(f"✕ {_('Unknown command: {cmd}', cmd=cmd)}", f"bold {ACCENT_CORAL}"))
         return
 
     result = await safe_call(commands[cmd], args, console=cmd_console)
@@ -378,16 +394,11 @@ async def _execute_repl_command(
     elif (
         cmd == CMD_SESSION
         and len(args) > 1
-        and args[0] == "delete"
+        and args[0].lower() == "delete"
         and isinstance(result, str)
         and result == app.repl.runtime.thread_id
     ):
-        if app.is_approval_pending:
-            app.dismiss_approval()
-        app.repl.start_new_session()
-        await scroll.remove_children()
-        app.sync_welcome(show=True)
-        app.refresh_header()
+        await _reset_to_new_session(app, scroll)
 
 
 async def _dispatch_slash_command(
@@ -407,10 +418,10 @@ async def _dispatch_slash_command(
     if await _handle_slash_session(app, cmd, args, scroll):
         return
 
-    if await _handle_slash_task(app, cmd_line, args, scroll):
+    if await _handle_slash_task(app, cmd, cmd_line, args, scroll):
         return
 
-    if await _handle_slash_skill(app, cmd_line, args, scroll):
+    if await _handle_slash_skill(app, cmd, cmd_line, args, scroll):
         return
 
     await _execute_repl_command(app, cmd_line, cmd, args, scroll)
@@ -438,8 +449,7 @@ async def run_slash_command(app: CommandAppProtocol, cmd_line: str) -> None:
     # A slash command must never kill the app.
     except Exception as exc:  # noqa: BLE001
         _log.exception("Unhandled error running slash command %r", cmd_line)
-        notice = escape(_("Command failed: {exc}", exc=exc))
-        app.show_system_notice(f"[bold {ACCENT_CORAL}]✕ {notice}[/bold {ACCENT_CORAL}]")
+        app.show_system_notice(Content.styled(f"✕ {_('Command failed: {exc}', exc=exc)}", f"bold {ACCENT_CORAL}"))
     finally:
         # Only non-immediate commands claim the generation slot via _start_slash.
         if not is_immediate:

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any
 
 from rich import box
 from rich.console import Console
@@ -24,9 +24,6 @@ from .loader import (
     validate_subagent_mcp_servers,
 )
 
-if TYPE_CHECKING:
-    from ..agent.agent import AgentRuntime
-
 
 async def check_mcp_server(
     name: str,
@@ -42,7 +39,7 @@ async def check_mcp_server(
     target = format_mcp_target(cfg, conn)
 
     try:
-        tools = await connect_and_load(name, conn)
+        tools = await connect_and_load(name, conn, display_target=target)
     except MCPConfigError as exc:
         return MCPServerStatus(name=name, transport=transport, target=target, status="failed", tools=[], error=str(exc))
 
@@ -122,10 +119,10 @@ async def list_mcp_servers(
 
 async def reload_mcp_servers(
     console: Console,
-    runtime: AgentRuntime,
+    reload_runtime: Callable[[], Awaitable[None]],
 ) -> None:
     """Reload MCP servers and rebuild the agent graph without double-probing servers."""
     with capture_mcp_statuses() as statuses:
-        await runtime.reload()
+        await reload_runtime()
     statuses.sort(key=lambda s: (" (" in s.name, s.name))
     _render_mcp_statuses(console, statuses)

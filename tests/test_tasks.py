@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -285,7 +286,22 @@ class TestTaskManager(unittest.TestCase):
         assert task.render({"value": 2.5}) == "Result: 5.0"
         assert task.render({"value": "2.5"}) == "Result: 5.0"
 
-        for invalid in ["abc", True, False, [10], {"num": 1}]:
+        for invalid in [
+            "abc",
+            True,
+            False,
+            [10],
+            {"num": 1},
+            math.nan,
+            math.inf,
+            -math.inf,
+            "nan",
+            "NaN",
+            "inf",
+            "-inf",
+            "Infinity",
+            "-Infinity",
+        ]:
             with pytest.raises(ValueError):
                 task.render({"value": invalid})
 
@@ -477,6 +493,103 @@ class TestTaskManager(unittest.TestCase):
         assert settings.model.name == "original-model:latest"
         assert settings.model.reasoning_effort == "low"
         restore_preserve()
+
+    def test_symlink_task_path_is_skipped_and_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as external_tmp:
+            external_file = Path(external_tmp) / "outside.yaml"
+            external_file.write_text("title: Outside\nprompt: hi\nmodel: m\n", encoding="utf-8")
+            link = self.tasks_dir / "linked.yaml"
+            link.symlink_to(external_file)
+
+            dangling = self.tasks_dir / "dangling.yaml"
+            dangling.symlink_to(Path(external_tmp) / "missing.yaml")
+
+            assert self.mgr.list_all() == []
+            assert self.mgr.find_matches("linked") == []
+
+            task = Task(title="T", prompt="P", model="M")
+            for target_id in ("linked", "dangling"):
+                with pytest.raises(ValueError, match="symlink"):
+                    self.mgr.get(target_id)
+                for overwrite in (False, True):
+                    with pytest.raises(ValueError, match="symlink"):
+                        self.mgr.save(target_id, task, overwrite=overwrite)
+                with pytest.raises(ValueError, match="symlink"):
+                    self.mgr.delete(target_id)
+
+            assert external_file.read_text(encoding="utf-8") == "title: Outside\nprompt: hi\nmodel: m\n"
+            assert link.is_symlink()
+            assert dangling.is_symlink()
+
+    def test_directory_at_task_path_rejected_on_save_and_missing_on_delete(self) -> None:
+        dir_as_task = self.tasks_dir / "dir-task.yaml"
+        dir_as_task.mkdir()
+        task = Task(title="T", prompt="P", model="M")
+
+        for overwrite in (False, True):
+            with pytest.raises(ValueError, match="directory"):
+                self.mgr.save("dir-task", task, overwrite=overwrite)
+
+        with pytest.raises(FileNotFoundError):
+            self.mgr.delete("dir-task")
+
+        assert dir_as_task.is_dir()
+
+    def test_task_from_dict_rejects_non_string_yaml_keys_and_bad_description(self) -> None:
+        bad_input_names: list[dict[object, object]] = [
+            {123: {"type": "string"}},
+            {True: {"type": "string"}},
+            {"   ": {"type": "string"}},
+        ]
+        for inputs_val in bad_input_names:
+            with pytest.raises(ValueError):
+                Task.from_dict({"title": "T", "prompt": "P", "model": "M", "inputs": inputs_val})
+
+        with pytest.raises(ValueError, match="Unknown input keys"):
+            Task.from_dict(
+                {
+                    "title": "T",
+                    "prompt": "P",
+                    "model": "M",
+                    "inputs": {"x": {123: "num", "bogus": "str"}},
+                }
+            )
+
+        for bad_desc in (123, None, ["a"]):
+            with pytest.raises(ValueError, match="Invalid input definition for 'x'"):
+                Task.from_dict(
+                    {
+                        "title": "T",
+                        "prompt": "P",
+                        "model": "M",
+                        "inputs": {"x": {"description": bad_desc}},
+                    }
+                )
+
+        # File with non-string YAML keys under inputs must be skipped cleanly by list_all().
+        (self.tasks_dir / "bad-keys.yaml").write_text(
+            "title: Bad\nprompt: p\nmodel: m\ninputs:\n  x:\n    123: a\n    bogus: b\n",
+            encoding="utf-8",
+        )
+        (self.tasks_dir / "ok-task.yaml").write_text("title: OK\nprompt: p\nmodel: m\n", encoding="utf-8")
+        assert [tid for tid, _ in self.mgr.list_all()] == ["ok-task"]
+
+    def test_find_matches_allows_windows_reserved_prefix(self) -> None:
+        self.mgr.save("config-audit", Task(title="Config Audit", prompt="check", model="m"))
+        matches = self.mgr.find_matches("con")
+        assert [tid for tid, _ in matches] == ["config-audit"]
+
+        reserved = Task(title="Reserved", prompt="check", model="m")
+        with pytest.raises(ValueError):
+            self.mgr.save("con", reserved)
+
+    def test_collect_tasks_skips_non_round_tripping_stems(self) -> None:
+        self.mgr.save("foo", Task(title="Foo", prompt="p", model="m"))
+        (self.tasks_dir / " foo.yaml").write_text("title: Spaced\nprompt: p\nmodel: m\n", encoding="utf-8")
+        (self.tasks_dir / "foo .yaml").write_text("title: Trailing\nprompt: p\nmodel: m\n", encoding="utf-8")
+
+        assert [tid for tid, _ in self.mgr.list_all()] == ["foo"]
+        assert [tid for tid, _ in self.mgr.find_matches("foo")] == ["foo"]
 
 
 if __name__ == "__main__":

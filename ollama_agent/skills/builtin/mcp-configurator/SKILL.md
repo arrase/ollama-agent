@@ -140,11 +140,13 @@ Users can test connections and verify discovered tools:
   ollama-agent mcp list
   ```
 
-Output displays a formatted table with:
-- Status (🟢 `● Active` with tool names and count, or 🔴 `● Failed` with connection error)
-- Server name and scope
-- Transport type (`stdio`, `http`, `sse`)
+`/mcp list` (and `ollama-agent mcp list`) probes all configured servers and displays a formatted status table with:
+- Status (`● Active` with tool count and names, or `● Failed` with the connection error)
+- Server name and scope (e.g. `server (subagent)`)
+- Transport type (`stdio`, `http`, `sse`, `websocket`, `streamable_http`)
 - Target command / URL
+
+`/mcp reload` reloads both `/agent/mcp.json` and subagent MCP entries in `/agent/settings.yaml`, rebuilding the tool graph in the current session. It fails fast with an error if any server cannot connect; once all servers connect, it prints the updated status table.
 
 ---
 
@@ -164,6 +166,6 @@ When a user requests adding, modifying, or troubleshooting an MCP server:
    - Ensure the JSON/YAML is valid and properly structured.
 4. **Confirm & Prompt for `/mcp reload`**:
    - Confirm what server was added, updated, or removed.
-   - **Mandatory Step**: Explicitly instruct the user to run `/mcp reload` in the chat to immediately reload the MCP servers and rebuild the tool graph in the current session.
-   - Mention that `/mcp reload` will verify connections and display the updated list of available tools.
+   - **Mandatory Step**: Explicitly instruct the user to run `/mcp reload` in the chat to immediately reload MCP servers from both `/agent/mcp.json` and subagent entries in `/agent/settings.yaml` and rebuild the tool graph in the current session.
+   - Mention that `/mcp reload` verifies connections (failing fast if any server cannot connect) and displays the updated tools once loaded, while `/mcp list` can be used to inspect both active and failed servers in a status table.
 

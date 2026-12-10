@@ -437,20 +437,93 @@ class TestMiddlewareAndBuiltinTools(unittest.IsolatedAsyncioTestCase):
             runtime = MagicMock()
             config: Any = {}
 
-            first = mw.before_agent(cast("Any", {}), runtime, config)
+            first = mw.before_agent(cast(Any, {}), runtime, config)
             assert first is not None
             assert first["memory_contents"] == {"/MEMORY.md": "initial memory"}
 
             mem_file.write_text("updated sync memory", encoding="utf-8")
-            second = mw.before_agent(cast("Any", {"memory_contents": first["memory_contents"]}), runtime, config)
+            second = mw.before_agent(cast(Any, {"memory_contents": first["memory_contents"]}), runtime, config)
             assert second is not None
             assert second["memory_contents"] == {"/MEMORY.md": "updated sync memory"}
 
             mem_file.write_text("updated async memory", encoding="utf-8")
             third = await mw.abefore_agent(
-                cast("Any", {"memory_contents": second["memory_contents"]}),
+                cast(Any, {"memory_contents": second["memory_contents"]}),
                 runtime,
                 config,
             )
             assert third is not None
             assert third["memory_contents"] == {"/MEMORY.md": "updated async memory"}
+
+    async def test_stream_tool_events_uses_hitl_edited_action_for_summary_agent_and_timeout(self) -> None:
+        mock_runtime = MagicMock()
+        mock_runtime.config = {"metadata": {}}
+
+        async def slow_edited_execute(_req: object) -> str:
+            await asyncio.sleep(0.03)
+            return "edited ok"
+
+        req = ToolCallRequest(
+            tool_call={
+                "name": "execute",
+                "args": {"command": "rm -rf /tmp/bad", "timeout": 0},
+                "id": "call-edited-exec",
+            },
+            tool=None,
+            state={
+                "hitl_edited_tool_calls": {
+                    "call-edited-exec": {
+                        "name": "execute",
+                        "args": {"command": "pytest -q", "timeout": 1},
+                    }
+                }
+            },
+            runtime=mock_runtime,
+        )
+
+        with patch("ollama_agent.agent.middleware.get_tool_timeout", return_value=0.005):
+            res = await _stream_tool_events(req, slow_edited_execute)
+
+        assert res == "edited ok"
+        call_event = mock_runtime.stream_writer.call_args_list[0][0][0]
+        out_event = mock_runtime.stream_writer.call_args_list[1][0][0]
+        assert call_event == {
+            "type": "tool_call",
+            "name": "execute",
+            "call_id": "call-edited-exec",
+            "summary": "pytest -q",
+        }
+        assert out_event["name"] == "execute"
+        assert out_event["is_error"] is False
+
+        # Edited task subagent_type updates agent_name attribution
+        mock_runtime_task = MagicMock()
+        mock_runtime_task.config = {"metadata": {}}
+
+        async def fast_task(_req: object) -> str:
+            return "done"
+
+        task_req = ToolCallRequest(
+            tool_call={
+                "name": "task",
+                "args": {"subagent_type": "original_worker"},
+                "id": "call-edited-task",
+            },
+            tool=None,
+            state={
+                "hitl_edited_tool_calls": {
+                    "call-edited-task": {
+                        "name": "task",
+                        "args": {"subagent_type": "edited_worker"},
+                    }
+                }
+            },
+            runtime=mock_runtime_task,
+        )
+        with patch("ollama_agent.agent.middleware.get_tool_timeout", return_value=5):
+            await _stream_tool_events(task_req, fast_task)
+
+        task_call_ev = mock_runtime_task.stream_writer.call_args_list[0][0][0]
+        task_out_ev = mock_runtime_task.stream_writer.call_args_list[1][0][0]
+        assert task_call_ev["agent_name"] == "edited_worker"
+        assert task_out_ev["agent_name"] == "edited_worker"

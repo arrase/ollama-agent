@@ -8,15 +8,15 @@ import re
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
 
 from langgraph.types import Command
-from rich.markup import escape
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
-from textual.binding import BindingType
+from textual.binding import BindingsMap
 from textual.containers import Container, Horizontal, ScrollableContainer
+from textual.content import Content
 from textual.screen import Screen
 from textual.widgets import OptionList, Static, TextArea
 from textual.widgets.option_list import Option
@@ -64,18 +64,20 @@ def _build_mention_completion(text: str, match: re.Match[str], option_id: str) -
 class OllamaAgentApp(App[None]):
     """Main Textual Application representing the Agent's interactive TUI."""
 
-    BINDINGS: ClassVar[list[BindingType]] = [
-        ("escape", "cancel_generation", _("Interrupt")),
-        ("ctrl+c", "cancel_or_quit", _("Interrupt/Quit")),
-        ("super+c", "copy_selection", _("Copy")),
-        ("ctrl+shift+c", "copy_selection", _("Copy")),
-        ("ctrl+insert", "copy_selection", _("Copy")),
-    ]
-
     CSS_PATH = Path(__file__).parent / "repl.tcss"
 
     def __init__(self, repl: REPLProtocol) -> None:
         super().__init__()
+        custom = BindingsMap(
+            [
+                ("escape", "cancel_generation", _("Interrupt")),
+                ("ctrl+c", "cancel_or_quit", _("Interrupt/Quit")),
+                ("super+c", "copy_selection", _("Copy")),
+                ("ctrl+shift+c", "copy_selection", _("Copy")),
+                ("ctrl+insert", "copy_selection", _("Copy")),
+            ]
+        )
+        self._bindings = BindingsMap.from_keys({**self._bindings.key_to_bindings, **custom.key_to_bindings})
         self.repl = repl
         self.repl.app = self
         self._is_generating = False
@@ -108,6 +110,7 @@ class OllamaAgentApp(App[None]):
     def reset_cancel_notice(self) -> None:
         """Reset per-run cancellation notice deduplication state."""
         self._cancel_notice_shown = False
+        self._cleared_queue_on_cancel = False
 
     def notify_execution_interrupted(self) -> None:
         """Display the interruption notice once, preserving queue-cleared context if applicable."""
@@ -120,9 +123,9 @@ class OllamaAgentApp(App[None]):
             self._prompt_queue.clear()
             self.update_queue_ui()
             queue_cleared = True
-        interrupted = escape(_("Execution interrupted by user."))
-        msg = f"{interrupted} {escape(_('Prompt queue cleared.'))}" if queue_cleared else interrupted
-        self.show_system_notice(f"[bold {ACCENT_CORAL}]🛑 {msg}[/bold {ACCENT_CORAL}]")
+        interrupted = _("Execution interrupted by user.")
+        msg = f"{interrupted} {_('Prompt queue cleared.')}" if queue_cleared else interrupted
+        self.show_system_notice(Content.styled(f"🛑 {msg}", f"bold {ACCENT_CORAL}"))
 
     def action_cancel_generation(self) -> None:
         if self._is_approval_pending:
@@ -140,9 +143,7 @@ class OllamaAgentApp(App[None]):
         if self._prompt_queue:
             self._prompt_queue.clear()
             self.update_queue_ui()
-            self.show_system_notice(
-                f"[bold {ACCENT_CORAL}]🛑 {escape(_('Prompt queue cleared.'))}[/bold {ACCENT_CORAL}]"
-            )
+            self.show_system_notice(Content.styled(f"🛑 {_('Prompt queue cleared.')}", f"bold {ACCENT_CORAL}"))
             if worker_running:
                 self._cleared_queue_on_cancel = True
 
@@ -224,10 +225,10 @@ class OllamaAgentApp(App[None]):
     def refresh_header(self) -> None:
         self.query_one(AgentHeader).update_header()
 
-    def show_system_output(self, content: str | Text, title: str | None = None) -> None:
+    def show_system_output(self, content: str | Text | Content, title: str | None = None) -> None:
         self.query_one(SystemOutputWidget).show_output(content, title=title)
 
-    def show_system_notice(self, notice: str | Text) -> None:
+    def show_system_notice(self, notice: str | Text | Content) -> None:
         self.query_one(SystemOutputWidget).show_notice(notice)
 
     def clear_system_output(self) -> None:
@@ -243,13 +244,12 @@ class OllamaAgentApp(App[None]):
     async def _warmup_agent(self) -> None:
         try:
             await self.repl.runtime.ensure_graph()
-        except asyncio.CancelledError:
-            raise
         # Startup failures are reported in the TUI instead of killing it.
         except Exception as exc:  # noqa: BLE001
             _log.exception("Agent warmup failed")
-            notice = escape(_("Agent startup failed: {exc}", exc=exc))
-            self.show_system_notice(f"[bold {ACCENT_CORAL}]✕ {notice}[/bold {ACCENT_CORAL}]")
+            self.show_system_notice(
+                Content.styled(f"✕ {_('Agent startup failed: {exc}', exc=exc)}", f"bold {ACCENT_CORAL}")
+            )
             return
         self.refresh_header()
         self.refresh_welcome()
@@ -302,7 +302,7 @@ class OllamaAgentApp(App[None]):
 
         if is_immediate_command(val):
             worker = self.run_worker(run_slash_command(self, val))
-            if not self._is_generating:
+            if not self._is_generating and not self._has_running_worker():
                 self._current_worker = worker
             return
 
@@ -376,11 +376,8 @@ class OllamaAgentApp(App[None]):
             self.update_autocomplete(self.query_one(ReplInput).text)
 
     def update_autocomplete(self, text: str) -> None:
-        autolist = self.query_one(_AUTOCOMPLETE_LIST_ID, OptionList)
-
-        # 1. File completions via @-mention
-        match = AT_MENTION_RE.search(text)
-        if match:
+        items: list[tuple[str, Text]] = []
+        if match := AT_MENTION_RE.search(text):
             token = match.group(1) or match.group(2) or match.group(3) or ""
             items = list(
                 file_completions(
@@ -388,36 +385,29 @@ class OllamaAgentApp(App[None]):
                     max_completions=self.repl.runtime.settings.mentions.max_completions,
                 )
             )
-            if items:
-                autolist.clear_options()
-                for insert_val, display_markup in items:
-                    autolist.add_option(Option(prompt=display_markup, id=insert_val))
-                autolist.display = True
-                autolist.highlighted = 0
-                return
-
-        # 2. Slash command completions
-        if text.startswith("/") and text not in NO_ARG_COMMANDS:
+        if not items and text.startswith("/") and text not in NO_ARG_COMMANDS:
             items = slash_completions(
                 text,
                 self.repl,
                 self._prompt_queue,
                 on_models_loaded=self._schedule_autocomplete_refresh,
             )
-            if items:
-                autolist.clear_options()
-                for insert_val, display_text in items:
-                    autolist.add_option(Option(prompt=display_text, id=insert_val))
-                autolist.display = True
-                autolist.highlighted = 0
-                return
 
-        self.hide_autocomplete()
+        if not items:
+            self.hide_autocomplete()
+            return
+
+        autolist = self.query_one(_AUTOCOMPLETE_LIST_ID, OptionList)
+        autolist.clear_options()
+        for insert_val, display in items:
+            autolist.add_option(Option(prompt=display, id=insert_val))
+        autolist.display = True
+        autolist.highlighted = 0
 
     def accept_completion(self, option_index: int) -> None:
         autolist = self.query_one(_AUTOCOMPLETE_LIST_ID, OptionList)
         opt = autolist.get_option_at_index(option_index)
-        if not opt or not opt.id:
+        if not opt.id:
             return
 
         inp = self.query_one(ReplInput)
@@ -443,14 +433,21 @@ class OllamaAgentApp(App[None]):
 
     # ── Streaming chat & HITL approval ────────────────────────────────────
 
-    def set_post_stream_cleanup(self, cleanup: Callable[[], Awaitable[None]] | None) -> None:
+    def set_post_stream_cleanup(self, cleanup: Callable[[], Awaitable[None]]) -> None:
         self._post_stream_cleanup = cleanup
 
     async def run_post_stream_cleanup(self) -> None:
         if self._post_stream_cleanup is not None:
             cleanup = self._post_stream_cleanup
             self._post_stream_cleanup = None
-            await cleanup()
+            try:
+                await cleanup()
+            # Cleanup failures must be reported in the UI instead of crashing the worker.
+            except Exception as exc:  # noqa: BLE001
+                _log.exception("Post-stream cleanup failed")
+                self.show_system_notice(
+                    Content.styled(f"✕ {_('Cleanup failed: {exc}', exc=exc)}", f"bold {ACCENT_CORAL}")
+                )
 
     def _clear_approval_state(self) -> None:
         self._is_approval_pending = False
@@ -462,11 +459,11 @@ class OllamaAgentApp(App[None]):
         self._clear_approval_state()
 
     async def cancel_approval(self) -> None:
+        self.show_system_notice(Content.styled(f"🛑 {_('Approval cancelled.')}", f"bold {ACCENT_CORAL}"))
         try:
             await self.run_post_stream_cleanup()
         finally:
             self._clear_approval_state()
-            self.show_system_notice(f"[bold {ACCENT_CORAL}]🛑 {escape(_('Approval cancelled.'))}[/bold {ACCENT_CORAL}]")
             self.refresh_header()
             self.query_one(ReplInput).focus()
             self.process_next_in_queue()
@@ -491,8 +488,8 @@ class OllamaAgentApp(App[None]):
             self.query_one(ReplInput).focus()
 
     def on_approval_panel_footer_changed(self, event: ApprovalPanel.FooterChanged) -> None:
-        self._is_approval_pending = event.active
-        self.query_one(AgentFooter).set_approval(event.active, mode=event.mode, allowed=event.allowed)
+        self._is_approval_pending = True
+        self.query_one(AgentFooter).set_approval(True, mode=event.mode, allowed=event.allowed)
 
     def on_approval_panel_dismissed(self, _event: ApprovalPanel.Dismissed) -> None:
         self._clear_approval_state()
@@ -505,6 +502,7 @@ class OllamaAgentApp(App[None]):
 
     def on_approval_panel_submitted(self, event: ApprovalPanel.Submitted) -> None:
         self._clear_approval_state()
+        self.query_one(ReplInput).focus()
         if event.auto_approved_tools:
             self.repl.runtime.auto_approved_tools.update(event.auto_approved_tools)
         self.set_generating_state(active=True)
@@ -545,6 +543,7 @@ class OllamaAgentApp(App[None]):
                 await stream_agent_events(self.repl.runtime, prompt, renderer, pinned_skills=pinned_skills)
             except asyncio.CancelledError:
                 self.notify_execution_interrupted()
+                self.query_one(ReplInput).focus()
                 raise
             # Surface the failure in the transcript and keep the app alive.
             except Exception as exc:  # noqa: BLE001
@@ -559,6 +558,7 @@ class OllamaAgentApp(App[None]):
             else:
                 self.query_one(ReplInput).focus()
         finally:
+            renderer.close()
             try:
                 if manage_generation_slot and not self._is_approval_pending:
                     await self.run_post_stream_cleanup()

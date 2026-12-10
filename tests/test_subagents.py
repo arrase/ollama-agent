@@ -13,7 +13,9 @@ from ollama_agent.agent.builtin_tools import BUILTIN_TOOLS, ask_user, rag_search
 from ollama_agent.agent.hitl import DEFAULT_ALLOWED_DECISIONS
 from ollama_agent.agent.middleware import stream_tool_events_mw
 from ollama_agent.agent.subagents import build_subagents
-from ollama_agent.interfaces.commands.models import list_subagents
+from ollama_agent.core import ModelCapabilityError
+from ollama_agent.interfaces.commands.agents import list_subagents
+from ollama_agent.mcp.loader import MCPConfigError
 from ollama_agent.settings.config import (
     ModelSettings,
     Settings,
@@ -473,6 +475,144 @@ class TestSubAgents(unittest.IsolatedAsyncioTestCase):
                 assert mock_mcp_tool in specs[0]["tools"]
         finally:
             set_rag_manager(None)
+
+    async def test_build_subagents_closes_model_on_tool_capability_error(self) -> None:
+        ms = ModelSettings(name="default:8b")
+        sa_list = [
+            SubAgentSettings(
+                name="specialist",
+                description="Specialist",
+                system_prompt="Prompt.",
+                model="no-tools:7b",
+            )
+        ]
+        mock_model = MagicMock()
+        mock_model.aclose = AsyncMock()
+
+        with (
+            patch("ollama_agent.agent.subagents.build_model_from_settings", AsyncMock(return_value=mock_model)),
+            patch(
+                "ollama_agent.agent.subagents.ensure_model_supports_tools",
+                AsyncMock(side_effect=ModelCapabilityError("no tools")),
+            ),
+            pytest.raises(ModelCapabilityError, match="no tools"),
+        ):
+            await build_subagents(sa_list, model_settings=ms, should_interrupt_tool=lambda _: True)
+
+        mock_model.aclose.assert_awaited_once()
+
+    async def test_build_subagents_closes_model_on_mcp_error(self) -> None:
+        ms = ModelSettings(name="gemma4:26b")
+        sa_list = [
+            SubAgentSettings(
+                name="mcp_agent",
+                description="MCP agent",
+                system_prompt="Prompt.",
+                mcp_servers=[SubAgentMCPServer(name="git", command="npx")],
+            )
+        ]
+        mock_model = MagicMock()
+        mock_model.aclose = AsyncMock()
+
+        with (
+            patch("ollama_agent.agent.subagents.build_model_from_settings", AsyncMock(return_value=mock_model)),
+            patch(
+                "ollama_agent.agent.subagents.load_subagent_mcp_tools",
+                AsyncMock(side_effect=MCPConfigError("mcp failed")),
+            ),
+            pytest.raises(MCPConfigError, match="mcp failed"),
+        ):
+            await build_subagents(sa_list, model_settings=ms, should_interrupt_tool=lambda _: True)
+
+        mock_model.aclose.assert_awaited_once()
+
+    async def test_build_subagents_closes_completed_sibling_models_on_failure(self) -> None:
+        ms = ModelSettings(name="gemma4:26b")
+        sa_list = [
+            SubAgentSettings(name="fast_ok", description="Fast", system_prompt="Fast."),
+            SubAgentSettings(
+                name="failing_mcp",
+                description="Failing",
+                system_prompt="Fail.",
+                mcp_servers=[SubAgentMCPServer(name="git", command="npx")],
+            ),
+        ]
+        ok_model = MagicMock()
+        ok_model.aclose = AsyncMock()
+        fail_model = MagicMock()
+        fail_model.aclose = AsyncMock()
+        first_built = asyncio.Event()
+        calls = 0
+
+        async def fake_build(*_args: object, **_kwargs: object) -> MagicMock:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                first_built.set()
+                return ok_model
+            await first_built.wait()
+            return fail_model
+
+        with (
+            patch("ollama_agent.agent.subagents.build_model_from_settings", side_effect=fake_build),
+            patch(
+                "ollama_agent.agent.subagents.load_subagent_mcp_tools",
+                AsyncMock(side_effect=MCPConfigError("sibling mcp failed")),
+            ),
+            pytest.raises(MCPConfigError, match="sibling mcp failed"),
+        ):
+            await build_subagents(sa_list, model_settings=ms, should_interrupt_tool=lambda _: True)
+
+        ok_model.aclose.assert_awaited_once()
+        fail_model.aclose.assert_awaited_once()
+
+    async def test_build_subagents_closes_models_on_cancellation(self) -> None:
+        ms = ModelSettings(name="gemma4:26b")
+        sa_list = [
+            SubAgentSettings(name="fast_ok", description="Fast", system_prompt="Fast."),
+            SubAgentSettings(
+                name="slow_mcp",
+                description="Slow",
+                system_prompt="Slow.",
+                mcp_servers=[SubAgentMCPServer(name="git", command="npx")],
+            ),
+        ]
+        ok_model = MagicMock()
+        ok_model.aclose = AsyncMock()
+        inflight_model = MagicMock()
+        inflight_model.aclose = AsyncMock()
+        first_built = asyncio.Event()
+        in_mcp = asyncio.Event()
+        calls = 0
+
+        async def fake_build(*_args: object, **_kwargs: object) -> MagicMock:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                first_built.set()
+                return ok_model
+            await first_built.wait()
+            return inflight_model
+
+        async def hang_mcp(*_args: object, **_kwargs: object) -> list[object]:
+            in_mcp.set()
+            await asyncio.get_running_loop().create_future()
+            return []
+
+        with (
+            patch("ollama_agent.agent.subagents.build_model_from_settings", side_effect=fake_build),
+            patch("ollama_agent.agent.subagents.load_subagent_mcp_tools", side_effect=hang_mcp),
+        ):
+            task = asyncio.create_task(
+                build_subagents(sa_list, model_settings=ms, should_interrupt_tool=lambda _: True)
+            )
+            await in_mcp.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        ok_model.aclose.assert_awaited_once()
+        inflight_model.aclose.assert_awaited_once()
 
 
 if __name__ == "__main__":

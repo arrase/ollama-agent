@@ -21,23 +21,19 @@ from ...core import (
 )
 from ...i18n import _
 from ...settings import Settings, save_settings
-from .agents import list_subagents
 
 __all__ = [
-    "MODEL_SWITCH_ERRORS",
-    "OLLAMA_TRANSPORT_ERRORS",
     "apply_runtime_change",
     "ensure_model_configured",
     "format_model_size",
     "list_models",
-    "list_subagents",
     "set_model",
 ]
 
 _MAX_CONCURRENT_PROBES = 8
 
-OLLAMA_TRANSPORT_ERRORS = (ollama.ResponseError, httpx.HTTPError, OSError)
-MODEL_SWITCH_ERRORS = (
+_OLLAMA_TRANSPORT_ERRORS = (ollama.ResponseError, httpx.HTTPError, OSError)
+_MODEL_SWITCH_ERRORS = (
     ollama.ResponseError,
     httpx.HTTPError,
     OSError,
@@ -62,7 +58,7 @@ async def apply_runtime_change(
     """Run a runtime mutation/reload and print a localized success or error message."""
     try:
         await action()
-    except MODEL_SWITCH_ERRORS as exc:
+    except _MODEL_SWITCH_ERRORS as exc:
         console.print(f"[red]{escape(on_error(exc))}[/red]")
         return
     console.print(f"[green]✓ {escape(on_success())}[/green]")
@@ -83,7 +79,7 @@ async def _probe_single_model_tools(
     async with sem:
         try:
             return await model_supports_tools(model_name, base_url)
-        except (ModelCapabilityError, *OLLAMA_TRANSPORT_ERRORS):
+        except (ModelCapabilityError, *_OLLAMA_TRANSPORT_ERRORS):
             return None
 
 
@@ -130,7 +126,7 @@ async def list_models(
             console.print(f"  {tool_icon} [cyan]{escape(item.model)}[/cyan] {size_str}{marker}")
         legend_str = _("supports tools | Use /model set <model> to switch")
         console.print(f"[dim]{'─' * 60}[/dim]\n[dim]✓ = {legend_str}[/dim]")
-    except OLLAMA_TRANSPORT_ERRORS as exc:
+    except _OLLAMA_TRANSPORT_ERRORS as exc:
         err_msg = _("Error listing models: {exc}", exc=exc)
         console.print(f"[red]{escape(err_msg)}[/red]")
 
@@ -142,7 +138,7 @@ async def _verify_model_switchable(
 ) -> str | None:
     try:
         available = {model.model for model in await _list_models(base_url)}
-    except OLLAMA_TRANSPORT_ERRORS as exc:
+    except _OLLAMA_TRANSPORT_ERRORS as exc:
         err_msg = _("Error checking model: {exc}", exc=exc)
         console.print(f"[red]{escape(err_msg)}[/red]")
         return None
@@ -158,7 +154,7 @@ async def _verify_model_switchable(
 
     try:
         supported = await model_supports_tools(resolved, base_url)
-    except (ModelCapabilityError, *OLLAMA_TRANSPORT_ERRORS) as exc:
+    except (ModelCapabilityError, *_OLLAMA_TRANSPORT_ERRORS) as exc:
         err_msg = _("Cannot verify model capabilities: {exc}", exc=exc)
         console.print(f"[red]{escape(err_msg)}[/red]")
         return None
@@ -209,7 +205,7 @@ def _match_model_choice(choice: str, available_models: list[Any]) -> str | None:
         idx = int(choice)
         if 1 <= idx <= len(available_models):
             return str(available_models[idx - 1].model)
-    return next((str(m.model) for m in available_models if m.model in (choice, f"{choice}:latest")), None)
+    return _resolve_available_model(choice, {str(m.model) for m in available_models})
 
 
 def _prompt_user_select_model(
@@ -229,7 +225,7 @@ def _prompt_user_select_model(
     while True:
         try:
             choice = input(_("Select a model [1-{count}]: ", count=len(available_models))).strip()
-        except (KeyboardInterrupt, EOFError):
+        except EOFError:
             raise SystemExit(1) from None
         if not choice:
             continue
@@ -252,6 +248,10 @@ def _prompt_user_select_model(
         return selected
 
 
+def _matches_persisted_model(target: Settings, settings: Settings, configured: str) -> bool:
+    return target is settings or target.model.name.strip() == configured
+
+
 def ensure_model_configured(
     settings: Settings,
     console: Console,
@@ -262,7 +262,7 @@ def ensure_model_configured(
     base_url = settings.model.base_url
     try:
         available_models = asyncio.run(_list_models(base_url))
-    except OLLAMA_TRANSPORT_ERRORS as exc:
+    except _OLLAMA_TRANSPORT_ERRORS as exc:
         raise ModelCapabilityError(
             _("Could not connect to Ollama at '{base_url}': {exc}", base_url=base_url, exc=exc)
         ) from exc
@@ -278,14 +278,13 @@ def ensure_model_configured(
     target = persisted_settings if persisted_settings is not None else settings
     model_names = {m.model for m in available_models}
     configured = settings.model.name.strip()
-    if configured:
-        resolved = _resolve_available_model(configured, model_names)
-        if resolved is not None:
-            if resolved != configured:
-                settings.model.name = resolved
-                target.model.name = resolved
-                save_settings(target)
-            return
+    if configured and (resolved := _resolve_available_model(configured, model_names)) is not None:
+        should_persist = _matches_persisted_model(target, settings, configured) and target.model.name != resolved
+        settings.model.name = resolved
+        if should_persist:
+            target.model.name = resolved
+            save_settings(target)
+        return
 
     reason = (
         _("Configured model '{configured}' is not available in Ollama.", configured=configured)
@@ -300,8 +299,13 @@ def ensure_model_configured(
 
     selected = _prompt_user_select_model(available_models, base_url, console)
 
+    should_persist = _matches_persisted_model(target, settings, configured) or not target.model.name.strip()
     settings.model.name = selected
-    target.model.name = selected
-    save_settings(target)
-    saved_msg = _("Selected model '{selected}' saved to configuration.", selected=selected)
-    console.print(f"[green]✓ {escape(saved_msg)}[/green]\n")
+    if should_persist:
+        target.model.name = selected
+        save_settings(target)
+        saved_msg = _("Selected model '{selected}' saved to configuration.", selected=selected)
+        console.print(f"[green]✓ {escape(saved_msg)}[/green]\n")
+    else:
+        selected_msg = _("Using model '{selected}' for this session.", selected=selected)
+        console.print(f"[green]✓ {escape(selected_msg)}[/green]\n")

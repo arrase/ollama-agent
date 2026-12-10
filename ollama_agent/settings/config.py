@@ -7,10 +7,11 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from importlib import resources
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Annotated, Any
 
 import yaml
 from pydantic import (
+    BeforeValidator,
     ConfigDict,
     StrictBool,
     StrictFloat,
@@ -23,8 +24,11 @@ from pydantic import (
 
 from ..core import (
     DEFAULT_REASONING_EFFORT,
+    ExtendedShowResponse,
     ModelContextWindowError,
+    OllamaChatModel,
     atomic_write_text,
+    create_ollama_chat_model,
     parse_context_window_input,
     validate_reasoning_effort,
 )
@@ -47,6 +51,50 @@ SAMPLING_PARAM_BOUNDS: dict[str, tuple[float, float]] = {
     "presence_penalty": (-2.0, 2.0),
     "repeat_penalty": (0.0, 2.0),
 }
+
+
+def _coerce_sampling_value(value: float | int | str, *, is_int: bool) -> float | int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            return int(value) if is_int else float(value)
+        except ValueError:
+            return None
+    if is_int:
+        return value if isinstance(value, int) else None
+    return float(value)
+
+
+def validate_sampling_param(param: str, value: float | int | str) -> tuple[str, float | int]:
+    """Normalize and validate a model sampling parameter name and value."""
+    norm_name = param.lower().strip()
+    if norm_name == "repetition_penalty":
+        norm_name = "repeat_penalty"
+    if norm_name not in SAMPLING_PARAM_BOUNDS:
+        valid_list = ", ".join(sorted(SAMPLING_PARAM_BOUNDS))
+        raise ValueError(
+            _(
+                "Unknown parameter '{param_name}'. Valid parameters: {valid_list}",
+                param_name=param,
+                valid_list=valid_list,
+            )
+        )
+    is_int = norm_name == "top_k"
+    parsed = _coerce_sampling_value(value, is_int=is_int)
+    if parsed is None:
+        type_name = "integer" if is_int else "float"
+        raise ValueError(
+            _(
+                "Invalid value '{value_str}' for '{norm_name}'. Expected {type_name}.",
+                value_str=str(value),
+                norm_name=norm_name,
+                type_name=type_name,
+            )
+        )
+    low, high = SAMPLING_PARAM_BOUNDS[norm_name]
+    _validate_range(parsed, norm_name, low, high)
+    return norm_name, parsed
 
 
 def _require_positive(value: int, field_name: str) -> None:
@@ -104,7 +152,7 @@ class ModelSettings:
     presence_penalty: StrictFloat | StrictInt | None = None
     repeat_penalty: StrictFloat | StrictInt | None = None
     context_window: StrictInt | StrictStr = 10000
-    reasoning_effort: StrictStr = DEFAULT_REASONING_EFFORT
+    reasoning_effort: Annotated[StrictStr, BeforeValidator(validate_reasoning_effort)] = DEFAULT_REASONING_EFFORT
 
     def __post_init__(self) -> None:
         self.context_window = _validate_context_window(self.context_window)
@@ -307,6 +355,29 @@ class Settings:
 _SETTINGS_ADAPTER: TypeAdapter[Settings] = TypeAdapter(Settings)
 
 
+async def build_model_from_settings(
+    ms: ModelSettings,
+    *,
+    name: str | None = None,
+    context_window: int | str | None = None,
+    show_info: ExtendedShowResponse | None = None,
+) -> OllamaChatModel:
+    """Build an OllamaChatModel from ModelSettings with optional overrides."""
+    return await create_ollama_chat_model(
+        model=name or ms.name,
+        base_url=ms.base_url,
+        context_window=context_window if context_window is not None else ms.context_window,
+        reasoning_effort=ms.reasoning_effort,
+        temperature=ms.temperature,
+        top_p=ms.top_p,
+        top_k=ms.top_k,
+        min_p=ms.min_p,
+        presence_penalty=ms.presence_penalty,
+        repeat_penalty=ms.repeat_penalty,
+        show_info=show_info,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Load / Save
 # ---------------------------------------------------------------------------
@@ -336,12 +407,14 @@ def save_settings(settings: Settings, settings_path: Path = SETTINGS_PATH) -> No
 # ---------------------------------------------------------------------------
 
 
+def _default_instructions_text() -> str:
+    return resources.files(__package__).joinpath("prompts/default_instructions.md").read_text(encoding="utf-8").strip()
+
+
 def load_instructions(instructions_path: Path = INSTRUCTIONS_PATH) -> str:
     """Load agent instructions from file or create it from bundled defaults."""
     if not instructions_path.exists():
-        default_text = (
-            resources.files(__package__).joinpath("prompts/default_instructions.md").read_text(encoding="utf-8").strip()
-        )
+        default_text = _default_instructions_text()
         atomic_write_text(instructions_path, default_text + "\n")
         return default_text
     return instructions_path.read_text(encoding="utf-8").strip()
@@ -388,8 +461,7 @@ def reset_config(
         messages.append(_("Reset: Restored default configuration at {path}", path=settings_path))
 
     if option in ("all", "system-prompt"):
-        instructions_path.unlink(missing_ok=True)
-        load_instructions(instructions_path)
+        atomic_write_text(instructions_path, _default_instructions_text() + "\n")
         messages.append(_("Reset: Restored default system prompt at {path}", path=instructions_path))
 
     return messages

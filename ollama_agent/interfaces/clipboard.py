@@ -98,7 +98,7 @@ def _copy_via_command(cmd: list[str], text: str) -> None:
         proc = subprocess.run(  # noqa: S603 - argv from hardcoded clipboard tool list
             cmd,
             check=False,
-            input=text.encode("utf-8"),
+            input=text.encode("utf-8", errors="replace"),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=3.0,
@@ -128,24 +128,29 @@ def _paste_via_command(cmd: list[str]) -> str:
 
 
 def _copy_win32(text: str) -> None:
+    encoded = text.encode("utf-16-le", errors="replace") + b"\x00\x00"
     u32, k32 = _get_win32_libs()
     _open_win32_clipboard(u32)
     try:
-        u32.EmptyClipboard()
-        encoded = text.encode("utf-16-le") + b"\x00\x00"
         h_mem = k32.GlobalAlloc(_GMEM_MOVEABLE_ZEROINIT, len(encoded))
         if not h_mem:
             raise ClipboardError("GlobalAlloc failed")
-        if not (p_mem := k32.GlobalLock(h_mem)):
-            k32.GlobalFree(h_mem)
-            raise ClipboardError("GlobalLock failed while copying to the clipboard")
+        transferred = False
         try:
-            ctypes.memmove(p_mem, encoded, len(encoded))
+            if not (p_mem := k32.GlobalLock(h_mem)):
+                raise ClipboardError("GlobalLock failed while copying to the clipboard")
+            try:
+                ctypes.memmove(p_mem, encoded, len(encoded))
+            finally:
+                k32.GlobalUnlock(h_mem)
+            if not u32.EmptyClipboard():
+                raise ClipboardError("EmptyClipboard failed while copying to the clipboard")
+            if not u32.SetClipboardData(_CF_UNICODETEXT, h_mem):
+                raise ClipboardError("SetClipboardData failed while copying to the clipboard")
+            transferred = True
         finally:
-            k32.GlobalUnlock(h_mem)
-        if not u32.SetClipboardData(_CF_UNICODETEXT, h_mem):
-            k32.GlobalFree(h_mem)
-            raise ClipboardError("SetClipboardData failed while copying to the clipboard")
+            if not transferred:
+                k32.GlobalFree(h_mem)
     finally:
         u32.CloseClipboard()
 
@@ -203,8 +208,3 @@ def get_system_clipboard() -> str:
 async def copy_to_system_clipboard_async(text: str) -> None:
     """Copy text to the OS system clipboard without blocking the event loop."""
     await asyncio.to_thread(copy_to_system_clipboard, text)
-
-
-async def get_system_clipboard_async() -> str:
-    """Retrieve text from the OS system clipboard without blocking the event loop."""
-    return await asyncio.to_thread(get_system_clipboard)

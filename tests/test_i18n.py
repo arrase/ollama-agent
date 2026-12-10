@@ -146,6 +146,21 @@ class TestI18nDetection(unittest.TestCase):
         ):
             assert detect_system_language() == "es"
 
+    def test_detect_unsupported_higher_priority_does_not_fall_through(self) -> None:
+        cases = [
+            {"LC_ALL": "sv_SE.UTF-8", "LC_MESSAGES": "de_DE.UTF-8", "LANG": "es_ES.UTF-8"},
+            {"LC_MESSAGES": "sv_SE.UTF-8", "LANG": "es_ES.UTF-8"},
+            {"LANG": "sv_SE.UTF-8"},
+            {"LANGUAGE": "sv:fi", "LC_ALL": "es_ES.UTF-8", "LC_MESSAGES": "de_DE.UTF-8", "LANG": "fr_FR.UTF-8"},
+        ]
+        for env in cases:
+            with (
+                self.subTest(env=env),
+                patch.dict(os.environ, env, clear=True),
+                patch("locale.getlocale", return_value=("ja_JP", "UTF-8")),
+            ):
+                assert detect_system_language() == "en"
+
 
 class TestI18nLocaleManagement(unittest.TestCase):
     """Test setting the active locale and translation lookups."""
@@ -190,7 +205,7 @@ class TestI18nLocaleManagement(unittest.TestCase):
         assert _("Exit the REPL") == "Quitter le REPL"
         with patch("ollama_agent.i18n.resources") as res:
             res.files.return_value.joinpath.return_value.read_text.side_effect = OSError("boom")
-            with pytest.raises(ValueError):
+            with pytest.raises(OSError):
                 set_locale("es")
         assert get_locale() == "fr"
         assert _("Exit the REPL") == "Quitter le REPL"
@@ -262,7 +277,9 @@ class TestCatalogCompleteness(unittest.TestCase):
             loc_file = locales_dir / f"{loc}.json"
             assert loc_file.exists(), f"{loc}.json must exist"
 
-            loc_data: dict[str, str] = json.loads(loc_file.read_text(encoding="utf-8"))
+            loc_data = json.loads(loc_file.read_text(encoding="utf-8"))
+            assert isinstance(loc_data, dict), f"{loc}.json must contain a JSON object"
+            assert all(isinstance(v, str) for v in loc_data.values()), f"{loc}.json values must all be strings"
 
             # Check key parity with reference catalog (keys are original English strings)
             missing_keys = set(ref_data.keys()) - set(loc_data.keys())

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import io
 import json
 import sys
@@ -9,12 +10,13 @@ import unittest
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, get_args, get_type_hints
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import langchain_mcp_adapters.sessions
 import mcp.client.stdio
 import pytest
+from langchain_core.tools import InjectedToolArg
 from rich.console import Console
 
 import ollama_agent.mcp as mcp_pkg
@@ -395,7 +397,7 @@ class TestMCPLoader(unittest.IsolatedAsyncioTestCase):
             assert "Command not found" in status.error
 
     async def test_load_tools_from_connections_empty(self) -> None:
-        tools = await _load_tools_from_connections({})
+        tools = await _load_tools_from_connections({}, display_meta={})
         assert tools == []
 
     async def test_load_tools_from_connections_reports_all_failures(self) -> None:
@@ -403,8 +405,18 @@ class TestMCPLoader(unittest.IsolatedAsyncioTestCase):
             "fast-fail": {"transport": "http", "url": "http://fast"},
             "slow-fail": {"transport": "http", "url": "http://slow"},
         }
+        display_meta = {
+            "fast-fail": ("fast-fail", "http://fast"),
+            "slow-fail": ("slow-fail", "http://slow"),
+        }
 
-        async def fake_connect(name: str, _conn: dict[str, object]) -> list[object]:
+        async def fake_connect(
+            name: str,
+            _conn: dict[str, object],
+            *,
+            display_target: str | None = None,
+        ) -> list[object]:
+            _ = display_target
             if name == "slow-fail":
                 await asyncio.sleep(0.02)
             raise MCPConfigError(f"boom-{name}")
@@ -413,7 +425,7 @@ class TestMCPLoader(unittest.IsolatedAsyncioTestCase):
             patch("ollama_agent.mcp.loader.connect_and_load", side_effect=fake_connect),
             pytest.raises(MCPConfigError) as cm,
         ):
-            await _load_tools_from_connections(connections)
+            await _load_tools_from_connections(connections, display_meta=display_meta)
         assert "boom-fast-fail" in str(cm.value)
         assert "boom-slow-fail" in str(cm.value)
 
@@ -557,7 +569,7 @@ class TestMCPLoader(unittest.IsolatedAsyncioTestCase):
                 patch("ollama_agent.mcp.loader.MCP_PATH", tmp_path),
                 patch("ollama_agent.mcp.loader.MultiServerMCPClient", side_effect=make_client),
             ):
-                await reload_mcp_servers(console, runtime)
+                await reload_mcp_servers(console, runtime.reload)
 
             runtime.reload.assert_awaited_once()
             # Exactly one probe per server (2 total), NOT 4 from a second pass!
@@ -589,7 +601,40 @@ class TestMCPLoader(unittest.IsolatedAsyncioTestCase):
                     assert streams == ("read_stream", "write_stream")
                 assert captured_errlog is not None
                 assert captured_errlog != sys.stderr
+                assert captured_errlog.closed
                 assert log_path.exists()
+
+    async def test_mcp_stdio_client_closes_log_on_cancellation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            log_path = Path(tmp_dir) / "mcp.log"
+            captured_errlog: Any = None
+            entered = asyncio.Event()
+
+            @asynccontextmanager
+            async def blocking_stdio(_server: object, errlog: object = None) -> AsyncIterator[tuple[str, str]]:
+                nonlocal captured_errlog
+                captured_errlog = errlog
+                entered.set()
+                await asyncio.Future()
+                yield ("r", "w")  # pragma: no cover
+
+            with (
+                patch("ollama_agent.mcp.loader.MCP_LOG_PATH", log_path),
+                patch("ollama_agent.mcp.loader._orig_stdio_client", blocking_stdio),
+            ):
+
+                async def runner() -> None:
+                    async with _mcp_stdio_client(MagicMock()):
+                        pass
+
+                task = asyncio.create_task(runner())
+                await entered.wait()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+                assert captured_errlog is not None
+                assert captured_errlog.closed
 
     def test_http_url_alias_and_invalid_headers(self) -> None:
         conn = build_mcp_connection("remote", {"httpUrl": "https://example.com/mcp", "headers": {"X-Key": "val"}})
@@ -633,3 +678,217 @@ class TestMCPLoader(unittest.IsolatedAsyncioTestCase):
         assert seen_during_exec == [_mcp_stdio_client]
         assert mcp.client.stdio.stdio_client is _orig_stdio_client
         assert langchain_mcp_adapters.sessions.stdio_client is _orig_stdio_client
+
+    async def test_stdio_wrapper_preserves_injected_tool_arg_metadata(self) -> None:
+        async def raw_tool_coro(
+            query: str,
+            runtime: Annotated[object | None, InjectedToolArg()] = None,
+        ) -> tuple[str, object | None]:
+            return (query, runtime)
+
+        mock_tool = MagicMock()
+        mock_tool.coroutine = raw_tool_coro
+        mock_client = MagicMock()
+        mock_client.get_tools = AsyncMock(return_value=[mock_tool])
+
+        with patch("ollama_agent.mcp.loader.MultiServerMCPClient", return_value=mock_client):
+            tools = await connect_and_load("srv", {"transport": "stdio", "command": "npx", "args": []})
+
+        wrapped = tools[0].coroutine
+        assert wrapped is not raw_tool_coro
+        assert wrapped.__wrapped__ is raw_tool_coro
+        assert inspect.signature(wrapped) == inspect.signature(raw_tool_coro)
+        hints = get_type_hints(wrapped, include_extras=True)
+        assert any(isinstance(meta, InjectedToolArg) for meta in get_args(hints["runtime"])[1:])
+        assert await wrapped("hello", runtime="rt") == ("hello", "rt")
+
+    async def test_non_stdio_skips_stdio_patch_and_tool_wrapping(self) -> None:
+        seen_during_load: list[object] = []
+
+        async def raw_tool_coro() -> str:
+            return "ok"
+
+        mock_tool = MagicMock()
+        mock_tool.coroutine = raw_tool_coro
+
+        async def fake_get_tools() -> list[object]:
+            seen_during_load.append(mcp.client.stdio.stdio_client)
+            return [mock_tool]
+
+        mock_client = MagicMock()
+        mock_client.get_tools = fake_get_tools
+
+        with patch("ollama_agent.mcp.loader.MultiServerMCPClient", return_value=mock_client):
+            tools = await connect_and_load("remote", {"transport": "http", "url": "https://mcp.example.com/mcp"})
+
+        assert seen_during_load == [_orig_stdio_client]
+        assert tools[0].coroutine is raw_tool_coro
+
+    async def test_connect_and_load_flattens_exception_group(self) -> None:
+        nested = ExceptionGroup(
+            "unhandled errors in a TaskGroup",
+            [
+                ExceptionGroup("inner", [RuntimeError("401 Unauthorized")]),
+                ValueError("bad handshake"),
+            ],
+        )
+        mock_client = MagicMock()
+        mock_client.get_tools = AsyncMock(side_effect=nested)
+
+        with (
+            patch("ollama_agent.mcp.loader.MultiServerMCPClient", return_value=mock_client),
+            pytest.raises(MCPConfigError) as cm,
+        ):
+            await connect_and_load("remote", {"transport": "http", "url": "https://mcp.example.com/mcp"})
+
+        msg = str(cm.value)
+        assert "401 Unauthorized" in msg
+        assert "bad handshake" in msg
+        assert "unhandled errors in a TaskGroup" not in msg
+
+    async def test_connect_and_load_redacts_url_secrets_in_error(self) -> None:
+        resolved_url = "https://admin:hardcoded_pass@mcp.example.com/v1/super_secret_123/mcp?api_key=super_secret_123"
+        err = ExceptionGroup(
+            "unhandled errors in a TaskGroup",
+            [
+                RuntimeError(
+                    f"401 for url '{resolved_url}' redirected to 'wss://u:pw@other.example.com/ws?token=ws_secret'."
+                )
+            ],
+        )
+        mock_client = MagicMock()
+        mock_client.get_tools = AsyncMock(side_effect=err)
+
+        # Direct call without display_target sanitizes userinfo & query on resolved and embedded URLs.
+        with (
+            patch("ollama_agent.mcp.loader.MultiServerMCPClient", return_value=mock_client),
+            pytest.raises(MCPConfigError) as direct_cm,
+        ):
+            await connect_and_load("remote", {"transport": "http", "url": resolved_url})
+
+        direct_msg = str(direct_cm.value)
+        assert "hardcoded_pass" not in direct_msg
+        assert "api_key=super_secret_123" not in direct_msg
+        assert "api_key=***" in direct_msg
+        assert "pw" not in direct_msg
+        assert "ws_secret" not in direct_msg
+        assert "wss://***@other.example.com/ws?token=***" in direct_msg
+
+        # Via load_main_mcp_tools (which passes unresolved display_target), path secrets are also redacted.
+        config_data = {
+            "mcpServers": {
+                "remote": {
+                    "type": "http",
+                    "url": "https://admin:hardcoded_pass@mcp.example.com/v1/${SECRET_TOKEN}/mcp?api_key=${SECRET_TOKEN}",
+                }
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir) / "mcp.json"
+            tmp_path.write_text(json.dumps(config_data), encoding="utf-8")
+            with (
+                patch.dict("os.environ", {"SECRET_TOKEN": "super_secret_123"}),
+                patch("ollama_agent.mcp.loader.MCP_PATH", tmp_path),
+                patch("ollama_agent.mcp.loader.MultiServerMCPClient", return_value=mock_client),
+                pytest.raises(MCPConfigError) as main_cm,
+            ):
+                await load_main_mcp_tools()
+
+        main_msg = str(main_cm.value)
+        assert "super_secret_123" not in main_msg
+        assert "hardcoded_pass" not in main_msg
+        assert "https://***@mcp.example.com/v1/${SECRET_TOKEN}/mcp?api_key=***" in main_msg
+        assert "ws_secret" not in main_msg
+
+        with (
+            patch.dict("os.environ", {"SECRET_TOKEN": "super_secret_123"}),
+            patch("ollama_agent.mcp.loader.MultiServerMCPClient", return_value=mock_client),
+        ):
+            status = await check_mcp_server("remote", config_data["mcpServers"]["remote"])
+        assert status.status == "failed"
+        assert "super_secret_123" not in status.error
+        assert "hardcoded_pass" not in status.error
+        assert "https://***@mcp.example.com/v1/${SECRET_TOKEN}/mcp?api_key=***" in status.error
+        assert "ws_secret" not in status.error
+
+    def test_build_mcp_connection_unhashable_and_invalid_transport_raises(self) -> None:
+        for bad_transport in (["http"], {"kind": "http"}, 123, None):
+            with pytest.raises(MCPConfigError, match="unsupported transport"):
+                build_mcp_connection("srv", {"url": "https://mcp.example.com/mcp", "transport": bad_transport})
+
+    def test_build_mcp_connection_invalid_timeout_and_session_kwargs_raise(self) -> None:
+        invalid_numbers: list[Any] = [True, False, 0, -5, float("nan"), float("inf"), float("-inf"), "10", None]
+        for bad in invalid_numbers:
+            with pytest.raises(MCPConfigError, match="'timeout' must be a positive number"):
+                build_mcp_connection("srv", {"url": "https://mcp.example.com/mcp", "timeout": bad})
+            with pytest.raises(MCPConfigError, match="'sse_read_timeout' must be a positive number"):
+                build_mcp_connection("srv", {"url": "https://mcp.example.com/mcp", "sse_read_timeout": bad})
+
+        for bad_kwargs in ("not-a-dict", ["a"], 42, None):
+            with pytest.raises(MCPConfigError, match="'session_kwargs' must be an object"):
+                build_mcp_connection("srv", {"url": "https://mcp.example.com/mcp", "session_kwargs": bad_kwargs})
+
+    async def test_connect_and_load_invalid_timeout_raises_mcp_config_error(self) -> None:
+        for bad in ("bad", True, 0, -1, float("inf"), None):
+            with pytest.raises(MCPConfigError, match="'timeout' must be a positive number"):
+                await connect_and_load("srv", {"transport": "http", "url": "https://mcp.example.com", "timeout": bad})
+
+    async def test_websocket_transport_validation_and_timeout_handling(self) -> None:
+        with pytest.raises(MCPConfigError, match="'headers' is not supported for websocket transport"):
+            build_mcp_connection(
+                "ws",
+                {"transport": "websocket", "url": "wss://mcp.example.com/ws", "headers": {"X-Key": "val"}},
+            )
+        with pytest.raises(MCPConfigError, match="'sse_read_timeout' is not supported for websocket transport"):
+            build_mcp_connection(
+                "ws",
+                {"transport": "websocket", "url": "wss://mcp.example.com/ws", "sse_read_timeout": 30},
+            )
+
+        conn = build_mcp_connection(
+            "ws",
+            {
+                "transport": "websocket",
+                "url": "wss://mcp.example.com/ws",
+                "timeout": 15,
+                "session_kwargs": {"client_info": "test"},
+            },
+        )
+        assert conn["transport"] == "websocket"
+        assert conn["timeout"] == 15.0
+        assert conn["session_kwargs"] == {"client_info": "test"}
+
+        mock_client = MagicMock()
+        mock_client.get_tools = AsyncMock(return_value=[])
+        seen_timeouts: list[float | None] = []
+        orig_timeout = asyncio.timeout
+
+        def spy_timeout(delay: float | None) -> asyncio.Timeout:
+            seen_timeouts.append(delay)
+            return orig_timeout(delay)
+
+        with (
+            patch("ollama_agent.mcp.loader.MultiServerMCPClient", return_value=mock_client) as mock_cls,
+            patch("ollama_agent.mcp.loader.asyncio.timeout", side_effect=spy_timeout),
+        ):
+            await connect_and_load("ws", conn)
+
+        assert seen_timeouts == [15.0]
+        passed_conn = mock_cls.call_args.args[0]["ws"]
+        assert "timeout" not in passed_conn
+        assert passed_conn == {
+            "transport": "websocket",
+            "url": "wss://mcp.example.com/ws",
+            "session_kwargs": {"client_info": "test"},
+        }
+        assert conn["timeout"] == 15.0
+
+    async def test_read_main_config_invalid_utf8_raises_mcp_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir) / "mcp.json"
+            tmp_path.write_bytes(b"\xff\xfeinvalid-utf8")
+            with (
+                patch("ollama_agent.mcp.loader.MCP_PATH", tmp_path),
+                pytest.raises(MCPConfigError, match="Failed to load MCP config"),
+            ):
+                await read_main_config()

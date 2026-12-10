@@ -11,14 +11,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from langchain_core.messages import RemoveMessage
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Overwrite
 
 from ..core import extract_text, is_pinned_skill_message
 from ..i18n import _
 from ..settings.paths import HISTORY_DB_PATH
 
-_serializer = JsonPlusSerializer()
+_serializer = JsonPlusSerializer(allowed_msgpack_modules=None)
 _READ_DB_ERR_MSG = "Failed to read history database {db_path}: {e}"
 
 
@@ -63,7 +65,7 @@ def _deserialize_messages(typ: str, val: bytes) -> tuple[list[Any], bool]:
         msg_list, is_overwrite = _unwrap_messages(_serializer.loads_typed((typ, val)))
         for msg in msg_list:
             _ = msg.type, msg.content, msg.id
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+    except (ValueError, KeyError, TypeError, AttributeError, NotImplementedError) as exc:
         raise ValueError(str(exc)) from exc
     return msg_list, is_overwrite
 
@@ -72,8 +74,25 @@ def _deserialize_checkpoint_ts(typ: str, chk: bytes) -> str:
     try:
         c = _serializer.loads_typed((typ, chk))
         return format_iso_timestamp(str(c["ts"]))
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+    except (ValueError, KeyError, TypeError, AttributeError, NotImplementedError) as exc:
         raise ValueError(str(exc)) from exc
+
+
+def _remove_message_by_id(
+    messages: list[Any],
+    id_to_index: dict[str, int],
+    msg_id: str | None,
+) -> None:
+    if msg_id == REMOVE_ALL_MESSAGES:
+        messages.clear()
+        id_to_index.clear()
+        return
+    if msg_id and msg_id in id_to_index:
+        del messages[id_to_index[msg_id]]
+        id_to_index.clear()
+        for idx, existing in enumerate(messages):
+            if existing.id:
+                id_to_index[existing.id] = idx
 
 
 def _apply_message_write(
@@ -88,12 +107,15 @@ def _apply_message_write(
         id_to_index.clear()
     for msg in msg_list:
         msg_id = msg.id
+        if isinstance(msg, RemoveMessage):
+            _remove_message_by_id(messages, id_to_index, msg_id)
+            continue
         if msg_id and msg_id in id_to_index:
             messages[id_to_index[msg_id]] = msg
-        else:
-            if msg_id:
-                id_to_index[msg_id] = len(messages)
-            messages.append(msg)
+            continue
+        if msg_id:
+            id_to_index[msg_id] = len(messages)
+        messages.append(msg)
 
 
 def load_past_user_prompts(db_path: Path = HISTORY_DB_PATH) -> list[str]:
@@ -199,7 +221,6 @@ def load_past_conversations(
         if tid in thread_timestamps:
             formatted_ts = thread_timestamps[tid]
             conversations[tid] = {
-                "timestamp": formatted_ts,
                 "formatted_date": formatted_ts,
                 "messages": msgs,
             }
@@ -312,14 +333,13 @@ def search_past_conversations_in_db(
                 {
                     "thread_id": tid,
                     "score": score,
-                    "timestamp": data["timestamp"],
                     "formatted_date": data["formatted_date"],
                     "snippets": snippets,
                     "total_messages": len(data["messages"]),
                 }
             )
 
-    scored_results.sort(key=lambda item: (item["score"], item["timestamp"]), reverse=True)
+    scored_results.sort(key=lambda item: (item["score"], item["formatted_date"]), reverse=True)
     return scored_results[:limit]
 
 

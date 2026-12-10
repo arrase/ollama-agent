@@ -6,9 +6,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import jinja2.sandbox
 import pytest
 
-from ollama_agent.core import extract_text, is_pinned_skill_message, summarize_tool_args
+from ollama_agent.core import (
+    extract_text,
+    is_pinned_skill_message,
+    render_prompt_template,
+    summarize_tool_args,
+)
 from ollama_agent.core.common import (
     QUICK_PREVIEW_LIMIT,
     atomic_write_text,
@@ -69,10 +75,19 @@ class TestCommonUtilities(unittest.TestCase):
 
     def test_shorten_collapses_and_truncates(self) -> None:
         assert shorten("line1\nline2") == "line1 line2"
+        assert shorten("a\r\nb\rc\nd") == "a b c d"
         long_text = "a" * (QUICK_PREVIEW_LIMIT + 10)
         shortened = shorten(long_text)
         assert len(shortened) == QUICK_PREVIEW_LIMIT
         assert shortened.endswith("...")
+
+    def test_render_prompt_template_preserves_characters_and_blocks_ssti(self) -> None:
+        raw = "<tag attr='1' & \"2\">"
+        rendered = render_prompt_template("Literal <>&'\" and {{ value }}", {"value": raw})
+        assert rendered == f"Literal <>&'\" and {raw}"
+
+        with pytest.raises(jinja2.sandbox.SecurityError):
+            render_prompt_template("{{ cycler.__init__.__globals__ }}", {})
 
     def test_summarize_tool_args_primary_keys(self) -> None:
         assert summarize_tool_args("execute", {"command": "pytest -q"}) == "pytest -q"

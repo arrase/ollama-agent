@@ -19,7 +19,7 @@ def list_subagents(
     if not settings.subagents:
         console.print(
             f"[yellow]{_('No subagents configured.')}[/yellow]\n"
-            f"[dim]{_('Configure subagents in {path}', path=SETTINGS_PATH)}[/dim]"
+            f"[dim]{escape(_('Configure subagents in {path}', path=SETTINGS_PATH))}[/dim]"
         )
         return
 

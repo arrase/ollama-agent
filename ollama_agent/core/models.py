@@ -4,20 +4,16 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import httpx
 import ollama
 from langchain_ollama import ChatOllama
-from ollama import ShowResponse
 from packaging.version import InvalidVersion
 from packaging.version import parse as parse_version
 from pydantic import Field
 
 from ..i18n import _
-
-if TYPE_CHECKING:
-    from ..settings.config import ModelSettings
 
 _log = logging.getLogger(__name__)
 
@@ -35,7 +31,7 @@ _EMPTY_FIELD_MSG = "{name} cannot be empty."
 _REASONING_EFFORT_RE = re.compile(r"[A-Za-z0-9_.:+-]{1,32}")
 
 
-class ExtendedShowResponse(ShowResponse):
+class ExtendedShowResponse(ollama.ShowResponse):
     """Extended ShowResponse capturing the thinking metadata advertised by Ollama."""
 
     thinking: Any = None
@@ -56,7 +52,7 @@ def get_ollama_version(base_url: str) -> str:
         response = httpx.get(url, timeout=5.0)
         response.raise_for_status()
         data = response.json()
-    except (httpx.HTTPError, OSError, ValueError) as exc:
+    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
         raise ModelCapabilityError(
             _("Could not connect to Ollama at '{base_url}': {exc}", base_url=base_url, exc=exc)
         ) from exc
@@ -104,6 +100,7 @@ def check_ollama_version(base_url: str) -> str:
 
 
 OLLAMA_HTTP_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
+OLLAMA_CHAT_TIMEOUT = httpx.Timeout(None, connect=5.0)
 
 
 def create_ollama_async_client(base_url: str) -> ollama.AsyncClient:
@@ -155,6 +152,15 @@ def _model_context_length(model_info: dict[str, Any]) -> int | None:
     return max(values, default=None)
 
 
+def _extract_capabilities(model: str, show_info: ExtendedShowResponse) -> set[str]:
+    caps = show_info.capabilities
+    if isinstance(caps, list):
+        return {str(c).lower() for c in caps}
+    raise ModelCapabilityError(
+        _("Unexpected capabilities format for model '{model}': {type}", model=model, type=type(caps).__name__)
+    )
+
+
 async def get_model_capabilities(
     model: str,
     base_url: str,
@@ -163,12 +169,7 @@ async def get_model_capabilities(
 ) -> set[str]:
     """Extract capabilities for a model."""
     response = show_info if show_info is not None else await _show_model(model, base_url)
-    caps = response.capabilities
-    if isinstance(caps, list):
-        return {str(c).lower() for c in caps}
-    raise ModelCapabilityError(
-        _("Unexpected capabilities format for model '{model}': {type}", model=model, type=type(caps).__name__)
-    )
+    return _extract_capabilities(model, response)
 
 
 async def model_supports_tools(
@@ -217,15 +218,14 @@ def parse_context_window_input(value: int | str) -> int | str:
 
 def resolve_context_window(
     model: str,
-    context_window: int | str | None,
+    context_window: int | str,
     *,
     show_info: ExtendedShowResponse,
 ) -> int:
     """Resolve the effective context window for a model."""
-    if context_window is not None:
-        parsed = parse_context_window_input(context_window)
-        if isinstance(parsed, int):
-            return parsed
+    parsed = parse_context_window_input(context_window)
+    if isinstance(parsed, int):
+        return parsed
 
     if isinstance(show_info.modelinfo, dict) and (resolved := _model_context_length(show_info.modelinfo)):
         return resolved
@@ -250,13 +250,18 @@ def format_thinking_value(val: object) -> str:
     return str(val)
 
 
+def _has_thinking_values(thinking_cfg: dict[str, Any]) -> bool:
+    raw_values = thinking_cfg.get("values")
+    return isinstance(raw_values, (list, tuple)) and bool(raw_values)
+
+
 def _first_enabled_thinking_value(values: list[Any], *, default: bool | str | None) -> bool | str | None:
-    if default is not False:
+    if default is not False and default is not None:
         return default
     for val in values:
         if val is not False and val is not None:
             return val if isinstance(val, bool) else str(val)
-    return default
+    return None
 
 
 def _match_thinking_effort(
@@ -283,7 +288,9 @@ def _match_thinking_effort(
             return True, str(v), None
 
     if is_on:
-        return True, _first_enabled_thinking_value(values, default=default), None
+        enabled = _first_enabled_thinking_value(values, default=default)
+        if enabled is not None:
+            return True, enabled, None
 
     if is_off:
         return (
@@ -307,10 +314,9 @@ def _match_thinking_effort(
     )
 
 
-async def resolve_ollama_reasoning(
+def resolve_ollama_reasoning(
     model: str,
     effort: str,
-    base_url: str,
     *,
     show_info: ExtendedShowResponse,
 ) -> bool | str | None:
@@ -319,16 +325,16 @@ async def resolve_ollama_reasoning(
     effort_lower = effort.lower()
     is_default = effort_lower in ("default", "hide")
 
-    if thinking_cfg is not None:
-        if is_default:
-            default_val: bool | str | None = thinking_cfg.get("default")
-            return default_val
+    if thinking_cfg is not None and is_default:
+        default_val: bool | str | None = thinking_cfg.get("default")
+        return default_val
+    if thinking_cfg is not None and _has_thinking_values(thinking_cfg):
         matched, resolved, msg = _match_thinking_effort(effort, thinking_cfg, model)
         if not matched and msg is not None:
             _log.warning(msg)
         return resolved
 
-    if "thinking" not in await get_model_capabilities(model, base_url, show_info=show_info):
+    if "thinking" not in _extract_capabilities(model, show_info):
         return None
 
     if is_default or effort_lower in REASONING_ON_VALUES:
@@ -418,12 +424,19 @@ class OllamaChatModel(ChatOllama):
             options["presence_penalty"] = self.presence_penalty
         return params
 
+    async def aclose(self) -> None:
+        """Close the underlying async and sync Ollama HTTP clients."""
+        try:
+            await self._async_client.close()  # type: ignore[no-untyped-call]
+        finally:
+            self._client.close()  # type: ignore[no-untyped-call]
+
 
 async def create_ollama_chat_model(
     *,
     model: str,
     base_url: str,
-    context_window: int | str | None,
+    context_window: int | str,
     reasoning_effort: str,
     temperature: float | None = None,
     top_p: float | None = None,
@@ -437,7 +450,7 @@ async def create_ollama_chat_model(
     host = base_url.rstrip("/")
     validated_effort = validate_reasoning_effort(reasoning_effort)
     resolved_show_info = show_info if show_info is not None else await _show_model(model, host)
-    reasoning = await resolve_ollama_reasoning(model, validated_effort, host, show_info=resolved_show_info)
+    reasoning = resolve_ollama_reasoning(model, validated_effort, show_info=resolved_show_info)
     num_ctx = resolve_context_window(model, context_window, show_info=resolved_show_info)
     resolved_params = resolve_model_parameters(
         temperature=temperature,
@@ -454,6 +467,7 @@ async def create_ollama_chat_model(
         "model": model,
         "num_ctx": num_ctx,
         "profile": {"max_input_tokens": num_ctx},
+        "client_kwargs": {"timeout": OLLAMA_CHAT_TIMEOUT},
         "effective_params": resolved_params,
         "show_info": resolved_show_info,
     }
@@ -462,29 +476,6 @@ async def create_ollama_chat_model(
     if reasoning is not None:
         kwargs["reasoning"] = reasoning
     return OllamaChatModel(**kwargs)
-
-
-async def build_model_from_settings(
-    ms: ModelSettings,
-    *,
-    name: str | None = None,
-    context_window: int | str | None = None,
-    show_info: ExtendedShowResponse | None = None,
-) -> OllamaChatModel:
-    """Build an OllamaChatModel from ModelSettings with optional overrides."""
-    return await create_ollama_chat_model(
-        model=name or ms.name,
-        base_url=ms.base_url,
-        context_window=context_window if context_window is not None else ms.context_window,
-        reasoning_effort=ms.reasoning_effort,
-        temperature=ms.temperature,
-        top_p=ms.top_p,
-        top_k=ms.top_k,
-        min_p=ms.min_p,
-        presence_penalty=ms.presence_penalty,
-        repeat_penalty=ms.repeat_penalty,
-        show_info=show_info,
-    )
 
 
 def validate_reasoning_effort(effort: object) -> str:
@@ -522,13 +513,14 @@ def validate_and_normalize_effort(
     Returns ``(normalized_effort, message)`` where ``normalized_effort`` is None when
     rejected and ``message`` is the localized warning/error string.
     """
-    norm_effort = effort.strip()
-    if not norm_effort:
-        return None, _(_EMPTY_FIELD_MSG, name=_REASONING_EFFORT_NAME)
+    try:
+        norm_effort = validate_reasoning_effort(effort)
+    except ValueError as exc:
+        return None, str(exc)
     effort_lower = norm_effort.lower()
     if effort_lower in ("default", "hide"):
         return effort_lower, None
-    if not (thinking_cfg and thinking_cfg.get("values")):
+    if thinking_cfg is None or not _has_thinking_values(thinking_cfg):
         return norm_effort, None
 
     matched, resolved, msg = _match_thinking_effort(norm_effort, thinking_cfg, model_name)

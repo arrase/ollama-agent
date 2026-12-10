@@ -31,7 +31,6 @@ from ollama_agent.agent.builtin_tools import reset_tool_state  # noqa: E402
 from ollama_agent.core import OllamaChatModel  # noqa: E402
 from ollama_agent.i18n import set_locale  # noqa: E402
 from ollama_agent.interfaces.commands.dispatch import REPLEnvironment  # noqa: E402
-from ollama_agent.interfaces.tui import OllamaREPL  # noqa: E402
 from ollama_agent.settings import HITLSettings  # noqa: E402
 
 
@@ -162,9 +161,7 @@ def make_mock_repl(**overrides: Any) -> MagicMock:
     repl.runtime = make_mock_runtime()
     repl.console = recording_console()
     repl._rag_ctx = None
-    repl._handle_new_session.side_effect = lambda: OllamaREPL._handle_new_session(repl)
-    repl._handle_queue_cmd.side_effect = lambda args: OllamaREPL._handle_queue_cmd(repl, args)
-    repl._handle_queue_rm.side_effect = lambda queue, pos_str: OllamaREPL._handle_queue_rm(repl, queue, pos_str)
+    repl.active_rag_database = None
     for name, value in overrides.items():
         setattr(repl, name, value)
     return repl
@@ -186,9 +183,6 @@ def make_repl_environment(**overrides: Any) -> REPLEnvironment:
         "skills_ctx": MagicMock(),
         "get_rag_ctx": MagicMock(),
         "console": recording_console(),
-        "handle_yolo": lambda _: None,
-        "handle_stealth": lambda _: None,
-        "handle_queue": lambda _: None,
     }
     kwargs.update(overrides)
     return REPLEnvironment(**kwargs)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import io
 import os
 import tempfile
 import unittest
@@ -9,7 +11,10 @@ from unittest.mock import patch
 import jinja2
 import pytest
 
-from ollama_agent.core import render_prompt_template
+from ollama_agent.core import ExtendedShowResponse, render_prompt_template
+from ollama_agent.interfaces.cli import create_argument_parser
+from ollama_agent.main import _apply_cli_overrides, main
+from ollama_agent.settings import build_model_from_settings, validate_sampling_param
 from ollama_agent.settings.config import (
     HITLSettings,
     LangSmithSettings,
@@ -293,7 +298,8 @@ class TestConfigManagement(unittest.TestCase):
             instructions_path=inst_path,
         )
         assert len(msgs_all) == 2
-        assert load_settings(self.settings_file).model.name == ""
+        loaded = load_settings(self.settings_file)
+        assert loaded.model.name == ""
         assert "CORE OBJECTIVE" in inst_path.read_text(encoding="utf-8")
 
     def test_settings_from_dict_rejects_unknown_root_keys(self) -> None:
@@ -481,7 +487,8 @@ class TestConfigManagement(unittest.TestCase):
         rag_valid = Settings.from_dict({"rag": {"score_threshold": 0.65}})
         assert rag_valid.rag.score_threshold == 0.65
         save_settings(rag_valid, self.settings_file)
-        assert load_settings(self.settings_file).rag.score_threshold == 0.65
+        loaded_rag = load_settings(self.settings_file)
+        assert loaded_rag.rag.score_threshold == 0.65
         assert RAGSettings(score_threshold=0).score_threshold == 0
         assert RAGSettings(score_threshold=1.0).score_threshold == 1.0
 
@@ -513,6 +520,108 @@ class TestConfigManagement(unittest.TestCase):
         assert not inst_file.exists()
         assert not mem_file.exists()
         assert list(Path(self.temp_dir.name).glob("*.tmp")) == []
+
+    def test_reasoning_effort_accepts_unquoted_yaml_booleans_and_rejects_invalid(self) -> None:
+        for yaml_val, expected in (("false", "false"), ("off", "false"), ("true", "true"), ("on", "true")):
+            with self.subTest(yaml_val=yaml_val):
+                self.settings_file.write_text(f"model:\n  reasoning_effort: {yaml_val}\n", encoding="utf-8")
+                loaded = load_settings(self.settings_file)
+                assert loaded.model.reasoning_effort == expected
+
+        for bad_val in (123, None, "", "   ", "invalid effort"):
+            with self.subTest(bad_val=bad_val), pytest.raises(ValueError):
+                Settings.from_dict({"model": {"reasoning_effort": bad_val}})
+
+    def test_reset_config_system_prompt_is_atomic_and_default_instructions_updated(self) -> None:
+        inst_file = Path(self.temp_dir.name) / "instructions.md"
+        inst_file.write_text("My custom prompt", encoding="utf-8")
+
+        with patch("os.replace", side_effect=OSError("disk full")), pytest.raises(OSError):
+            reset_config("system-prompt", settings_path=self.settings_file, instructions_path=inst_file)
+
+        assert inst_file.read_text(encoding="utf-8") == "My custom prompt"
+        assert list(Path(self.temp_dir.name).glob("*.tmp")) == []
+
+        reset_config("system-prompt", settings_path=self.settings_file, instructions_path=inst_file)
+        restored = inst_file.read_text(encoding="utf-8")
+        assert "`context` field" not in restored
+        assert "retrieved passages" in restored
+
+    def test_validate_sampling_param(self) -> None:
+        assert validate_sampling_param("temperature", 0.7) == ("temperature", 0.7)
+        assert validate_sampling_param("  TEMPERATURE ", "1.5") == ("temperature", 1.5)
+        assert validate_sampling_param("repetition_penalty", "1.2") == ("repeat_penalty", 1.2)
+        assert validate_sampling_param("top_k", 40) == ("top_k", 40)
+        assert validate_sampling_param("top_k", "40") == ("top_k", 40)
+
+        with pytest.raises(ValueError, match="Unknown parameter"):
+            validate_sampling_param("bogus", 0.5)
+        for param, bad_val in (
+            ("temperature", True),
+            ("top_k", False),
+            ("top_k", 1.5),
+            ("top_k", "1.5"),
+            ("temperature", "not_a_number"),
+        ):
+            with self.subTest(param=param, value=bad_val), pytest.raises(ValueError, match="Invalid value"):
+                validate_sampling_param(param, bad_val)
+        for param, out_val in (
+            ("temperature", -0.1),
+            ("temperature", 2.5),
+            ("temperature", float("nan")),
+            ("temperature", float("inf")),
+            ("top_k", -1),
+            ("presence_penalty", -2.5),
+        ):
+            with self.subTest(param=param, value=out_val), pytest.raises(ValueError, match="must be between"):
+                validate_sampling_param(param, out_val)
+
+    def test_build_model_from_settings_exported_from_settings(self) -> None:
+        show_info = ExtendedShowResponse(
+            model_info={"llama.context_length": 16384},
+            parameters="",
+            modelfile="",
+            capabilities=["tools"],
+        )
+        ms = ModelSettings(name="llama3:8b", context_window=8192, temperature=0.5)
+        model = asyncio.run(
+            build_model_from_settings(ms, name="override:8b", context_window="max", show_info=show_info)
+        )
+        assert model.model == "override:8b"
+        assert model.num_ctx == 16384
+        assert model.temperature == 0.5
+        asyncio.run(model.aclose())
+
+    def test_cli_overrides_and_main_reject_empty_flags(self) -> None:
+        parser = create_argument_parser()
+
+        # Model flag is stripped when valid
+        settings = Settings()
+        _apply_cli_overrides(settings, parser.parse_args(["-m", "  llama3:8b  "]))
+        assert settings.model.name == "llama3:8b"
+
+        # Empty/whitespace --model and --effort are rejected
+        for argv in (["-m", ""], ["-m", "   "], ["-e", ""], ["-e", "   "]):
+            empty_settings = Settings()
+            parsed_args = parser.parse_args(argv)
+            with self.subTest(argv=argv), pytest.raises(ValueError, match="cannot be empty"):
+                _apply_cli_overrides(empty_settings, parsed_args)
+
+        # Empty/whitespace --prompt and subcommand + empty --prompt fail with argparse exit 2
+        for argv in (
+            ["ollama-agent", "--prompt", ""],
+            ["ollama-agent", "--prompt", "   "],
+            ["ollama-agent", "task", "list", "--prompt", ""],
+        ):
+            with (
+                self.subTest(argv=argv),
+                patch("sys.argv", argv),
+                patch("ollama_agent.main.set_locale"),
+                patch("sys.stderr", new_callable=io.StringIO),
+                pytest.raises(SystemExit) as exc_info,
+            ):
+                main()
+            assert exc_info.value.code == 2
 
 
 if __name__ == "__main__":

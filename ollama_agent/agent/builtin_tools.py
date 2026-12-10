@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from contextvars import ContextVar
-from dataclasses import dataclass
 from typing import Annotated
 
 from langchain_core.messages import ToolMessage
@@ -20,48 +19,33 @@ from .episodic_memory import (
     search_past_conversations_in_db,
 )
 
-
-@dataclass(slots=True)
-class RuntimeToolState:
-    """Per-context runtime state shared with built-in tools."""
-
-    tool_timeout: int = 30
-    active_thread_id: str = ""
-
-
-_DEFAULT_TOOL_STATE = RuntimeToolState()
-_TOOL_STATE: ContextVar[RuntimeToolState] = ContextVar("ollama_agent_tool_state", default=_DEFAULT_TOOL_STATE)
-
-
-def get_tool_state() -> RuntimeToolState:
-    """Return the active runtime tool state for the current execution context."""
-    return _TOOL_STATE.get()
+_TOOL_TIMEOUT: ContextVar[int] = ContextVar("ollama_agent_tool_timeout", default=30)
+_ACTIVE_THREAD_ID: ContextVar[str] = ContextVar("ollama_agent_active_thread_id", default="")
 
 
 def reset_tool_state() -> None:
     """Reset the active runtime tool state back to defaults."""
-    state = _TOOL_STATE.get()
-    state.tool_timeout = 30
-    state.active_thread_id = ""
+    _TOOL_TIMEOUT.set(30)
+    _ACTIVE_THREAD_ID.set("")
     set_rag_manager(None)
 
 
 def set_tool_timeout(timeout: int) -> None:
     if timeout <= 0:
         raise ValueError(_("Tool timeout must be greater than 0, got {timeout_s}", timeout_s=timeout))
-    get_tool_state().tool_timeout = timeout
+    _TOOL_TIMEOUT.set(timeout)
 
 
 def get_tool_timeout() -> int:
-    return get_tool_state().tool_timeout
+    return _TOOL_TIMEOUT.get()
 
 
 def set_active_thread_id(thread_id: str) -> None:
-    get_tool_state().active_thread_id = thread_id
+    _ACTIVE_THREAD_ID.set(thread_id)
 
 
 def get_active_thread_id() -> str:
-    return get_tool_state().active_thread_id
+    return _ACTIVE_THREAD_ID.get()
 
 
 @tool
@@ -134,11 +118,9 @@ BUILTIN_TOOLS: list[BaseTool] = [search_past_conversations]
 
 __all__ = [
     "BUILTIN_TOOLS",
-    "RuntimeToolState",
     "ask_user",
     "get_active_thread_id",
     "get_rag_manager",
-    "get_tool_state",
     "get_tool_timeout",
     "rag_search",
     "reset_tool_state",

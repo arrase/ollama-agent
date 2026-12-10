@@ -122,7 +122,7 @@ def prepare_task_run(
     tid, task = ctx.resolve_task(task_id)
     try:
         rendered_prompt = task.render(variables)
-    except (ValueError, TemplateError) as exc:
+    except (ValueError, TypeError, TemplateError) as exc:
         raise TaskError(str(exc)) from exc
     return tid, task, rendered_prompt
 

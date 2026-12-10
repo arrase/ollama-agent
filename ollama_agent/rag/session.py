@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 from collections.abc import AsyncIterator
-from contextvars import ContextVar
-from dataclasses import dataclass
 
 from rich.console import Console
 
@@ -14,24 +11,18 @@ from ..settings import Settings
 from .commands import RAGContext, load_rag_database
 from .manager import RAGManager
 
-
-@dataclass(slots=True)
-class _ActiveRAGState:
-    manager: RAGManager | None = None
-
-
-_DEFAULT_RAG_STATE = _ActiveRAGState()
-_RAG_STATE: ContextVar[_ActiveRAGState] = ContextVar("ollama_agent_rag_state", default=_DEFAULT_RAG_STATE)
+_rag_manager: RAGManager | None = None
 
 
 def set_rag_manager(mgr: RAGManager | None) -> None:
-    """Set the active RAG manager for the current execution context."""
-    _RAG_STATE.get().manager = mgr
+    """Set the active RAG manager for the current process."""
+    global _rag_manager
+    _rag_manager = mgr
 
 
 def get_rag_manager() -> RAGManager | None:
-    """Return the active RAG manager for the current execution context."""
-    return _RAG_STATE.get().manager
+    """Return the active RAG manager, or ``None`` if none is registered."""
+    return _rag_manager
 
 
 @contextlib.asynccontextmanager
@@ -47,13 +38,15 @@ async def open_rag_session(
         rag_manager=rag_manager,
         console=console if console is not None else Console(),
     )
+    previous: RAGManager | None = None
     registered = False
     try:
-        await asyncio.to_thread(load_rag_database, rag_ctx, db_name)
+        await load_rag_database(rag_ctx, db_name)
+        previous = get_rag_manager()
         set_rag_manager(rag_manager)
         registered = True
         yield rag_manager
     finally:
         if registered:
-            set_rag_manager(None)
+            set_rag_manager(previous)
         await rag_manager.aclose()

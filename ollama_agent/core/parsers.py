@@ -57,7 +57,7 @@ class ThinkTagParser:
         if not at_line_start or end - start < self._fence_len:
             return end
         rest_end = end
-        while rest_end < len(text) and text[rest_end] in " \t":
+        while rest_end < len(text) and text[rest_end] in " \t\r":
             rest_end += 1
         if rest_end == len(text):
             self._buffer = text[start:]
@@ -66,14 +66,20 @@ class ThinkTagParser:
             self._fence_len = 0
         return end
 
-    def _open_code(self, text: str, end: int, count: int, *, at_line_start: bool) -> None:
-        if at_line_start and count >= _MIN_FENCE_TICKS:
-            newline_pos = text.find("\n", end)
-            line_rest = text[end:] if newline_pos == -1 else text[end:newline_pos]
-            if "`" not in line_rest:
-                self._fence_len = count
-                return
-        self._inline_ticks = count
+    def _open_code(self, text: str, start: int, end: int, count: int, *, at_line_start: bool) -> int | None:
+        if not at_line_start or count < _MIN_FENCE_TICKS:
+            self._inline_ticks = count
+            return end
+        newline_pos = text.find("\n", end)
+        line_rest = text[end:] if newline_pos == -1 else text[end:newline_pos]
+        if "`" in line_rest:
+            self._inline_ticks = count
+            return end
+        if newline_pos == -1:
+            self._buffer = text[start:]
+            return None
+        self._fence_len = count
+        return end
 
     def _handle_backticks(self, text: str, start: int) -> int | None:
         end = start
@@ -85,16 +91,19 @@ class ThinkTagParser:
 
         count = end - start
         at_line_start = self._line_start
-        self._line_start = False
 
         if self._fence_len > 0:
-            return self._consume_fence_close(text, start, end, at_line_start=at_line_start)
-        if self._inline_ticks > 0:
+            next_pos = self._consume_fence_close(text, start, end, at_line_start=at_line_start)
+        elif self._inline_ticks > 0:
             if count == self._inline_ticks:
                 self._inline_ticks = 0
-            return end
-        self._open_code(text, end, count, at_line_start=at_line_start)
-        return end
+            next_pos = end
+        else:
+            next_pos = self._open_code(text, start, end, count, at_line_start=at_line_start)
+
+        if next_pos is not None:
+            self._line_start = False
+        return next_pos
 
     def _handle_lt(self, text: str, pos: int, out: list[str], deltas: list[tuple[str, str]]) -> int | None:
         tag = "</think>" if self.in_think else "<think>"
@@ -116,7 +125,7 @@ class ThinkTagParser:
         if not chunk:
             return
         out.append(chunk)
-        if self._line_start and chunk.strip(" \t"):
+        if self._line_start and chunk.strip(" \t\r"):
             self._line_start = False
 
     def _consume_token(self, text: str, pos: int, out: list[str], deltas: list[tuple[str, str]]) -> int | None:

@@ -6,6 +6,7 @@ Renderers consume those payloads.
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -33,14 +34,17 @@ async def stream_agent_events(
     try:
         while True:
             interrupt_event: dict[str, Any] | None = None
-            async for event in runtime.run_streamed(current_prompt, pinned_skills=current_pinned):
-                etype = event["type"]
-                if etype == "interrupt":
-                    interrupt_event = event
-                    continue
-                if etype == "error":
-                    completed = False
-                renderer.on_event(event)
+            async with contextlib.aclosing(
+                runtime.run_streamed(current_prompt, pinned_skills=current_pinned)
+            ) as events:
+                async for event in events:
+                    etype = event["type"]
+                    if etype == "interrupt":
+                        interrupt_event = event
+                        continue
+                    if etype == "error":
+                        completed = False
+                    renderer.on_event(event)
 
             if interrupt_event is not None:
                 resume_map = await renderer.handle_interrupt(interrupt_event, runtime)

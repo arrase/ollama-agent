@@ -26,14 +26,15 @@ def resolve_unique_match(
     error: type[E],
 ) -> tuple[str, T]:
     """Return the only match for *prefix* or raise the matching domain error."""
+    cleaned = prefix.strip()
     if len(matches) == 1:
         return matches[0]
     if not matches:
-        raise error(_("{label} not found: {prefix}", label=label, prefix=prefix))
+        raise error(_("{label} not found: {prefix}", label=label, prefix=cleaned))
     for item in matches:
-        if item[0] == prefix:
+        if item[0] == cleaned:
             return item
-    raise error(_("Ambiguous prefix: {name} -> {matches}", name=prefix, matches=", ".join(m[0] for m in matches)))
+    raise error(_("Ambiguous prefix: {name} -> {matches}", name=cleaned, matches=", ".join(m[0] for m in matches)))
 
 
 def resolve_from_matches(

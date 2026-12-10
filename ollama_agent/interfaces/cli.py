@@ -343,10 +343,6 @@ def run_prompt_session(
                 await stack.enter_async_context(open_rag_session(settings, args.rag))
             return await run_non_interactive(runtime, args.prompt)
 
-    try:
-        completed = asyncio.run(_run())
-    except KeyboardInterrupt:
-        raise SystemExit(130) from None
-
+    completed = asyncio.run(_run())
     if not completed:
         raise SystemExit(1)

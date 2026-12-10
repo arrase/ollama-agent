@@ -20,6 +20,7 @@ from ollama_agent.tasks.commands import (
     delete_task,
     list_tasks,
     parse_var_assignments,
+    prepare_task_run,
     run_task,
 )
 from ollama_agent.tasks.manager import Task, TaskInput, TaskManager
@@ -326,3 +327,15 @@ class TestTasksCommands(unittest.IsolatedAsyncioTestCase):
 
         with pytest.raises(TaskError):
             await run_task(self.ctx, "syntax-task")
+
+    def test_prepare_task_run_template_type_error_raises_task_error(self) -> None:
+        task = Task(
+            title="Type Error Task",
+            prompt="Next: {{ count + 1 }}",
+            model="gemma4:26b",
+            inputs={"count": TaskInput(type="number")},
+        )
+        self.mgr.save("type-error-task", task)
+
+        with pytest.raises(TaskError):
+            prepare_task_run(self.ctx, "type-error-task")

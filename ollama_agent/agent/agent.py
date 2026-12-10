@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
+import inspect
 import logging
 import uuid
 from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Self, cast
 
+import yaml
 from deepagents import FilesystemPermission, create_deep_agent
 from deepagents.backends.protocol import BackendProtocol
 from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT
@@ -24,7 +27,6 @@ from ..core import (
     OllamaChatModel,
     PromptProcessingError,
     ThinkTagParser,
-    build_model_from_settings,
     ensure_model_supports_tools,
     parse_context_window_input,
     process_prompt_mentions,
@@ -32,14 +34,17 @@ from ..core import (
     validate_reasoning_effort,
 )
 from ..i18n import _
-from ..mcp.loader import load_main_mcp_tools
+from ..mcp.loader import MCPConfigError, load_main_mcp_tools
 from ..settings import (
     HISTORY_DB_PATH,
+    SETTINGS_PATH,
     Settings,
+    build_model_from_settings,
     load_instructions,
+    load_settings,
     save_settings,
+    validate_sampling_param,
 )
-from ..settings.config import SAMPLING_PARAM_BOUNDS
 from .backends import (
     build_backends_and_memory,
     collect_paused_tool_call_ids,
@@ -116,6 +121,7 @@ class AgentRuntime:
     model: OllamaChatModel | None = field(default=None, init=False, repr=False)
     graph: Any = field(default=None, init=False, repr=False)
     _paused_tool_call_ids: set[str] = field(default_factory=set, init=False, repr=False)
+    _owned_models: list[OllamaChatModel] = field(default_factory=list, init=False, repr=False)
     _checkpointer: AsyncSqliteSaver | None = field(default=None, init=False, repr=False)
     _memory_checkpointer: MemorySaver | None = field(default=None, init=False, repr=False)
     _checkpointer_stack: contextlib.AsyncExitStack = field(
@@ -169,14 +175,71 @@ class AgentRuntime:
             self._paused_tool_call_ids.add(tool_call_id)
         return True
 
-    async def reload(self) -> None:
+    @staticmethod
+    async def _close_models(models: Sequence[OllamaChatModel]) -> None:
+        async with contextlib.AsyncExitStack() as stack:
+            for model in models:
+                aclose = getattr(model, "aclose", None)
+                if inspect.iscoroutinefunction(aclose):
+                    stack.push_async_callback(aclose)
+
+    async def _close_completed_task_models(
+        self,
+        model_task: asyncio.Task[OllamaChatModel] | None,
+        subagents_task: asyncio.Task[list[dict[str, Any]]] | None,
+    ) -> None:
+        orphan_models: list[OllamaChatModel] = []
+        if (
+            model_task is not None
+            and model_task.done()
+            and not model_task.cancelled()
+            and model_task.exception() is None
+        ):
+            orphan_models.append(model_task.result())
+        if (
+            subagents_task is not None
+            and subagents_task.done()
+            and not subagents_task.cancelled()
+            and subagents_task.exception() is None
+        ):
+            orphan_models.extend(sa["model"] for sa in subagents_task.result() if "model" in sa)
+        await self._close_models(orphan_models)
+
+    async def _build_and_verify_model(self) -> OllamaChatModel:
+        ms = self.settings.model
+        built = await build_model_from_settings(ms)
+        try:
+            await ensure_model_supports_tools(ms.name, ms.base_url, show_info=built.show_info)
+        except BaseException:
+            await self._close_models([built])
+            raise
+        return built
+
+    async def reload(self, *, refresh_subagents: bool = False) -> None:
         """Tear down existing resources and rebuild the agent graph.
 
         Serialised on ``_init_lock`` because ``/model``, ``/effort``, ``/context``,
         ``/stealth`` and ``/rag`` all rebuild concurrently with lazy initialisation.
         """
         async with self._init_lock:
-            self.graph = await self._build_graph()
+            if not refresh_subagents:
+                self.graph = await self._build_graph()
+                return
+            try:
+                disk = await asyncio.to_thread(load_settings)
+            except (OSError, ValueError, yaml.YAMLError) as exc:
+                raise MCPConfigError(
+                    _("Failed to load MCP config {config_path}: {exc}", config_path=SETTINGS_PATH, exc=exc)
+                ) from exc
+            prev_subagents = self.settings.subagents
+            self.settings.subagents = disk.subagents
+            try:
+                self.graph = await self._build_graph()
+            except BaseException:
+                self.settings.subagents = prev_subagents
+                raise
+            if self.persisted_settings is not None:
+                self.persisted_settings.subagents = copy.deepcopy(self.settings.subagents)
 
     async def _build_graph(self) -> Any:  # noqa: ANN401
         ms = self.settings.model
@@ -210,57 +273,69 @@ class AgentRuntime:
                 show_info=resolved_model.show_info,
             )
 
-        # TaskGroup cancels siblings when one fails: a bad subagent config must not
-        # leave MCP stdio subprocesses starting up in the background.
+        # TaskGroup cancels siblings when one fails: a bad main model or subagent
+        # config must not leave MCP stdio subprocesses starting up in the background.
+        model_task: asyncio.Task[OllamaChatModel] | None = None
+        subagents_task: asyncio.Task[list[dict[str, Any]]] | None = None
         try:
             async with asyncio.TaskGroup() as tg:
-                model_task = tg.create_task(build_model_from_settings(ms))
+                model_task = tg.create_task(self._build_and_verify_model())
                 mcp_task = tg.create_task(load_main_mcp_tools())
                 subagents_task = tg.create_task(_build_subagents_after_model(model_task))
-        except ExceptionGroup as eg:
-            raise eg.exceptions[0] from None
+        except BaseException as exc:
+            await self._close_completed_task_models(model_task, subagents_task)
+            if isinstance(exc, ExceptionGroup):
+                raise exc.exceptions[0] from None
+            raise
 
         model, mcp_tools, subagents = model_task.result(), mcp_task.result(), subagents_task.result()
-        await ensure_model_supports_tools(ms.name, ms.base_url, show_info=model.show_info)
-        await asyncio.to_thread(ensure_agent_dirs)
-        checkpointer = self._get_memory_checkpointer() if self.stealth_mode else await self._sqlite_checkpointer()
+        new_models: list[OllamaChatModel] = [model, *(sa["model"] for sa in subagents if "model" in sa)]
+        try:
+            await asyncio.to_thread(ensure_agent_dirs)
+            checkpointer = self._get_memory_checkpointer() if self.stealth_mode else await self._sqlite_checkpointer()
 
-        interrupt_on = build_interrupt_config(
-            mcp_tools,
-            should_interrupt_tool,
-            should_interrupt_ask_user=self._should_interrupt_ask_user,
-            tool_overrides=self.settings.hitl.tools,
-            include_ask_user=ask_enabled,
-            fs_interrupt_configs=bundle.fs_interrupt_configs,
-            paused_tool_call_ids=self._paused_tool_call_ids,
-        )
+            interrupt_on = build_interrupt_config(
+                mcp_tools,
+                should_interrupt_tool,
+                should_interrupt_ask_user=self._should_interrupt_ask_user,
+                tool_overrides=self.settings.hitl.tools,
+                include_ask_user=ask_enabled,
+                fs_interrupt_configs=bundle.fs_interrupt_configs,
+                paused_tool_call_ids=self._paused_tool_call_ids,
+            )
 
-        rag_mgr = get_rag_manager()
-        rag_tools = [rag_search] if rag_mgr and rag_mgr.current_database else []
-        interactive_tools = [ask_user] if ask_enabled else []
-        tools: list[Any] = [*BUILTIN_TOOLS, *interactive_tools, *rag_tools, *mcp_tools]
-        graph = create_deep_agent(
-            model=model,
-            tools=tools,
-            system_prompt=instructions,
-            backend=bundle.backend,
-            memory=bundle.memory_sources,
-            skills=cast("Any", SKILL_ROOTS),
-            permissions=bundle.permissions,
-            checkpointer=checkpointer,
-            middleware=[
-                create_summarization_tool_middleware(model, bundle.backend),
-                stream_tool_events_mw,
-                bundle.memory_mw,
-            ],
-            name="ollama-agent",
-            interrupt_on=interrupt_on,
-            subagents=cast("Any", _assemble_subagents(subagents, bundle.memory_mw)),
-        )
+            rag_mgr = get_rag_manager()
+            rag_tools = [rag_search] if rag_mgr and rag_mgr.current_database else []
+            interactive_tools = [ask_user] if ask_enabled else []
+            tools: list[Any] = [*BUILTIN_TOOLS, *interactive_tools, *rag_tools, *mcp_tools]
+            graph = create_deep_agent(
+                model=model,
+                tools=tools,
+                system_prompt=instructions,
+                backend=bundle.backend,
+                memory=bundle.memory_sources,
+                skills=cast(Any, SKILL_ROOTS),
+                permissions=bundle.permissions,
+                checkpointer=checkpointer,
+                middleware=[
+                    create_summarization_tool_middleware(model, bundle.backend),
+                    stream_tool_events_mw,
+                    bundle.memory_mw,
+                ],
+                name="ollama-agent",
+                interrupt_on=interrupt_on,
+                subagents=cast(Any, _assemble_subagents(subagents, bundle.memory_mw)),
+            )
+        except BaseException:
+            await self._close_models(new_models)
+            raise
 
+        previous_models = self._owned_models
         self.model = model
+        self._owned_models = new_models
         self.effective_context_window = model.num_ctx
         self.effective_model_params = model.effective_params
+        await self._close_models(previous_models)
         return graph
 
     def _get_memory_checkpointer(self) -> MemorySaver:
@@ -346,8 +421,9 @@ class AgentRuntime:
         if mode == "messages" and not ns:
             chunk, _ = event
             meta = chunk.response_metadata
-            if "prompt_eval_count" in meta:
-                self.last_context_tokens = int(meta.get("eval_count", 0)) + int(meta["prompt_eval_count"])
+            prompt_tokens = meta.get("prompt_eval_count")
+            if prompt_tokens is not None:
+                self.last_context_tokens = int(meta.get("eval_count") or 0) + int(prompt_tokens)
             return parser.process_chunk(chunk, hide_reasoning=hide_reasoning)
         return []
 
@@ -401,7 +477,7 @@ class AgentRuntime:
     async def get_pending_interrupts(self, thread_id: str) -> tuple[Interrupt[Any], ...]:
         """Return pending interrupts for *thread_id* and seed paused tool-call IDs."""
         graph = await self.ensure_graph()
-        state: StateSnapshot = await graph.aget_state({"configurable": {"thread_id": thread_id}}, subgraphs=True)
+        state: StateSnapshot = await graph.aget_state({"configurable": {"thread_id": thread_id}})
         if state.interrupts:
             self._paused_tool_call_ids.update(
                 await collect_paused_tool_call_ids(state, thread_id=thread_id, checkpointer=graph.checkpointer)
@@ -437,8 +513,14 @@ class AgentRuntime:
                 setattr(self.settings.model, field_name, previous)
                 raise
             target = self.persisted_settings if self.persisted_settings is not None else self.settings
+            prev_persisted = getattr(target.model, field_name)
             setattr(target.model, field_name, value)
-            await asyncio.to_thread(save_settings, target)
+            try:
+                await asyncio.to_thread(save_settings, target)
+            except BaseException:
+                if self.persisted_settings is not None:
+                    setattr(self.persisted_settings.model, field_name, prev_persisted)
+                raise
 
     async def set_model(self, model_name: str) -> None:
         await self._update_model_setting("name", model_name)
@@ -452,41 +534,24 @@ class AgentRuntime:
         await self._update_model_setting("context_window", validated)
 
     async def set_model_param(self, param: str, value: float | int) -> None:
-        if param not in SAMPLING_PARAM_BOUNDS:
-            valid_list = ", ".join(sorted(SAMPLING_PARAM_BOUNDS))
-            raise ValueError(
-                _(
-                    "Unknown parameter '{param_name}'. Valid parameters: {valid_list}",
-                    param_name=param,
-                    valid_list=valid_list,
-                )
-            )
-        if isinstance(value, bool) or (param == "top_k" and not isinstance(value, int)):
-            type_name = "integer" if param == "top_k" else "float"
-            raise ValueError(
-                _(
-                    "Invalid value '{value_str}' for '{norm_name}'. Expected {type_name}.",
-                    value_str=str(value),
-                    norm_name=param,
-                    type_name=type_name,
-                )
-            )
-        low, high = SAMPLING_PARAM_BOUNDS[param]
-        if not (low <= value <= high):
-            raise ValueError(
-                _(
-                    "'{norm_name}' must be between {low} and {high}.",
-                    norm_name=param,
-                    low=low,
-                    high=high,
-                )
-            )
-        await self._update_model_setting(param, value)
+        norm_name, validated = validate_sampling_param(param, value)
+        await self._update_model_setting(norm_name, validated)
 
     async def aclose(self) -> None:
-        await self._checkpointer_stack.aclose()
-        self._checkpointer_stack = contextlib.AsyncExitStack()
-        self._checkpointer = None
-        self._memory_checkpointer = None
-        self.model = None
-        self.graph = None
+        async with self._init_lock:
+            stack = self._checkpointer_stack
+            models = self._owned_models
+            self._checkpointer_stack = contextlib.AsyncExitStack()
+            self._owned_models = []
+            self._checkpointer = None
+            self._memory_checkpointer = None
+            self.model = None
+            self.graph = None
+            self._paused_tool_call_ids = set()
+            self.last_context_tokens = 0
+            self.effective_context_window = 0
+            self.effective_model_params = {}
+            try:
+                await self._close_models(models)
+            finally:
+                await stack.aclose()

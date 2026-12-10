@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -13,7 +14,6 @@ from rich.console import Console
 from ollama_agent.agent.agent import AgentRuntime
 from ollama_agent.agent.episodic_memory import HistoryError
 from ollama_agent.core.models import ModelCapabilityError, ModelContextWindowError
-from ollama_agent.interfaces.commands import list_subagents as list_subagents_pkg
 from ollama_agent.interfaces.commands.agents import list_subagents as list_subagents_mod
 from ollama_agent.interfaces.commands.dispatch import REPLHandler, build_repl_handlers, safe_call
 from ollama_agent.interfaces.commands.models import (
@@ -21,10 +21,7 @@ from ollama_agent.interfaces.commands.models import (
     list_models,
     set_model,
 )
-from ollama_agent.interfaces.commands.models import list_subagents as list_subagents_compat
 from ollama_agent.interfaces.commands.params import (
-    SAMPLING_PARAM_BOUNDS,
-    VALID_SAMPLING_PARAMS,
     set_context_window,
     set_effort,
     set_model_param,
@@ -39,17 +36,13 @@ from ollama_agent.interfaces.commands.registry import (
     CMD_MCP,
     CMD_MODEL,
     CMD_PARAMS,
-    CMD_QUEUE,
     CMD_RAG,
     CMD_SESSION,
     CMD_SKILL,
-    CMD_STEALTH,
     CMD_TASK,
-    CMD_YOLO,
 )
 from ollama_agent.mcp import MCPConfigError
 from ollama_agent.rag import RAGError
-from ollama_agent.settings.config import SAMPLING_PARAM_BOUNDS as CONFIG_SAMPLING_PARAM_BOUNDS
 from ollama_agent.settings.config import Settings
 from ollama_agent.skills import SkillError
 from ollama_agent.tasks.commands import TaskError
@@ -63,11 +56,12 @@ def _repl_handlers(**overrides: object) -> dict[str, REPLHandler]:
 class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
     """Unit tests for REPL dispatch, model, parameter, and subagent commands."""
 
-    def test_list_subagents_reexports_and_sampling_param_constants(self) -> None:
-        assert list_subagents_pkg is list_subagents_mod
-        assert list_subagents_compat is list_subagents_mod
-        assert "repetition_penalty" not in VALID_SAMPLING_PARAMS
-        assert SAMPLING_PARAM_BOUNDS is CONFIG_SAMPLING_PARAM_BOUNDS
+    def test_list_subagents_path_escaping(self) -> None:
+        console = recording_console()
+        with patch("ollama_agent.interfaces.commands.agents.SETTINGS_PATH", Path("/opt/[proj]/settings.yaml")):
+            list_subagents_mod(console, Settings())
+        out = console.export_text()
+        assert "/opt/[proj]/settings.yaml" in out
 
     async def test_safe_call_sync_and_async_returns_value(self) -> None:
         console = recording_console()
@@ -78,8 +72,10 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
         async def async_fn(x: int) -> str:
             return f"ok:{x}"
 
-        assert await safe_call(sync_fn, 21, console=console) == 42
-        assert await safe_call(async_fn, 7, console=console) == "ok:7"
+        sync_result = await safe_call(sync_fn, 21, console=console)
+        async_result = await safe_call(async_fn, 7, console=console)
+        assert sync_result == 42
+        assert async_result == "ok:7"
 
     async def test_safe_call_reports_domain_and_unexpected_errors_and_returns_none(self) -> None:
         for exc in (
@@ -97,7 +93,8 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
                 def raiser(err: Exception = exc) -> str:
                     raise err
 
-                assert await safe_call(raiser, console=console) is None
+                result = await safe_call(raiser, console=console)
+                assert result is None
                 assert str(exc) in console.export_text()
 
         console = recording_console()
@@ -105,7 +102,8 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
         def raise_unexpected() -> str:
             raise RuntimeError("unexpected boom")
 
-        assert await safe_call(raise_unexpected, console=console) is None
+        unexpected_result = await safe_call(raise_unexpected, console=console)
+        assert unexpected_result is None
         assert "unexpected boom" in console.export_text()
 
     async def test_list_models_empty_populated_and_errors(self) -> None:
@@ -240,6 +238,11 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
         assert "Current reasoning effort: default (effective: max)" in out2
         assert "Model thinking controls: ['low', 'high', 'max'] (default: max)" in out2
 
+        # Bracketed model names must render literally without Rich markup parsing errors.
+        mock_rt.settings.model.name = "custom[/bold]:latest"
+        show_effort(console, mock_rt)
+        assert "custom[/bold]:latest" in console.export_text()
+
     async def test_set_effort_cases_and_errors(self) -> None:
         console = recording_console()
         runtime = MagicMock()
@@ -292,10 +295,10 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
         runtime.set_reasoning_effort.assert_awaited_once_with("low")
 
         runtime.model.show_info = MagicMock(thinking={"values": ["low", "high"]})
-        runtime.settings.model.reasoning_effort = "low"
+        runtime.settings.model.reasoning_effort = "high"
         runtime.set_reasoning_effort.reset_mock()
         await set_effort(console, "enabled", runtime=runtime)
-        runtime.set_reasoning_effort.assert_awaited_once_with("default")
+        runtime.set_reasoning_effort.assert_awaited_once_with("low")
 
         # Timeout & capability errors are caught and reported cleanly
         for err in (httpx.TimeoutException("timeout"), ModelCapabilityError("failed")):
@@ -316,6 +319,14 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
         out = console.export_text()
         assert "Current context window: max" in out
         assert "131072 tokens" in out
+
+        # Bracketed model names render literally for both effective-differs and plain branches.
+        runtime.settings.model.name = "custom[/bold]:latest"
+        show_context_window(console, runtime)
+        assert "custom[/bold]:latest" in console.export_text()
+        runtime.effective_context_window = None
+        show_context_window(console, runtime)
+        assert "custom[/bold]:latest" in console.export_text()
 
         runtime.settings.model.context_window = 16384
         runtime.set_context_window = AsyncMock()
@@ -398,9 +409,6 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
     def test_build_repl_handlers_registry_uses_canonical_commands(self) -> None:
         handlers = build_repl_handlers(make_repl_environment())
         expected = {
-            CMD_QUEUE,
-            CMD_YOLO,
-            CMD_STEALTH,
             CMD_SESSION,
             CMD_MODEL,
             CMD_EFFORT,
@@ -518,6 +526,11 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
             assert deleted == "session-12345678"
             mock_del_sess.assert_called_once_with(console, "session-1234")
 
+    async def test_repl_dispatch_mcp_and_agents(self) -> None:
+        console = recording_console()
+        runtime = MagicMock()
+        handlers = _repl_handlers(runtime=runtime, console=console)
+
         with patch("ollama_agent.interfaces.commands.dispatch.list_mcp_servers", AsyncMock()) as mock_list_mcp:
             await safe_call(handlers["/mcp"], [], console=console)
             mock_list_mcp.assert_awaited_once_with(console, settings=runtime.settings)
@@ -525,9 +538,14 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
             await safe_call(handlers["/mcp"], ["status"], console=console)
             mock_list_mcp.assert_awaited_once_with(console, settings=runtime.settings)
 
+        runtime.reload = AsyncMock()
         with patch("ollama_agent.interfaces.commands.dispatch.reload_mcp_servers", AsyncMock()) as mock_reload_mcp:
             await safe_call(handlers["/mcp"], ["reload"], console=console)
-            mock_reload_mcp.assert_awaited_once_with(console, runtime=runtime)
+            mock_reload_mcp.assert_awaited_once()
+            assert mock_reload_mcp.await_args is not None
+            assert mock_reload_mcp.await_args.args[0] is console
+            await mock_reload_mcp.await_args.args[1]()
+            runtime.reload.assert_awaited_once_with(refresh_subagents=True)
 
         with patch(
             "ollama_agent.interfaces.commands.dispatch.reload_mcp_servers",
@@ -543,10 +561,87 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
             await safe_call(handlers["/agents"], ["list"], console=console)
             mock_list_subagents.assert_called_once_with(console, settings=runtime.settings)
 
+    async def test_repl_dispatch_case_insensitive_subcommands_preserve_value_case(self) -> None:
+        console = recording_console()
+        task_ctx = MagicMock()
+        skills_ctx = MagicMock()
+        rag_ctx = MagicMock()
+        runtime = MagicMock()
+        runtime.thread_id = "sess-cur"
+        runtime.settings.model.name = "gemma4:26b"
+        runtime.settings.model.base_url = "http://localhost:11434"
+        runtime.effective_model_params = {"temperature": (0.7, "user")}
+        handlers = _repl_handlers(
+            runtime=runtime,
+            task_ctx=task_ctx,
+            skills_ctx=skills_ctx,
+            get_rag_ctx=lambda: rag_ctx,
+            console=console,
+        )
+
+        with patch("ollama_agent.interfaces.commands.dispatch.list_models", AsyncMock()) as mock_list_models:
+            await safe_call(handlers["/model"], ["LIST"], console=console)
+            mock_list_models.assert_awaited_once_with(console, "gemma4:26b", "http://localhost:11434")
+
+        with patch("ollama_agent.interfaces.commands.dispatch.set_model", AsyncMock()) as mock_set_model:
+            await safe_call(handlers["/model"], ["SET", "MyModel:7B"], console=console)
+            mock_set_model.assert_awaited_once_with(console, "MyModel:7B", runtime=runtime)
+            mock_set_model.reset_mock()
+            await safe_call(handlers["/model"], ["MyModel:7B"], console=console)
+            mock_set_model.assert_awaited_once_with(console, "MyModel:7B", runtime=runtime)
+
+        with patch("ollama_agent.interfaces.commands.dispatch.show_effort") as mock_show_effort:
+            handlers["/effort"](["LIST"])
+            mock_show_effort.assert_called_once_with(console, runtime)
+
+        with patch("ollama_agent.interfaces.commands.dispatch.show_context_window") as mock_show_ctx:
+            handlers["/context"](["LIST"])
+            mock_show_ctx.assert_called_once_with(console, runtime)
+
+        handlers["/params"](["LIST"])
+        assert "Active Model Parameters" in console.export_text()
+
+        with patch("ollama_agent.interfaces.commands.dispatch.list_subagents") as mock_agents:
+            handlers["/agents"](["LIST"])
+            mock_agents.assert_called_once_with(console, settings=runtime.settings)
+
+        with patch("ollama_agent.interfaces.commands.dispatch.list_mcp_servers", AsyncMock()) as mock_mcp:
+            await safe_call(handlers["/mcp"], ["STATUS"], console=console)
+            mock_mcp.assert_awaited_once_with(console, settings=runtime.settings)
+
+        with patch("ollama_agent.interfaces.commands.dispatch.delete_task") as mock_del_task:
+            handlers["/task"](["DELETE", "MyTask"])
+            mock_del_task.assert_called_once_with(task_ctx, "MyTask")
+
+        with patch("ollama_agent.interfaces.commands.dispatch.show_skill") as mock_show_skill:
+            handlers["/skill"](["SHOW", "MySkill"])
+            mock_show_skill.assert_called_once_with(skills_ctx, "MySkill")
+
+        with patch("ollama_agent.interfaces.commands.dispatch.show_rag_status") as mock_rag_status:
+            handlers["/rag"](["STATUS"])
+            mock_rag_status.assert_called_once_with(rag_ctx)
+
+        with patch("ollama_agent.interfaces.commands.dispatch.search_sessions") as mock_search_sess:
+            handlers["/session"](["SEARCH", "CamelCase", "Query"])
+            mock_search_sess.assert_called_once_with(console, "CamelCase Query", current_thread_id="sess-cur")
+
+        # Unknown subcommands preserve original casing in error messages.
+        handlers["/rag"](["BoGuS"])
+        assert "'BoGuS'" in console.export_text()
+
     async def test_repl_rag_basic_and_conditional_reload(self) -> None:
         console = recording_console()
         rag_mgr = MagicMock(current_database=None)
-        rag_ctx = MagicMock(rag_manager=rag_mgr)
+        rag_mgr.aload_database = AsyncMock(side_effect=lambda name: setattr(rag_mgr, "current_database", name))
+        rag_mgr.aunload = AsyncMock(side_effect=lambda: setattr(rag_mgr, "current_database", None))
+
+        def _fake_delete(name: str) -> None:
+            if rag_mgr.current_database == name:
+                rag_mgr.current_database = None
+
+        rag_mgr.adelete_database = AsyncMock(side_effect=_fake_delete)
+        rag_ctx = MagicMock(rag_manager=rag_mgr, console=console)
+        rag_ctx.aresolve_database = AsyncMock(side_effect=lambda name: name)
         runtime = MagicMock(reload=AsyncMock())
         handlers = _repl_handlers(runtime=runtime, get_rag_ctx=lambda: rag_ctx, console=console)
 
@@ -554,74 +649,107 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
             handlers["/rag"](["status"])
             mock_status.assert_called_once_with(rag_ctx)
 
-        with patch("ollama_agent.interfaces.commands.dispatch.list_rag_databases") as mock_list:
-            handlers["/rag"](["list"])
-            mock_list.assert_called_once_with(rag_ctx)
+        with patch("ollama_agent.interfaces.commands.dispatch.list_rag_databases", AsyncMock()) as mock_list:
+            await safe_call(handlers["/rag"], ["list"], console=console)
+            mock_list.assert_awaited_once_with(rag_ctx)
 
-        with patch("ollama_agent.interfaces.commands.dispatch.create_rag_database") as mock_create:
-            handlers["/rag"](["create", "my-db"])
-            mock_create.assert_called_once_with(rag_ctx, "my-db")
+        with patch("ollama_agent.interfaces.commands.dispatch.create_rag_database", AsyncMock()) as mock_create:
+            await safe_call(handlers["/rag"], ["create", "my-db"], console=console)
+            mock_create.assert_awaited_once_with(rag_ctx, "my-db")
 
-        # Unload with no active DB is a no-op -> no reload.
-        with patch("ollama_agent.interfaces.commands.dispatch.unload_rag_database") as mock_unload:
-            await safe_call(handlers["/rag"], ["unload"], console=console)
-            mock_unload.assert_called_once_with(rag_ctx)
-            runtime.reload.assert_not_awaited()
+        # Unload with no active DB is a no-op -> no aunload, no reload.
+        await safe_call(handlers["/rag"], ["unload"], console=console)
+        rag_mgr.aunload.assert_not_awaited()
+        runtime.reload.assert_not_awaited()
+        assert "No RAG database is currently loaded." in console.export_text()
 
-        # Load new DB reloads once; loading the already-active DB does not reload.
-        def _fake_load(_ctx: object, name: str) -> None:
-            rag_mgr.current_database = name
+        # Load new DB reloads once and prints confirmation; loading already-active DB does not reload.
+        await safe_call(handlers["/rag"], ["load", "db_a"], console=console)
+        rag_mgr.aload_database.assert_awaited_once_with("db_a")
+        runtime.reload.assert_awaited_once()
+        assert "Loaded RAG database: db_a" in console.export_text()
 
-        with patch("ollama_agent.interfaces.commands.dispatch.load_rag_database", side_effect=_fake_load):
-            await safe_call(handlers["/rag"], ["load", "db_a"], console=console)
-            runtime.reload.assert_awaited_once()
-            runtime.reload.reset_mock()
-            await safe_call(handlers["/rag"], ["load", "db_a"], console=console)
-            runtime.reload.assert_not_awaited()
+        rag_mgr.aload_database.reset_mock()
+        runtime.reload.reset_mock()
+        await safe_call(handlers["/rag"], ["load", "db_a"], console=console)
+        rag_mgr.aload_database.assert_not_awaited()
+        runtime.reload.assert_not_awaited()
+        assert "Loaded RAG database: db_a" in console.export_text()
+
+        # Unload active DB reloads and prints confirmation.
+        await safe_call(handlers["/rag"], ["unload"], console=console)
+        rag_mgr.aunload.assert_awaited_once()
+        runtime.reload.assert_awaited_once()
+        assert "Unloaded RAG database: db_a" in console.export_text()
 
         # Delete inactive DB does not reload; delete active DB reloads.
-        def _fake_delete(_ctx: object, name: str) -> None:
-            if rag_mgr.current_database == name:
-                rag_mgr.current_database = None
+        rag_mgr.current_database = "db_a"
+        runtime.reload.reset_mock()
+        await safe_call(handlers["/rag"], ["delete", "other_db"], console=console)
+        rag_mgr.adelete_database.assert_awaited_once_with("other_db")
+        runtime.reload.assert_not_awaited()
+        assert "Deleted RAG database: other_db" in console.export_text()
 
-        with patch("ollama_agent.interfaces.commands.dispatch.delete_rag_database", side_effect=_fake_delete):
-            await safe_call(handlers["/rag"], ["delete", "other_db"], console=console)
-            runtime.reload.assert_not_awaited()
-            await safe_call(handlers["/rag"], ["delete", "db_a"], console=console)
-            runtime.reload.assert_awaited_once()
+        rag_mgr.adelete_database.reset_mock()
+        await safe_call(handlers["/rag"], ["delete", "db_a"], console=console)
+        rag_mgr.adelete_database.assert_awaited_once_with("db_a")
+        runtime.reload.assert_awaited_once()
+        assert "Deleted RAG database: db_a" in console.export_text()
 
     async def test_repl_rag_reload_failure_rolls_back_manager_state(self) -> None:
         console = recording_console()
         rag_mgr = MagicMock(current_database=None)
-        rag_ctx = MagicMock(rag_manager=rag_mgr)
+        rag_mgr.aload_database = AsyncMock(side_effect=lambda name: setattr(rag_mgr, "current_database", name))
+        rag_mgr.aunload = AsyncMock(side_effect=lambda: setattr(rag_mgr, "current_database", None))
+        rag_mgr.adelete_database = AsyncMock(side_effect=lambda _name: setattr(rag_mgr, "current_database", None))
+        rag_ctx = MagicMock(rag_manager=rag_mgr, console=console)
+        rag_ctx.aresolve_database = AsyncMock(side_effect=lambda name: name)
         runtime = MagicMock(reload=AsyncMock(side_effect=RuntimeError("graph boom")))
         handlers = _repl_handlers(runtime=runtime, get_rag_ctx=lambda: rag_ctx, console=console)
 
-        def _fake_load(_ctx: object, name: str) -> None:
-            rag_mgr.current_database = name
+        # Load from None fails on reload -> rolls back via aunload() and does NOT print green confirmation.
+        await safe_call(handlers["/rag"], ["load", "db_a"], console=console)
+        rag_mgr.aunload.assert_awaited_once()
+        out_load = console.export_text()
+        assert "graph boom" in out_load
+        assert "Loaded RAG database" not in out_load
 
-        def _fake_unload(_ctx: object) -> None:
-            rag_mgr.current_database = None
+        # Load switching db_a -> db_b fails on reload -> restores db_a via aload_database.
+        rag_mgr.current_database = "db_a"
+        rag_mgr.aload_database.reset_mock()
+        await safe_call(handlers["/rag"], ["load", "db_b"], console=console)
+        assert [c.args for c in rag_mgr.aload_database.await_args_list] == [("db_b",), ("db_a",)]
+        out_switch = console.export_text()
+        assert "graph boom" in out_switch
+        assert "Loaded RAG database" not in out_switch
 
-        # Load from None fails on reload -> rolls back via mgr.unload().
-        with patch("ollama_agent.interfaces.commands.dispatch.load_rag_database", side_effect=_fake_load):
+        # Unload active DB fails on reload -> restores previous active DB and does NOT print green confirmation.
+        rag_mgr.current_database = "db_a"
+        rag_mgr.aload_database.reset_mock()
+        await safe_call(handlers["/rag"], ["unload"], console=console)
+        rag_mgr.aload_database.assert_awaited_once_with("db_a")
+        out_unload = console.export_text()
+        assert "graph boom" in out_unload
+        assert "Unloaded RAG database" not in out_unload
+
+        # Rollback restore failure falls back to best-effort aunload() without masking original reload error.
+        rag_mgr.current_database = "db_a"
+        rag_mgr.aload_database = AsyncMock(side_effect=[None, RAGError("restore boom")])
+        rag_mgr.aunload.reset_mock()
+        await safe_call(handlers["/rag"], ["load", "db_b"], console=console)
+        rag_mgr.aunload.assert_awaited_once()
+        out_rollback_fail = console.export_text()
+        assert "graph boom" in out_rollback_fail
+        assert "restore boom" not in out_rollback_fail
+
+        # CancelledError during reload runs rollback and propagates without being swallowed.
+        rag_mgr.current_database = None
+        rag_mgr.aload_database = AsyncMock(side_effect=lambda name: setattr(rag_mgr, "current_database", name))
+        rag_mgr.aunload.reset_mock()
+        runtime.reload = AsyncMock(side_effect=asyncio.CancelledError())
+        with pytest.raises(asyncio.CancelledError):
             await safe_call(handlers["/rag"], ["load", "db_a"], console=console)
-            rag_mgr.unload.assert_called_once()
-            assert "graph boom" in console.export_text()
-
-        # Load switching db_a -> db_b fails on reload -> restores db_a via load_database.
-        rag_mgr.current_database = "db_a"
-        rag_mgr.load_database.reset_mock()
-        with patch("ollama_agent.interfaces.commands.dispatch.load_rag_database", side_effect=_fake_load):
-            await safe_call(handlers["/rag"], ["load", "db_b"], console=console)
-            rag_mgr.load_database.assert_called_once_with("db_a")
-
-        # Unload active DB fails on reload -> restores previous active DB.
-        rag_mgr.current_database = "db_a"
-        rag_mgr.load_database.reset_mock()
-        with patch("ollama_agent.interfaces.commands.dispatch.unload_rag_database", side_effect=_fake_unload):
-            await safe_call(handlers["/rag"], ["unload"], console=console)
-            rag_mgr.load_database.assert_called_once_with("db_a")
+        rag_mgr.aunload.assert_awaited_once()
 
     async def test_repl_rag_add_rejects_unknown_flags_and_accepts_dir_flag(self) -> None:
         console = recording_console()
@@ -686,6 +814,60 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
             assert persisted.runtime.allow_traversal is False
             mock_save.assert_called_once_with(persisted)
 
+        # CLI `--model llama3` override resolves runtime to `:latest` without touching persisted_settings.
+        persisted_diff = Settings()
+        persisted_diff.model.name = "gemma4:26b"
+        cli_override = Settings()
+        cli_override.model.name = "llama3"
+        with (
+            patch("ollama_agent.interfaces.commands.models._list_models", AsyncMock(return_value=[mock_latest])),
+            patch("ollama_agent.interfaces.commands.models.save_settings") as mock_save_cli,
+        ):
+            ensure_model_configured(
+                cli_override,
+                console=Console(file=io.StringIO()),
+                persisted_settings=persisted_diff,
+            )
+            assert cli_override.model.name == "llama3:latest"
+            assert persisted_diff.model.name == "gemma4:26b"
+            mock_save_cli.assert_not_called()
+
+        # Whitespace-padded model name is normalized on runtime (and saved when matching persisted).
+        persisted_ws = Settings()
+        persisted_ws.model.name = "  qwen3:32b  "
+        runtime_ws = Settings()
+        runtime_ws.model.name = "  qwen3:32b  "
+        with (
+            patch("ollama_agent.interfaces.commands.models._list_models", AsyncMock(return_value=[mock_m1])),
+            patch("ollama_agent.interfaces.commands.models.save_settings") as mock_save_ws,
+        ):
+            ensure_model_configured(
+                runtime_ws,
+                console=Console(file=io.StringIO()),
+                persisted_settings=persisted_ws,
+            )
+            assert runtime_ws.model.name == "qwen3:32b"
+            assert persisted_ws.model.name == "qwen3:32b"
+            mock_save_ws.assert_called_once_with(persisted_ws)
+
+        # Whitespace-padded CLI override normalizes runtime only and leaves persisted untouched.
+        persisted_keep = Settings()
+        persisted_keep.model.name = "gemma4:26b"
+        cli_ws = Settings()
+        cli_ws.model.name = "  qwen3:32b  "
+        with (
+            patch("ollama_agent.interfaces.commands.models._list_models", AsyncMock(return_value=[mock_m1])),
+            patch("ollama_agent.interfaces.commands.models.save_settings") as mock_save_keep,
+        ):
+            ensure_model_configured(
+                cli_ws,
+                console=Console(file=io.StringIO()),
+                persisted_settings=persisted_keep,
+            )
+            assert cli_ws.model.name == "qwen3:32b"
+            assert persisted_keep.model.name == "gemma4:26b"
+            mock_save_keep.assert_not_called()
+
     def test_ensure_model_configured_non_tty_raises_clear_hint(self) -> None:
         mock_m = MagicMock(model="tool-llm:7b", size=1024**3 * 4)
 
@@ -696,12 +878,13 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
             with self.subTest(configured=configured):
                 settings = Settings()
                 settings.model.name = configured
+                console = recording_console()
                 with (
                     patch("ollama_agent.interfaces.commands.models._list_models", AsyncMock(return_value=[mock_m])),
                     patch("sys.stdin.isatty", return_value=False),
                     pytest.raises(ModelCapabilityError) as cm,
                 ):
-                    ensure_model_configured(settings, console=recording_console())
+                    ensure_model_configured(settings, console=console)
                 assert expected_fragment in str(cm.value)
                 assert "--model" in str(cm.value)
 
@@ -745,6 +928,7 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
         # Selecting only a toolless model and hitting EOF exits cleanly without saving.
         settings_eof = Settings()
         settings_eof.model.name = ""
+        console_eof = recording_console()
         with (
             patch("ollama_agent.interfaces.commands.models._list_models", AsyncMock(return_value=[mock_toolless])),
             patch("ollama_agent.interfaces.commands.models.model_supports_tools", AsyncMock(return_value=False)),
@@ -753,10 +937,44 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
             patch("builtins.input", side_effect=["1", EOFError()]),
             pytest.raises(SystemExit) as cm,
         ):
-            ensure_model_configured(settings_eof, console=recording_console())
+            ensure_model_configured(settings_eof, console=console_eof)
         assert cm.value.code == 1
         mock_save_eof.assert_not_called()
         assert settings_eof.model.name == ""
+
+        # Mistyped CLI `--model` override falls back interactively without overwriting persisted_settings.
+        persisted_valid = Settings()
+        persisted_valid.model.name = "gemma4:26b"
+        cli_typo = Settings()
+        cli_typo.model.name = "typo:7b"
+        console_typo = recording_console()
+        with (
+            patch("ollama_agent.interfaces.commands.models._list_models", AsyncMock(return_value=[mock_capable])),
+            patch("ollama_agent.interfaces.commands.models.model_supports_tools", AsyncMock(return_value=True)),
+            patch("ollama_agent.interfaces.commands.models.save_settings") as mock_save_typo,
+            patch("sys.stdin.isatty", return_value=True),
+            patch("builtins.input", return_value="1"),
+        ):
+            ensure_model_configured(cli_typo, console=console_typo, persisted_settings=persisted_valid)
+        assert cli_typo.model.name == "tool-llm:7b"
+        assert persisted_valid.model.name == "gemma4:26b"
+        mock_save_typo.assert_not_called()
+        assert "Using model 'tool-llm:7b' for this session." in console_typo.export_text()
+
+        # KeyboardInterrupt during interactive selection propagates (for SIGINT exit code 130 in main).
+        settings_sigint = Settings()
+        settings_sigint.model.name = ""
+        console_sigint = recording_console()
+        with (
+            patch("ollama_agent.interfaces.commands.models._list_models", AsyncMock(return_value=[mock_capable])),
+            patch("ollama_agent.interfaces.commands.models.model_supports_tools", AsyncMock(return_value=True)),
+            patch("ollama_agent.interfaces.commands.models.save_settings") as mock_save_sigint,
+            patch("sys.stdin.isatty", return_value=True),
+            patch("builtins.input", side_effect=KeyboardInterrupt),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            ensure_model_configured(settings_sigint, console=console_sigint)
+        mock_save_sigint.assert_not_called()
 
     def test_ensure_model_configured_no_models_and_transport_errors_raise(self) -> None:
         settings = Settings()
@@ -792,18 +1010,24 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
             ("/mcp", ["unknown_sub"], "Unknown mcp subcommand"),
             ("/model", ["set"], "Usage: /model"),
             ("/model", ["a", "b", "c"], "Usage: /model"),
-            ("/effort", ["set"], "Usage: /effort"),
-            ("/effort", ["a", "b", "c"], "Usage: /effort"),
-            ("/context", ["set"], "Usage: /context"),
-            ("/context", ["a", "b", "c"], "Usage: /context"),
+            ("/effort", ["set"], "Usage: /effort [list | set <level>]"),
+            ("/effort", ["a", "b", "c"], "Usage: /effort [list | set <level>]"),
+            ("/context", ["set"], "Usage: /context [list | set <size>]"),
+            ("/context", ["a", "b", "c"], "Usage: /context [list | set <size>]"),
             ("/params", ["set", "temperature"], "Usage: /params"),
             ("/params", ["unknown"], "Usage: /params"),
             ("/task", ["delete"], "Usage: /task delete"),
+            ("/task", ["unknown_sub"], "Usage: /task [list | create | run <id> | delete <id>]"),
             ("/skill", ["show"], "Usage: /skill show <name>"),
             ("/skill", ["delete"], "Usage: /skill delete <name>"),
-            ("/skill", ["unknown_sub"], "Usage: /skill [list | show <name> | delete <name>]"),
+            ("/skill", ["unknown_sub"], "Usage: /skill [list | show <name> | create | delete <name>]"),
             ("/session", ["search"], "Usage: /session search"),
             ("/session", ["delete"], "Usage: /session delete"),
+            (
+                "/session",
+                ["unknown_sub"],
+                "Usage: /session [list | new | resume <id> | search <query> | delete <id> | export <id>]",
+            ),
             ("/rag", ["create"], "Usage: /rag create"),
             ("/rag", ["delete"], "Usage: /rag delete"),
             ("/rag", ["load"], "Usage: /rag load"),

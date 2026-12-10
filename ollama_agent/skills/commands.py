@@ -13,7 +13,7 @@ from rich.table import Table
 
 from ..core import resolve_from_matches
 from ..i18n import _
-from .manager import SkillInfo, SkillManager
+from .manager import SkillInfo, SkillManager, strip_frontmatter
 
 
 class SkillError(RuntimeError):
@@ -70,7 +70,8 @@ def list_skills(ctx: SkillsContext) -> None:
 def show_skill(ctx: SkillsContext, name: str) -> None:
     """Display the full contents of a skill's SKILL.md."""
     sid, info = ctx.resolve_skill(name)
-    ctx.console.print(Panel(Markdown(info.content), title=_("Skill: {sid}", sid=sid), border_style="cyan"))
+    body = strip_frontmatter(info.content)
+    ctx.console.print(Panel(Markdown(body), title=_("Skill: {sid}", sid=sid), border_style="cyan"))
 
 
 def create_skill(

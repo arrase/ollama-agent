@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import sqlite3
 import tempfile
 import unittest
@@ -10,13 +12,16 @@ import pytest
 from conftest import FakeToolChatModel
 from deepagents import create_deep_agent
 from deepagents.backends import FilesystemBackend
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Overwrite
 
 from ollama_agent.agent import AgentRuntime
+from ollama_agent.agent import builtin_tools as builtin_tools_mod
 from ollama_agent.agent.builtin_tools import (
+    get_active_thread_id,
     get_tool_timeout,
     search_past_conversations,
     set_active_thread_id,
@@ -651,6 +656,127 @@ class TestEpisodicMemory(unittest.IsolatedAsyncioTestCase):
         assert "[Assistant]: I will help you create the linter skill." in transcript
         assert "UniquePinnedMarkerXYZ" not in transcript
         assert "<skill" not in transcript
+
+    def test_remove_message_and_remove_all_messages_applied(self) -> None:
+        self._seed_db()
+        conn = sqlite3.connect(str(self.db_path))
+        cur = conn.cursor()
+        chk_typ, chk_val = self.serializer.dumps_typed({"ts": "2026-08-28T12:00:00+00:00"})
+        cur.execute(
+            "INSERT INTO checkpoints (thread_id, checkpoint_id, type, checkpoint) VALUES (?, ?, ?, ?)",
+            ("thread-rm", "cp-rm", chk_typ, chk_val),
+        )
+        m1 = HumanMessage(content="First", id="m1")
+        m2 = AIMessage(content="Second", id="m2")
+        m3 = HumanMessage(content="Third", id="m3")
+        m3_edited = HumanMessage(content="Third edited", id="m3")
+        m4 = HumanMessage(content="Fresh after clear", id="m4")
+
+        writes = [
+            ("t1", 0, self.serializer.dumps_typed([m1, m2, m3])),
+            ("t2", 1, self.serializer.dumps_typed([RemoveMessage(id="m2"), RemoveMessage(id="missing")])),
+            ("t3", 2, self.serializer.dumps_typed([m3_edited])),
+        ]
+        for task_id, idx, (typ, val) in writes:
+            cur.execute(
+                "INSERT INTO writes (thread_id, checkpoint_id, task_id, idx, channel, type, value) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("thread-rm", "cp-rm", task_id, idx, "messages", typ, val),
+            )
+        conn.commit()
+
+        msgs_partial = load_thread_messages("thread-rm", self.db_path)
+        assert [m.content for m in msgs_partial] == ["First", "Third edited"]
+
+        rm_all_typ, rm_all_val = self.serializer.dumps_typed([RemoveMessage(id=REMOVE_ALL_MESSAGES), m4])
+        cur.execute(
+            "INSERT INTO writes (thread_id, checkpoint_id, task_id, idx, channel, type, value) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("thread-rm", "cp-rm", "t4", 3, "messages", rm_all_typ, rm_all_val),
+        )
+        conn.commit()
+        conn.close()
+
+        msgs_after_clear = load_thread_messages("thread-rm", self.db_path)
+        assert [m.content for m in msgs_after_clear] == ["Fresh after clear"]
+
+    def test_unknown_serialization_type_raises_history_error(self) -> None:
+        self._seed_db()
+        conn = sqlite3.connect(str(self.db_path))
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO writes (thread_id, checkpoint_id, task_id, idx, channel, type, value) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("thread-100", "cp-1", "t-bad", 99, "messages", "unknown_codec", b"{}"),
+        )
+        conn.commit()
+        conn.close()
+
+        with pytest.raises(HistoryError):
+            load_thread_messages("thread-100", self.db_path)
+
+        self.db_path.unlink()
+        self._seed_db()
+        conn = sqlite3.connect(str(self.db_path))
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO checkpoints (thread_id, checkpoint_id, type, checkpoint) VALUES (?, ?, ?, ?)",
+            ("thread-bad-codec", "cp-bad", "unknown_codec", b"{}"),
+        )
+        conn.commit()
+        conn.close()
+
+        with pytest.raises(HistoryError):
+            load_past_conversations(self.db_path)
+
+    def test_conversations_omit_duplicate_timestamp_and_sort_by_formatted_date(self) -> None:
+        self._seed_db()
+        convs = load_past_conversations(self.db_path)
+        for data in convs.values():
+            assert "timestamp" not in data
+            assert "formatted_date" in data
+
+        results = search_past_conversations_in_db("how", db_path=self.db_path, limit=5)
+        assert len(results) == 2
+        assert all("timestamp" not in r for r in results)
+        # Same score -> newer formatted_date (2026-08-22) comes before older (2026-08-20)
+        assert [r["thread_id"] for r in results] == ["thread-300", "thread-100"]
+
+    async def test_builtin_tool_contextvars_isolated_across_contexts_and_tasks(self) -> None:
+        assert "RuntimeToolState" not in builtin_tools_mod.__all__
+        assert "get_tool_state" not in builtin_tools_mod.__all__
+
+        set_tool_timeout(30)
+        set_active_thread_id("parent-thread")
+
+        def run_in_copy() -> tuple[int, str]:
+            set_tool_timeout(99)
+            set_active_thread_id("copied-thread")
+            return get_tool_timeout(), get_active_thread_id()
+
+        copied_timeout, copied_thread = contextvars.copy_context().run(run_in_copy)
+        assert (copied_timeout, copied_thread) == (99, "copied-thread")
+        assert get_tool_timeout() == 30
+        assert get_active_thread_id() == "parent-thread"
+
+        barrier = asyncio.Event()
+
+        async def worker(timeout_val: int, thread_val: str) -> tuple[int, str]:
+            set_tool_timeout(timeout_val)
+            set_active_thread_id(thread_val)
+            await barrier.wait()
+            return get_tool_timeout(), get_active_thread_id()
+
+        t1 = asyncio.create_task(worker(45, "task-a"))
+        t2 = asyncio.create_task(worker(75, "task-b"))
+        await asyncio.sleep(0)
+        barrier.set()
+        res1, res2 = await asyncio.gather(t1, t2)
+
+        assert res1 == (45, "task-a")
+        assert res2 == (75, "task-b")
+        assert get_tool_timeout() == 30
+        assert get_active_thread_id() == "parent-thread"
 
 
 if __name__ == "__main__":

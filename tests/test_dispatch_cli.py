@@ -390,28 +390,65 @@ class TestMainAndCLIDispatch(unittest.TestCase):
 
         with (
             patch("ollama_agent.interfaces.commands.dispatch.RAGManager", return_value=mock_mgr),
-            patch("ollama_agent.interfaces.commands.dispatch.load_rag_database") as mock_load,
+            patch("ollama_agent.interfaces.commands.dispatch.load_rag_database", AsyncMock()) as mock_load,
             patch("ollama_agent.interfaces.commands.dispatch.add_rag_file", AsyncMock(side_effect=fake_add_file)) as af,
             patch("ollama_agent.interfaces.commands.dispatch.add_rag_directory", AsyncMock()) as ad,
         ):
             handle_subcommand(parser.parse_args(["rag", "add", "docs_db", "file.md"]), Settings())
-            mock_load.assert_called_once_with(ANY, "docs_db")
+            mock_load.assert_awaited_once_with(ANY, "docs_db")
             af.assert_awaited_once_with(ANY, "file.md")
-            ad.assert_not_called()
+            ad.assert_not_awaited()
 
         assert len(loops) == 2
         assert loops[0] is loops[1]
 
         with (
             patch("ollama_agent.interfaces.commands.dispatch.RAGManager", return_value=mock_mgr),
-            patch("ollama_agent.interfaces.commands.dispatch.load_rag_database") as mock_load_dir,
+            patch("ollama_agent.interfaces.commands.dispatch.load_rag_database", AsyncMock()) as mock_load_dir,
             patch("ollama_agent.interfaces.commands.dispatch.add_rag_file", AsyncMock()) as af2,
-            patch("ollama_agent.interfaces.commands.dispatch.add_rag_directory", AsyncMock()) as ad2,
+            patch("ollama_agent.interfaces.commands.dispatch.add_rag_directory", AsyncMock(return_value=True)) as ad2,
         ):
             handle_subcommand(parser.parse_args(["rag", "add", "docs_db", "./docs", "--dir"]), Settings())
-            mock_load_dir.assert_called_once_with(ANY, "docs_db")
-            af2.assert_not_called()
+            mock_load_dir.assert_awaited_once_with(ANY, "docs_db")
+            af2.assert_not_awaited()
             ad2.assert_awaited_once_with(ANY, "./docs")
+
+        # Total directory indexing failure returns False -> CLI exits 1 after closing RAGManager.
+        mock_mgr.aclose.reset_mock()
+        args_fail = parser.parse_args(["rag", "add", "docs_db", "./docs", "--dir"])
+        settings_fail = Settings()
+        with (
+            patch("ollama_agent.interfaces.commands.dispatch.RAGManager", return_value=mock_mgr),
+            patch("ollama_agent.interfaces.commands.dispatch.load_rag_database", AsyncMock()) as mock_load_fail,
+            patch("ollama_agent.interfaces.commands.dispatch.add_rag_directory", AsyncMock(return_value=False)),
+            pytest.raises(SystemExit) as cm,
+        ):
+            handle_subcommand(args_fail, settings_fail)
+        assert cm.value.code == 1
+        mock_load_fail.assert_awaited_once_with(ANY, "docs_db")
+        mock_mgr.aclose.assert_awaited_once()
+
+    def test_cli_rag_list_create_delete_await_async_handlers(self) -> None:
+        parser = create_argument_parser()
+        mock_mgr = MagicMock()
+        mock_mgr.aclose = AsyncMock()
+
+        with (
+            patch("ollama_agent.interfaces.commands.dispatch.RAGManager", return_value=mock_mgr),
+            patch("ollama_agent.interfaces.commands.dispatch.list_rag_databases", AsyncMock()) as mock_list,
+            patch("ollama_agent.interfaces.commands.dispatch.create_rag_database", AsyncMock()) as mock_create,
+            patch("ollama_agent.interfaces.commands.dispatch.delete_rag_database", AsyncMock()) as mock_delete,
+        ):
+            handle_subcommand(parser.parse_args(["rag", "list"]), Settings())
+            mock_list.assert_awaited_once_with(ANY)
+
+            handle_subcommand(parser.parse_args(["rag", "create", "kb"]), Settings())
+            mock_create.assert_awaited_once_with(ANY, "kb")
+
+            handle_subcommand(parser.parse_args(["rag", "delete", "kb"]), Settings())
+            mock_delete.assert_awaited_once_with(ANY, "kb")
+
+        assert mock_mgr.aclose.await_count == 3
 
     def test_cli_session_export_is_offline_and_exits_nonzero_on_failure(self) -> None:
         parser = create_argument_parser()
@@ -628,6 +665,13 @@ class TestMainAndCLIDispatch(unittest.TestCase):
             mock_run_rag.assert_awaited_once()
             assert mock_run_rag.call_args.args[1] == "query with rag"
             assert rag_events == ["enter", "exit"]
+
+        # KeyboardInterrupt propagates out to main() (which exits 130 uniformly).
+        with (
+            patch("ollama_agent.interfaces.cli.run_non_interactive", AsyncMock(side_effect=KeyboardInterrupt)),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            run_prompt_session(args, runtime_settings)
 
 
 if __name__ == "__main__":

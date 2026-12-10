@@ -370,6 +370,69 @@ class TestSkillsManager(unittest.TestCase):
         skills = mgr.list_all()
         assert skills == []
 
+    def test_symlink_skill_dir_is_skipped_and_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as external_tmp:
+            external_dir = Path(external_tmp) / "outside-target"
+            external_dir.mkdir()
+            sentinel = external_dir / "keep.txt"
+            sentinel.write_text("do not delete", encoding="utf-8")
+            (external_dir / "SKILL.md").write_text(
+                "---\nname: linked-skill\ndescription: External\n---\nBody\n",
+                encoding="utf-8",
+            )
+
+            link = self.skills_dir / "linked-skill"
+            link.symlink_to(external_dir, target_is_directory=True)
+
+            assert self.mgr.list_all() == []
+            assert self.mgr.find_matches("linked") == []
+
+            for overwrite in (False, True):
+                with pytest.raises(ValueError, match="symlink"):
+                    self.mgr.create("linked-skill", description="D", instructions="I", overwrite=overwrite)
+
+            with pytest.raises(ValueError, match="symlink"):
+                self.mgr.delete("linked-skill")
+
+            assert external_dir.is_dir()
+            assert sentinel.read_text(encoding="utf-8") == "do not delete"
+            assert link.is_symlink()
+
+    def test_dangling_symlink_skill_dir_is_rejected(self) -> None:
+        link = self.skills_dir / "dangling-skill"
+        link.symlink_to(self.skills_dir / "does-not-exist", target_is_directory=True)
+
+        for overwrite in (False, True):
+            with pytest.raises(ValueError, match="symlink"):
+                self.mgr.create("dangling-skill", description="D", instructions="I", overwrite=overwrite)
+
+        with pytest.raises(ValueError, match="symlink"):
+            self.mgr.delete("dangling-skill")
+        assert link.is_symlink()
+
+    def test_symlink_skill_md_is_skipped_and_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as external_tmp:
+            external_file = Path(external_tmp) / "outside.md"
+            external_file.write_text(
+                "---\nname: linked-md\ndescription: External\n---\nBody\n",
+                encoding="utf-8",
+            )
+            skill_dir = self.skills_dir / "linked-md"
+            skill_dir.mkdir()
+            (skill_dir / "SKILL.md").symlink_to(external_file)
+
+            assert self.mgr.list_all() == []
+            assert self.mgr.find_matches("linked") == []
+            with pytest.raises(ValueError, match="symlink"):
+                _read_skill(skill_dir)
+
+        dangling_dir = self.skills_dir / "dangling-md"
+        dangling_dir.mkdir()
+        (dangling_dir / "SKILL.md").symlink_to(self.skills_dir / "does-not-exist.md")
+        assert self.mgr.list_all() == []
+        with pytest.raises(ValueError, match="symlink"):
+            _read_skill(dangling_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

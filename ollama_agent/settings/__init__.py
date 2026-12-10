@@ -7,11 +7,13 @@ from .config import (
     Settings,
     SubAgentMCPServer,
     SubAgentSettings,
+    build_model_from_settings,
     ensure_memory_file,
     load_instructions,
     load_settings,
     reset_config,
     save_settings,
+    validate_sampling_param,
 )
 from .paths import (
     AGENTS_PATH,
@@ -44,10 +46,12 @@ __all__ = [
     "Settings",
     "SubAgentMCPServer",
     "SubAgentSettings",
+    "build_model_from_settings",
     "ensure_memory_file",
     "find_agents_file",
     "load_instructions",
     "load_settings",
     "reset_config",
     "save_settings",
+    "validate_sampling_param",
 ]

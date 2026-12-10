@@ -24,7 +24,7 @@ from ...agent.episodic_memory import (
     resolve_session_id,
     search_past_conversations_in_db,
 )
-from ...core.common import extract_text, is_pinned_skill_message
+from ...core.common import atomic_write_text, extract_text, is_pinned_skill_message
 from ...i18n import _
 from ...settings.paths import HISTORY_DB_PATH
 
@@ -201,11 +201,6 @@ def _format_exported_messages(messages: list[Any], export_title: str) -> list[st
     return lines
 
 
-def _write_export_file(target_file: Path, content: str) -> None:
-    target_file.parent.mkdir(parents=True, exist_ok=True)
-    target_file.write_text(content, encoding="utf-8")
-
-
 async def export_session(
     console: Console,
     runtime: AgentRuntime | None,
@@ -234,18 +229,20 @@ async def export_session(
     export_title = _("Session Export: {resolved}", resolved=resolved)
     lines = _format_exported_messages(messages, export_title)
 
-    target_file = Path(output_path).expanduser().resolve() if output_path else Path.cwd() / f"session_{resolved[:8]}.md"
+    target_display: str | Path = output_path or f"session_{resolved[:8]}.md"
     try:
-        # mkdir must be inside the handler: a path whose parent cannot be created
-        # raises OSError/PermissionError rather than propagating to the TUI.
-        await asyncio.to_thread(_write_export_file, target_file, "\n".join(lines))
-        exported_msg = _("Session exported to: {target_file}", target_file=target_file)
-        console.print(f"[green]✓ {escape(exported_msg)}[/green]")
-    except OSError as exc:
-        failed_export = _("Failed to export session to {target_file}: {exc}", target_file=target_file, exc=exc)
+        target_file = (
+            Path(output_path).expanduser().resolve() if output_path else Path.cwd() / f"session_{resolved[:8]}.md"
+        )
+        target_display = target_file
+        await asyncio.to_thread(atomic_write_text, target_file, "\n".join(lines))
+    except (OSError, RuntimeError, ValueError) as exc:
+        failed_export = _("Failed to export session to {target_file}: {exc}", target_file=target_display, exc=exc)
         console.print(f"[red]{escape(failed_export)}[/red]")
         return None
     else:
+        exported_msg = _("Session exported to: {target_file}", target_file=target_file)
+        console.print(f"[green]✓ {escape(exported_msg)}[/green]")
         return target_file
 
 

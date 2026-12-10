@@ -14,9 +14,10 @@ from langgraph.types import Command
 from rich.text import Text
 from textual.containers import ScrollableContainer
 
+from ollama_agent.interfaces.commands.registry import IMMEDIATE_COMMANDS, is_immediate_command
 from ollama_agent.interfaces.tui import OllamaREPL
 from ollama_agent.interfaces.tui.app import OllamaAgentApp
-from ollama_agent.interfaces.tui.commands import IMMEDIATE_COMMANDS, _is_immediate_command, run_slash_command
+from ollama_agent.interfaces.tui.commands import run_slash_command
 from ollama_agent.interfaces.tui.completion import slash_completions
 from ollama_agent.interfaces.tui.widgets import (
     AgentFooter,
@@ -152,7 +153,7 @@ class TestIsImmediateCommand(unittest.TestCase):
         ]
         for cmd in immediate_samples:
             with self.subTest(cmd=cmd):
-                assert _is_immediate_command(cmd)
+                assert is_immediate_command(cmd)
 
     def test_stateful_commands_and_prompts_are_not_immediate(self) -> None:
         stateful_samples = [
@@ -186,7 +187,7 @@ class TestIsImmediateCommand(unittest.TestCase):
         ]
         for cmd in stateful_samples:
             with self.subTest(cmd=cmd):
-                assert not _is_immediate_command(cmd)
+                assert not is_immediate_command(cmd)
 
 
 class TestPromptQueueFIFO(unittest.IsolatedAsyncioTestCase):
@@ -403,11 +404,12 @@ class TestUserCancellationWithQueue(unittest.IsolatedAsyncioTestCase):
             app.prompt_queue.append("Stale queued prompt")
             app.update_queue_ui()
 
+            agent_msg = AgentResponse()
             with (
                 patch("ollama_agent.interfaces.tui.app.stream_agent_events", side_effect=asyncio.CancelledError()),
                 pytest.raises(asyncio.CancelledError),
             ):
-                await app.run_stream("Trigger prompt", chat_scroll, AgentResponse())
+                await app.run_stream("Trigger prompt", chat_scroll, agent_msg)
 
             assert len(app.prompt_queue) == 0
             assert footer._queued_count == 0
@@ -427,12 +429,12 @@ class TestUserCancellationWithQueue(unittest.IsolatedAsyncioTestCase):
             app.prompt_queue.extend(["Prompt 1", "Prompt 2", "Prompt 3"])
             app.update_queue_ui()
 
-            repl._handle_queue_cmd(["rm", "2"])
+            repl.apply_queue(["rm", "2"])
             assert list(app.prompt_queue) == ["Prompt 1", "Prompt 3"]
             mock_worker.cancel.assert_not_called()
             assert app._is_generating
 
-            repl._handle_queue_cmd(["clear"])
+            repl.apply_queue(["clear"])
             assert len(app.prompt_queue) == 0
             mock_worker.cancel.assert_not_called()
             assert app._is_generating
@@ -503,10 +505,14 @@ class TestQueueSlashCommandsHandler(unittest.TestCase):
 
     def test_queue_list_clear_and_errors(self) -> None:
         repl, app = _make_repl_app()
-        assert "Prompt queue is empty" in repl.apply_queue([])
-        assert "Usage: /queue rm <position>" in repl.apply_queue(["rm"])
-        assert "Prompt queue is empty." in repl.apply_queue(["rm", "1"])
-        assert "Unknown queue subcommand 'unknown_cmd'" in repl.apply_queue(["unknown_cmd"])
+        empty_msg = repl.apply_queue([])
+        assert "Prompt queue is empty" in empty_msg
+        usage_msg = repl.apply_queue(["rm"])
+        assert "Usage: /queue rm <position>" in usage_msg
+        empty_rm_msg = repl.apply_queue(["rm", "1"])
+        assert "Prompt queue is empty." in empty_rm_msg
+        unknown_msg = repl.apply_queue(["unknown_cmd"])
+        assert "Unknown queue subcommand 'unknown_cmd'" in unknown_msg
 
         app.prompt_queue.extend(["Prompt alpha", "Prompt beta"])
         listed = repl.apply_queue(["list"])
@@ -520,23 +526,41 @@ class TestQueueSlashCommandsHandler(unittest.TestCase):
         assert "Prompt queue cleared (2 removed)" in cleared
         assert len(app.prompt_queue) == 0
 
+        # Subcommands are case-insensitive while unknown subcommands preserve original casing
+        app.prompt_queue.extend(["Alpha", "Beta"])
+        listed_upper = repl.apply_queue(["LIST"])
+        assert "Queued prompts (2)" in listed_upper
+        removed_upper = repl.apply_queue(["RM", "1"])
+        assert "Removed #1" in removed_upper
+        cleared_upper = repl.apply_queue(["CLEAR"])
+        assert "Prompt queue cleared (1 removed)" in cleared_upper
+        bogus_msg = repl.apply_queue(["BoGuS"])
+        assert "'BoGuS'" in bogus_msg
+
     def test_queue_rm_aliases_hash_and_validation(self) -> None:
         repl, app = _make_repl_app()
         app.prompt_queue.extend(["Item 1", "Item 2", "Item 3"])
 
-        assert "Removed #2 from prompt queue: Item 2" in repl.apply_queue(["rm", "2"])
+        removed_second = repl.apply_queue(["rm", "2"])
+        assert "Removed #2 from prompt queue: Item 2" in removed_second
         assert list(app.prompt_queue) == ["Item 1", "Item 3"]
 
-        assert "Removed #1 from prompt queue: Item 1" in repl.apply_queue(["rm", "#1"])
+        removed_first = repl.apply_queue(["rm", "#1"])
+        assert "Removed #1 from prompt queue: Item 1" in removed_first
         assert list(app.prompt_queue) == ["Item 3"]
 
-        assert "Invalid queue position 'abc'" in repl.apply_queue(["rm", "abc"])
-        assert "Queue position 0 out of range (queue has 1 items)." in repl.apply_queue(["rm", "0"])
-        assert "Queue position 5 out of range (queue has 1 items)." in repl.apply_queue(["rm", "5"])
+        invalid_pos = repl.apply_queue(["rm", "abc"])
+        assert "Invalid queue position 'abc'" in invalid_pos
+        zero_pos = repl.apply_queue(["rm", "0"])
+        assert "Queue position 0 out of range (queue has 1 items)." in zero_pos
+        high_pos = repl.apply_queue(["rm", "5"])
+        assert "Queue position 5 out of range (queue has 1 items)." in high_pos
 
         app.prompt_queue.append("Item 4")
-        assert "Removed #1 from prompt queue: Item 3" in repl.apply_queue(["remove", "1"])
-        assert "Removed #1 from prompt queue: Item 4" in repl.apply_queue(["delete", "1"])
+        removed_alias = repl.apply_queue(["remove", "1"])
+        assert "Removed #1 from prompt queue: Item 3" in removed_alias
+        deleted_alias = repl.apply_queue(["delete", "1"])
+        assert "Removed #1 from prompt queue: Item 4" in deleted_alias
         assert len(app.prompt_queue) == 0
 
     def test_queue_rm_autocomplete(self) -> None:

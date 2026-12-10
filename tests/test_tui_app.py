@@ -15,10 +15,12 @@ from textual import events
 from textual.containers import ScrollableContainer
 from textual.widgets import Static
 
+from ollama_agent.i18n import _, set_locale
 from ollama_agent.interfaces.clipboard import ClipboardError
 from ollama_agent.interfaces.tui import OllamaREPL
 from ollama_agent.interfaces.tui.app import OllamaAgentApp
 from ollama_agent.interfaces.tui.commands import _split_command_line, run_slash_command
+from ollama_agent.interfaces.tui.renderer import _TUIStreamingRenderer
 from ollama_agent.interfaces.tui.widgets import (
     AgentFooter,
     AgentHeader,
@@ -598,6 +600,289 @@ class TestOllamaAgentAppIntegration(unittest.IsolatedAsyncioTestCase):
             ):
                 assert app.clipboard == "stale internal value"
 
+    async def test_bindings_localize_dynamically_and_ctrl_c_dispatches_cancel_or_quit(self) -> None:
+        try:
+            set_locale("es")
+            repl = OllamaREPL(runtime=make_mock_runtime())
+            app = OllamaAgentApp(repl)
+
+            expected_interrupt = _("Interrupt")
+            expected_cancel_quit = _("Interrupt/Quit")
+            expected_copy = _("Copy")
+            assert expected_interrupt != "Interrupt"
+            assert expected_cancel_quit != "Interrupt/Quit"
+            assert expected_copy != "Copy"
+
+            key_map = app._bindings.key_to_bindings
+            assert len(key_map["ctrl+c"]) == 1
+            assert key_map["ctrl+c"][0].action == "cancel_or_quit"
+            assert key_map["ctrl+c"][0].description == expected_cancel_quit
+            assert key_map["escape"][0].description == expected_interrupt
+            for copy_key in ("super+c", "ctrl+shift+c", "ctrl+insert"):
+                assert key_map[copy_key][0].action == "copy_selection"
+                assert key_map[copy_key][0].description == expected_copy
+            assert "ctrl+q" in key_map
+
+            async with app.run_test() as pilot:
+                with patch.object(app, "action_cancel_or_quit") as mock_action:
+                    await pilot.press("ctrl+c")
+                    await pilot.pause()
+                    mock_action.assert_called_once()
+        finally:
+            set_locale("en")
+
+    async def test_task_run_failure_cleanup_error_and_mid_run_yolo_preserved(self) -> None:
+        runtime = make_mock_runtime(settings=Settings())
+        runtime.settings.model.name = "chat-model"
+        runtime.settings.model.reasoning_effort = "medium"
+        repl = OllamaREPL(runtime=runtime)
+        repl.task_ctx.task_manager.save(
+            "deploy",
+            Task(title="Deploy", prompt="Deploy now", model="task-model", reasoning_effort="high"),
+            overwrite=True,
+        )
+        app = OllamaAgentApp(repl)
+
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll", ScrollableContainer)
+            sys_out = app.query_one(SystemOutputWidget)
+
+            # 1. Forward reload failure mounts NO orphaned widgets, skips redundant reload, restores settings & UI
+            runtime.reload = AsyncMock(side_effect=RuntimeError("forward boom"))
+            await run_slash_command(app, "/task run deploy -y")
+            await pilot.pause()
+            assert runtime.reload.await_count == 1
+            assert list(chat_scroll.query(AgentResponse)) == []
+            assert runtime.settings.model.name == "chat-model"
+            assert runtime.settings.model.reasoning_effort == "medium"
+            assert not runtime.yolo_mode
+            assert "forward boom" in str(sys_out.render())
+
+            # 2. Cleanup reload failure does NOT crash worker, restores settings & UI, and shows coral notice
+            runtime.reload = AsyncMock(side_effect=[None, RuntimeError("cleanup boom")])
+            with patch("ollama_agent.interfaces.tui.app.stream_agent_events", AsyncMock()):
+                await run_slash_command(app, "/task run deploy -y")
+                await pilot.pause()
+            assert runtime.settings.model.name == "chat-model"
+            assert not runtime.yolo_mode
+            assert not app.query_one("#input-container").has_class("yolo-mode")
+            assert sys_out.display
+            assert "cleanup boom" in str(sys_out.render())
+
+            # 3. Mid-run /yolo on during task WITHOUT -y is NOT clobbered on task finish
+            runtime.reload = AsyncMock()
+            runtime.yolo_mode = False
+
+            async def toggle_yolo_mid_stream(_rt: object, _prompt: object, _renderer: object, **_kw: object) -> None:
+                await run_slash_command(app, "/yolo on")
+
+            with patch("ollama_agent.interfaces.tui.app.stream_agent_events", side_effect=toggle_yolo_mid_stream):
+                await run_slash_command(app, "/task run deploy")
+                await pilot.pause()
+            assert runtime.yolo_mode
+            assert runtime.settings.model.name == "chat-model"
+
+            # 4. cancel_approval keeps cleanup failure notice visible and still releases approval + focuses input
+            app._is_approval_pending = True
+            app.set_post_stream_cleanup(AsyncMock(side_effect=RuntimeError("cancel cleanup boom")))
+            await app.cancel_approval()
+            await pilot.pause()
+            assert not app.is_approval_pending
+            assert app.focused is app.query_one(ReplInput)
+            assert "cancel cleanup boom" in str(sys_out.render())
+
+    async def test_run_stream_closes_renderer_once_and_restores_focus_on_cancel_and_submit(self) -> None:
+        repl = OllamaREPL(runtime=make_mock_runtime())
+        app = OllamaAgentApp(repl)
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll", ScrollableContainer)
+            inp = app.query_one(ReplInput)
+
+            # 1. Renderer.close() is idempotent and run_stream closes it even if stream fails before entering try
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            renderer = _TUIStreamingRenderer(app, chat_scroll, agent_msg)
+            with patch.object(renderer._timer, "stop", wraps=renderer._timer.stop) as spy_stop:
+                renderer.close()
+                renderer.close()
+                spy_stop.assert_called_once()
+
+            created_renderers: list[_TUIStreamingRenderer] = []
+            orig_init = _TUIStreamingRenderer.__init__
+
+            def capture_init(self_r: _TUIStreamingRenderer, *args: object, **kwargs: object) -> None:
+                orig_init(self_r, *args, **kwargs)  # type: ignore[arg-type]
+                created_renderers.append(self_r)
+
+            with (
+                patch.object(_TUIStreamingRenderer, "__init__", capture_init),
+                patch("ollama_agent.interfaces.tui.app.stream_agent_events", side_effect=RuntimeError("early fail")),
+            ):
+                await app.run_stream("hi", chat_scroll, agent_msg)
+            assert len(created_renderers) == 1
+            assert created_renderers[0]._closed
+
+            # 2. Focus restored to ReplInput on CancelledError in run_stream
+            app.query_one("#chat-scroll").focus()
+            with (
+                patch("ollama_agent.interfaces.tui.app.stream_agent_events", side_effect=asyncio.CancelledError()),
+                pytest.raises(asyncio.CancelledError),
+            ):
+                await app.run_stream("cancel me", chat_scroll, agent_msg)
+            assert app.focused is inp
+
+            # 3. Focus restored to ReplInput immediately when ApprovalPanel is submitted
+            panel = app.query_one(ApprovalPanel)
+            interrupt_event = {
+                "type": "interrupt",
+                "interrupts": [
+                    SimpleNamespace(
+                        id="intr-focus",
+                        value={"action_requests": [{"name": "execute", "args": {"command": "echo ok"}}]},
+                    )
+                ],
+            }
+            app.show_approval_panel(interrupt_event, chat_scroll, agent_msg)
+            await pilot.pause()
+            assert app.focused is not inp
+
+            gate = asyncio.Event()
+
+            async def slow_resume(*_a: object, **_kw: object) -> None:
+                await gate.wait()
+
+            with patch.object(app, "_handle_approval_decision", side_effect=slow_resume):
+                await pilot.press("y")
+                await pilot.pause()
+                assert app.focused is inp
+                assert not panel.display
+                gate.set()
+                await pilot.pause()
+
+    async def test_immediate_command_preserves_running_immediate_worker_and_reset_cancel_notice(self) -> None:
+        repl = OllamaREPL(runtime=make_mock_runtime())
+        app = OllamaAgentApp(repl)
+        started = asyncio.Event()
+        cancelled = False
+
+        async def slow_mcp(_args: list[str]) -> None:
+            nonlocal cancelled
+            started.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+
+        async with app.run_test() as pilot:
+            inp = app.query_one(ReplInput)
+            with patch.object(repl, "get_commands", return_value={"/mcp": slow_mcp}):
+                app.on_repl_input_submitted(ReplInput.Submitted(inp, "/mcp list"))
+                await asyncio.wait_for(started.wait(), timeout=2.0)
+                first_worker = app._current_worker
+                assert first_worker is not None
+
+                # Submitting a second immediate command must NOT clobber the running worker
+                app.on_repl_input_submitted(ReplInput.Submitted(inp, "/yolo"))
+                await pilot.pause()
+                assert app._current_worker is first_worker
+
+                # Dismiss /yolo output first, then cancel slow_mcp worker
+                app.action_cancel_generation()
+                app.action_cancel_generation()
+                await pilot.pause()
+                assert cancelled
+
+            # reset_cancel_notice also clears stale _cleared_queue_on_cancel
+            app._cleared_queue_on_cancel = True
+            app._cancel_notice_shown = True
+            app.reset_cancel_notice()
+            assert not app._cleared_queue_on_cancel
+            assert not app._cancel_notice_shown
+
+    async def test_session_resume_stealth_guard_and_atomic_failure(self) -> None:
+        runtime = make_mock_runtime(thread_id="orig_thread", last_context_tokens=77)
+        repl = OllamaREPL(runtime=runtime)
+        app = OllamaAgentApp(repl)
+
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll", ScrollableContainer)
+            sys_out = app.query_one(SystemOutputWidget)
+            await chat_scroll.mount(UserMessage("Existing message"))
+            await pilot.pause()
+
+            # 1. Stealth mode rejects /session resume without touching thread_id or scroll
+            runtime.stealth_mode = True
+            await run_slash_command(app, "/session resume target_123")
+            assert runtime.thread_id == "orig_thread"
+            assert len(chat_scroll.children) == 1
+            assert "stealth" in str(sys_out.render()).lower()
+            runtime.stealth_mode = False
+
+            # 2. Failure during get_thread_messages keeps thread_id, tokens, and scroll intact
+            runtime.get_thread_messages = AsyncMock(side_effect=RuntimeError("db read failed"))
+            with patch("ollama_agent.interfaces.tui.commands.resume_session", return_value="target_123"):
+                await run_slash_command(app, "/session resume target_123")
+            assert runtime.thread_id == "orig_thread"
+            assert runtime.last_context_tokens == 77
+            assert len(chat_scroll.children) == 1
+            assert "db read failed" in str(sys_out.render())
+
+    async def test_session_and_creator_case_insensitive_and_approval_cleanup(self) -> None:
+        runtime = make_mock_runtime(thread_id="orig_thread")
+        repl = OllamaREPL(runtime=runtime)
+        app = OllamaAgentApp(repl)
+
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll", ScrollableContainer)
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            interrupt = {
+                "type": "interrupt",
+                "interrupts": [
+                    SimpleNamespace(
+                        id="intr-prior",
+                        value={"action_requests": [{"name": "execute", "args": {"command": "ls"}}]},
+                    )
+                ],
+            }
+
+            # 1. Resuming dismisses any prior approval and awaits pending post-stream cleanup
+            app.show_approval_panel(interrupt, chat_scroll, agent_msg)
+            cleanup_mock = AsyncMock()
+            app.set_post_stream_cleanup(cleanup_mock)
+            runtime.get_thread_messages = AsyncMock(return_value=[HumanMessage(content="Restored")])
+            runtime.count_effective_tokens = AsyncMock(return_value=15)
+            runtime.get_pending_interrupts = AsyncMock(return_value=())
+            with patch("ollama_agent.interfaces.tui.commands.resume_session", return_value="target_123"):
+                await run_slash_command(app, "/SESSION RESUME target_123")
+                await pilot.pause()
+            cleanup_mock.assert_awaited_once()
+            assert not app.is_approval_pending
+            assert runtime.thread_id == "target_123"
+            assert runtime.last_context_tokens == 15
+
+            # 2. /SESSION NEW dismisses active approval and awaits pending cleanup
+            app.show_approval_panel(interrupt, chat_scroll, AgentResponse())
+            cleanup_new = AsyncMock()
+            app.set_post_stream_cleanup(cleanup_new)
+            await run_slash_command(app, "/SESSION NEW")
+            await pilot.pause()
+            cleanup_new.assert_awaited_once()
+            assert not app.is_approval_pending
+            assert runtime.thread_id != "target_123"
+
+            # 3. Case-insensitive /TASK CREATE and /SKILL CREATE dispatch correctly
+            with patch.object(app, "run_stream", new_callable=AsyncMock) as mock_stream:
+                await run_slash_command(app, "/TASK CREATE demo-task")
+                mock_stream.assert_awaited_once()
+                assert mock_stream.call_args.kwargs["pinned_skills"] == ("task-creator",)
+
+            with patch.object(app, "run_stream", new_callable=AsyncMock) as mock_stream:
+                await run_slash_command(app, "/SKILL CREATE demo-skill")
+                mock_stream.assert_awaited_once()
+                assert mock_stream.call_args.kwargs["pinned_skills"] == ("skill-creator",)
+
 
 class TestOllamaREPLUnit(unittest.IsolatedAsyncioTestCase):
     """Unit tests for OllamaREPL lifecycle, cleanup, YOLO handler, and Windows command splitting."""
@@ -608,11 +893,14 @@ class TestOllamaREPLUnit(unittest.IsolatedAsyncioTestCase):
         repl = OllamaREPL(runtime=runtime)
         OllamaAgentApp(repl)
 
-        assert "on" in repl.apply_yolo([])
+        toggled_on = repl.apply_yolo([])
+        assert "on" in toggled_on
         assert runtime.yolo_mode
-        assert "off" in repl.apply_yolo(["off"])
+        turned_off = repl.apply_yolo(["off"])
+        assert "off" in turned_off
         assert not runtime.yolo_mode
-        assert "on" in repl.apply_yolo(["on"])
+        turned_on = repl.apply_yolo(["on"])
+        assert "on" in turned_on
         assert runtime.yolo_mode
         runtime.reload.assert_not_called()
 
@@ -628,7 +916,7 @@ class TestOllamaREPLUnit(unittest.IsolatedAsyncioTestCase):
             patch.object(repl, "_get_rag_ctx", return_value=rag_ctx),
             patch(
                 "ollama_agent.interfaces.tui.repl.load_rag_database",
-                side_effect=RAGError("Database 'missing_db' not found"),
+                AsyncMock(side_effect=RAGError("Database 'missing_db' not found")),
             ),
             pytest.raises(RAGError, match="missing_db"),
         ):
@@ -636,6 +924,20 @@ class TestOllamaREPLUnit(unittest.IsolatedAsyncioTestCase):
 
         rag_mgr.aclose.assert_awaited_once()
         runtime.aclose.assert_awaited_once()
+        assert repl._rag_ctx is None
+
+    async def test_repl_cleanup_closes_runtime_even_when_rag_aclose_fails(self) -> None:
+        runtime = make_mock_runtime(aclose=AsyncMock())
+        repl = OllamaREPL(runtime=runtime)
+        rag_mgr = MagicMock(aclose=AsyncMock(side_effect=RuntimeError("rag close boom")))
+        repl._rag_ctx = MagicMock(rag_manager=rag_mgr)
+
+        with pytest.raises(RuntimeError, match="rag close boom"):
+            await repl.cleanup()
+
+        rag_mgr.aclose.assert_awaited_once()
+        runtime.aclose.assert_awaited_once()
+        assert repl._rag_ctx is None
 
     async def test_repl_cleanup_without_rag_still_closes_runtime(self) -> None:
         runtime = make_mock_runtime(aclose=AsyncMock())
@@ -656,3 +958,11 @@ class TestOllamaREPLUnit(unittest.IsolatedAsyncioTestCase):
                 r"C:\My Docs\notes.md",
                 "--dir",
             ]
+            assert _split_command_line(r'/task run deploy msg="hello world" path="C:\My Docs\a.txt"') == [
+                "/task",
+                "run",
+                "deploy",
+                "msg=hello world",
+                r"path=C:\My Docs\a.txt",
+            ]
+            assert _split_command_line("/queue rm #1") == ["/queue", "rm", "#1"]

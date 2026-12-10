@@ -5,16 +5,17 @@ from __future__ import annotations
 import shlex
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from deepagents import FilesystemPermission
 from deepagents.backends.protocol import BackendProtocol
 from deepagents.backends.utils import validate_path
 from deepagents.middleware._fs_interrupt import _build_interrupt_on_from_permissions, _candidate_paths
-from deepagents.middleware.filesystem import _check_fs_permission
+from deepagents.middleware.filesystem import _FS_WCMATCH_FLAGS, _check_fs_permission
 from langchain.agents.middleware import InterruptOnConfig
 from langchain_core.tools import BaseTool
 from langgraph.config import get_config
+from wcmatch import glob as wcglob
 
 from ..settings import HITLSettings
 
@@ -25,13 +26,25 @@ _WRITE_TOOLS: frozenset[str] = frozenset({"write_file", "edit_file", "delete"})
 _SHELL_RAW_UNSAFE_CHARS: tuple[str, ...] = ("`", "$", "\n", "\r", "\x00")
 _WIN_UNSAFE_CHARS: tuple[str, ...] = ("%", "^", "!")
 _SHELL_OPERATOR_CHARS: frozenset[str] = frozenset(";&|<>()")
-_UNSAFE_FLAGS: frozenset[str] = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete", "--output"})
+_UNSAFE_FLAGS: frozenset[str] = frozenset(
+    {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls", "--output"}
+)
+_FS_DOTGLOB_FLAGS = _FS_WCMATCH_FLAGS | wcglob.DOTGLOB
+_EXACT_FS_TOOLS: tuple[tuple[str, str, str], ...] = (
+    ("read_file", "read", "file_path"),
+    ("write_file", "write", "file_path"),
+    ("edit_file", "write", "file_path"),
+)
 
 
 def _tokenize_command(text: str) -> list[str]:
     lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
+    if sys.platform == "win32":
+        lexer.quotes = '"'
+        lexer.escape = ""
+        lexer.escapedquotes = ""
     try:
         return list(lexer)
     except ValueError:
@@ -67,14 +80,7 @@ def expand_read_only_patterns(paths: Sequence[str]) -> list[str]:
         expanded.append(pattern)
         if pattern.endswith("/**"):
             prefix = pattern.removesuffix("/**")
-            expanded.extend(
-                (
-                    f"{prefix}/.**",
-                    f"{prefix}/**/.**",
-                    f"{prefix}/.*/**",
-                    f"{prefix}/**/.*/**",
-                )
-            )
+            expanded.extend((f"{prefix}/**/.**", f"{prefix}/**/.*/**"))
     return expanded
 
 
@@ -98,6 +104,30 @@ def is_denied_write_call(
     return any(_check_fs_permission(rules, "write", path) == "deny" for path in _candidate_paths(backend, normalized))
 
 
+def _make_dotglob_exact_when(
+    patterns: Sequence[str],
+    path_arg_name: str,
+    backend: BackendProtocol,
+) -> Callable[[Any], bool]:
+    pattern_tuple = tuple(patterns)
+
+    def when(req: Any) -> bool:  # noqa: ANN401
+        raw_path = req.tool_call.get("args", {}).get(path_arg_name)
+        if not isinstance(raw_path, str):
+            return False
+        try:
+            normalized = validate_path(raw_path)
+        except ValueError:
+            return False
+        return any(
+            wcglob.globmatch(candidate, pattern, flags=_FS_DOTGLOB_FLAGS)
+            for candidate in _candidate_paths(backend, normalized)
+            for pattern in pattern_tuple
+        )
+
+    return when
+
+
 def build_fs_interrupt_configs(
     hitl_settings: HITLSettings,
     active_routes: Sequence[str],
@@ -106,15 +136,21 @@ def build_fs_interrupt_configs(
     """Build per-tool ``InterruptOnConfig`` predicates for configured filesystem interrupt paths."""
     prefixes = tuple(active_routes)
     rules: list[FilesystemPermission] = []
+    patterns_by_op: dict[str, list[str]] = {}
     if read_paths := [p for p in hitl_settings.interrupt_read_paths if p.startswith(prefixes)]:
-        rules.append(
-            FilesystemPermission(operations=["read"], paths=expand_read_only_patterns(read_paths), mode="interrupt")
-        )
+        rules.append(FilesystemPermission(operations=["read"], paths=read_paths, mode="interrupt"))
+        patterns_by_op["read"] = read_paths
     if write_paths := [p for p in hitl_settings.interrupt_write_paths if p.startswith(prefixes)]:
-        rules.append(
-            FilesystemPermission(operations=["write"], paths=expand_read_only_patterns(write_paths), mode="interrupt")
-        )
-    return _build_interrupt_on_from_permissions(rules, backend)
+        rules.append(FilesystemPermission(operations=["write"], paths=write_paths, mode="interrupt"))
+        patterns_by_op["write"] = write_paths
+    configs = _build_interrupt_on_from_permissions(rules, backend)
+    for tool_name, op, path_arg in _EXACT_FS_TOOLS:
+        if tool_name in configs and op in patterns_by_op:
+            configs[tool_name] = InterruptOnConfig(
+                allowed_decisions=configs[tool_name]["allowed_decisions"],
+                when=_make_dotglob_exact_when(patterns_by_op[op], path_arg, backend),
+            )
+    return configs
 
 
 def is_ask_user_enabled(
@@ -153,30 +189,47 @@ def _wrap_fs_when(
     return when
 
 
+def _build_override_entry(
+    tool_name: str,
+    *,
+    rule: Literal[True] | Sequence[str],
+    should_interrupt_tool: Callable[[Any], bool],
+    should_interrupt_ask_user: Callable[[Any], bool] | None,
+) -> dict[str, Any]:
+    if rule is True:
+        decisions = ["respond"] if tool_name == "ask_user" else list(DEFAULT_ALLOWED_DECISIONS)
+    else:
+        decisions = list(dict.fromkeys(rule))
+    entry: dict[str, Any] = {
+        "allowed_decisions": decisions,
+        "description": describe_tool_call,
+    }
+    when_fn = should_interrupt_ask_user if tool_name == "ask_user" else should_interrupt_tool
+    if when_fn is not None:
+        entry["when"] = when_fn
+    return entry
+
+
 def _apply_tool_overrides(
     config: dict[str, Any],
     tool_overrides: Mapping[str, bool | Sequence[str]],
     should_interrupt_tool: Callable[[Any], bool],
     should_interrupt_ask_user: Callable[[Any], bool] | None,
+    *,
+    include_ask_user: bool,
 ) -> None:
     for tool_name, rule in tool_overrides.items():
         if rule is False:
             config.pop(tool_name, None)
             continue
-        when_fn = (
-            should_interrupt_ask_user
-            if (tool_name == "ask_user" and should_interrupt_ask_user is not None)
-            else should_interrupt_tool
+        if tool_name == "ask_user" and not include_ask_user:
+            continue
+        config[tool_name] = _build_override_entry(
+            tool_name,
+            rule=rule,
+            should_interrupt_tool=should_interrupt_tool,
+            should_interrupt_ask_user=should_interrupt_ask_user,
         )
-        if rule is True:
-            decisions = ["respond"] if tool_name == "ask_user" else list(DEFAULT_ALLOWED_DECISIONS)
-        else:
-            decisions = list(dict.fromkeys(rule))
-        config[tool_name] = {
-            "allowed_decisions": decisions,
-            "when": when_fn,
-            "description": describe_tool_call,
-        }
 
 
 def _apply_fs_interrupt_configs(
@@ -225,7 +278,13 @@ def build_interrupt_config(
         config["ask_user"] = ask_cfg
 
     if tool_overrides:
-        _apply_tool_overrides(config, tool_overrides, should_interrupt_tool, should_interrupt_ask_user)
+        _apply_tool_overrides(
+            config,
+            tool_overrides,
+            should_interrupt_tool,
+            should_interrupt_ask_user,
+            include_ask_user=include_ask_user,
+        )
 
     if fs_interrupt_configs:
         _apply_fs_interrupt_configs(config, fs_interrupt_configs, should_interrupt_tool, paused_tool_call_ids)

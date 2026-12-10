@@ -13,7 +13,7 @@ from rich.markup import escape
 
 from .agent import AgentRuntime
 from .agent.builtin_tools import set_tool_timeout
-from .core import check_ollama_version, validate_reasoning_effort
+from .core import check_ollama_version, require_text, validate_reasoning_effort
 from .i18n import SUPPORTED_LOCALES, _, get_locale, set_locale
 from .interfaces.cli import create_argument_parser, handle_subcommand, run_prompt_session
 from .interfaces.commands.dispatch import DOMAIN_ERRORS
@@ -80,9 +80,9 @@ def _extract_early_language(argv: list[str]) -> str | None:
 
 def _apply_cli_overrides(settings: Settings, args: argparse.Namespace) -> None:
     """Apply CLI arguments to runtime settings."""
-    if args.model:
-        settings.model.name = args.model
-    if args.effort:
+    if args.model is not None:
+        settings.model.name = require_text(args.model, _("Model"), ValueError)
+    if args.effort is not None:
         settings.model.reasoning_effort = validate_reasoning_effort(args.effort)
     if args.num_ctx is not None:
         settings.model.context_window = args.num_ctx
@@ -130,8 +130,11 @@ def main() -> None:
         parser = create_argument_parser()
         args = parser.parse_args()
 
-        if args.command and args.prompt:
+        if args.command and args.prompt is not None:
             parser.error(_("--prompt cannot be used together with a subcommand."))
+
+        if args.prompt is not None and not args.prompt.strip():
+            parser.error(_("{name} cannot be empty.", name=_("Prompt")))
 
         if args.config_reset:
             for msg in reset_config(args.config_reset):
@@ -147,7 +150,7 @@ def main() -> None:
         check_ollama_version(runtime_settings.model.base_url)
         ensure_model_configured(runtime_settings, console=console, persisted_settings=persisted_settings)
 
-        if args.prompt:
+        if args.prompt is not None:
             run_prompt_session(args, runtime_settings, persisted_settings=persisted_settings)
             return
 

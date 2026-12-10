@@ -46,5 +46,5 @@ Do NOT use `rag_search` for:
 Best practices:
 - Query using specific keywords or semantic questions relevant to the target topic.
 - Start with default `top_k` ({{ rag.default_top_k }}); increase only if initial results are insufficient.
-- Use the `context` field for direct answer synthesis, and cite source files when relevant.
+- Synthesize answers directly from the retrieved passages, and cite source files when relevant.
 {% endif %}

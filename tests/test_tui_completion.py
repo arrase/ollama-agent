@@ -16,6 +16,7 @@ from textual.widgets import OptionList
 from ollama_agent.interfaces.tui import OllamaREPL
 from ollama_agent.interfaces.tui.app import OllamaAgentApp
 from ollama_agent.interfaces.tui.completion import (
+    AT_MENTION_RE,
     _get_cached_models,
     _list_models_sync,
     _model_cache,
@@ -25,7 +26,7 @@ from ollama_agent.interfaces.tui.completion import (
     slash_completions,
 )
 from ollama_agent.interfaces.tui.widgets import ReplInput
-from ollama_agent.settings.config import Settings
+from ollama_agent.settings.config import SAMPLING_PARAM_BOUNDS, Settings
 
 
 class TestCompletionUnit(unittest.TestCase):
@@ -82,6 +83,37 @@ class TestCompletionUnit(unittest.TestCase):
                     assert noisy not in all_paths
                 assert not any("noise.txt" in p for p in all_paths)
 
+                # Leading "/" and traversing into excluded dirs return empty
+                assert list(file_completions("/")) == []
+                assert list(file_completions("/etc/passwd")) == []
+                assert list(file_completions(".git/")) == []
+                assert list(file_completions(".git/n")) == []
+                assert list(file_completions("node_modules/")) == []
+
+    def test_file_completions_skips_symlinks_escaping_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as outer_tmp:
+            outer = Path(outer_tmp)
+            secret_file = outer / "secret.txt"
+            secret_file.write_text("top-secret", encoding="utf-8")
+            outside_dir = outer / "outside_dir"
+            outside_dir.mkdir()
+            (outside_dir / "leak.txt").write_text("leak", encoding="utf-8")
+
+            workspace = outer / "workspace"
+            workspace.mkdir()
+            (workspace / "local.txt").write_text("ok", encoding="utf-8")
+            (workspace / "escape_file.txt").symlink_to(secret_file)
+            (workspace / "escape_dir").symlink_to(outside_dir)
+            (workspace / "inside_link.txt").symlink_to(workspace / "local.txt")
+
+            with patch("pathlib.Path.cwd", return_value=workspace):
+                entries = [p for p, _ in file_completions("")]
+                assert "local.txt" in entries
+                assert "inside_link.txt" in entries
+                assert "escape_file.txt" not in entries
+                assert "escape_dir/" not in entries
+                assert list(file_completions("escape_dir/")) == []
+
     def test_rag_completion_is_read_only_without_disk_or_global_side_effects(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             missing_rag_dir = Path(tmpdir) / "nonexistent_rag"
@@ -136,6 +168,20 @@ class TestCompletionUnit(unittest.TestCase):
         effort_set_comps = [cmd for cmd, _ in slash_completions("/effort set ", repl, ())]
         assert "/effort set default" in effort_set_comps
         assert "/effort set high" in effort_set_comps
+
+        # Non-sequence thinking["values"] (e.g. None or str) must not crash effort completion
+        for bad_values in (None, "invalid"):
+            with self.subTest(bad_values=bad_values):
+                runtime.model.show_info = MagicMock(thinking={"values": bad_values, "default": "low"})
+                assert [cmd for cmd, _ in slash_completions("/effort set ", repl, ())] == ["/effort set default"]
+
+        # /params set completes all SAMPLING_PARAM_BOUNDS with low..high metadata
+        param_comps = {cmd: text.plain for cmd, text in slash_completions("/params set ", repl, ())}
+        for name, (low, high) in SAMPLING_PARAM_BOUNDS.items():
+            key = f"/params set {name}"
+            assert key in param_comps
+            assert f"{low}..{high}" in param_comps[key]
+        assert [cmd for cmd, _ in slash_completions("/params set TEMP", repl, ())] == ["/params set temperature"]
 
     def test_model_cache_does_not_cache_empty_on_transient_error_and_refreshes_stale(self) -> None:
         mock_m1 = MagicMock(model="qwen3:8b", size=4 * 1024**3)
@@ -202,15 +248,26 @@ class TestCompletionUnit(unittest.TestCase):
         result = _list_models_sync("http://ollama.local:11434")
         mock_client_cls.assert_called_once_with(host="http://ollama.local:11434", timeout=2.0)
         mock_client.list.assert_called_once_with()
+        mock_client.close.assert_called_once_with()
         assert result == models_list
 
-    def test_is_exact_completion_match(self) -> None:
+    def test_is_exact_completion_match_and_at_mention_delimiters(self) -> None:
         assert is_exact_completion_match("/model", "/model")
+        assert is_exact_completion_match("/MODEL", "/model")
+        assert is_exact_completion_match("  /TASK   RUN  ", "/task run")
         assert is_exact_completion_match("Review @src/main.py", "src/main.py")
         assert is_exact_completion_match("@README.md", "README.md")
         assert not is_exact_completion_match("Review @src/ma", "src/main.py")
         assert not is_exact_completion_match("Review @src/", "src/")
         assert not is_exact_completion_match('Review @"my file.txt', "my file.txt")
+
+        # Closing delimiters terminate bare @-mentions
+        assert AT_MENTION_RE.search("(@README.md)") is None
+        assert AT_MENTION_RE.search("[@README.md]") is None
+        assert AT_MENTION_RE.search("{@README.md}") is None
+        open_match = AT_MENTION_RE.search("(@README.md")
+        assert open_match is not None
+        assert open_match.group(3) == "README.md"
 
 
 class TestAutocompleteUI(unittest.IsolatedAsyncioTestCase):

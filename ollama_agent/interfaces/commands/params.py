@@ -15,12 +15,10 @@ from ...core import (
     validate_and_normalize_effort,
 )
 from ...i18n import _
-from ...settings.config import SAMPLING_PARAM_BOUNDS
+from ...settings import validate_sampling_param
 from .models import apply_runtime_change
 
 __all__ = [
-    "SAMPLING_PARAM_BOUNDS",
-    "VALID_SAMPLING_PARAMS",
     "set_context_window",
     "set_effort",
     "set_model_param",
@@ -28,15 +26,6 @@ __all__ = [
     "show_effort",
     "show_model_params",
 ]
-
-VALID_SAMPLING_PARAMS: dict[str, type] = {
-    "temperature": float,
-    "top_p": float,
-    "top_k": int,
-    "min_p": float,
-    "presence_penalty": float,
-    "repeat_penalty": float,
-}
 
 
 def show_effort(console: Console, runtime: AgentRuntime) -> None:
@@ -54,7 +43,8 @@ def show_effort(console: Console, runtime: AgentRuntime) -> None:
             "Current reasoning effort: {effort} (model: {model})\nUsage: /effort <level> | default",
             effort=effort_display,
             model=model,
-        )
+        ),
+        markup=False,
     )
     if thinking_cfg and "values" in thinking_cfg and "default" in thinking_cfg:
         console.print(
@@ -62,7 +52,8 @@ def show_effort(console: Console, runtime: AgentRuntime) -> None:
                 "Model thinking controls: {values} (default: {default})",
                 values=thinking_cfg["values"],
                 default=thinking_cfg["default"],
-            )
+            ),
+            markup=False,
         )
 
 
@@ -115,7 +106,8 @@ def show_context_window(console: Console, runtime: AgentRuntime) -> None:
                 ctx=ctx,
                 effective=effective,
                 model=model,
-            )
+            ),
+            markup=False,
         )
     else:
         console.print(
@@ -124,7 +116,8 @@ def show_context_window(console: Console, runtime: AgentRuntime) -> None:
                 "Usage: /context <size|max> (e.g. 8192, 16384, 32768, max)",
                 ctx=ctx,
                 model=model,
-            )
+            ),
+            markup=False,
         )
 
 
@@ -206,43 +199,10 @@ async def set_model_param(
     runtime: AgentRuntime,
 ) -> None:
     """Set a model sampling parameter for the active session and save to settings."""
-    norm_name = param_name.lower().strip()
-    if norm_name == "repetition_penalty":
-        norm_name = "repeat_penalty"
-
-    if norm_name not in VALID_SAMPLING_PARAMS:
-        valid_list = ", ".join(sorted(VALID_SAMPLING_PARAMS))
-        unknown_msg = _(
-            "Unknown parameter '{param_name}'. Valid parameters: {valid_list}",
-            param_name=param_name,
-            valid_list=valid_list,
-        )
-        console.print(f"[red]{escape(unknown_msg)}[/red]")
-        return
-
-    expected_type = VALID_SAMPLING_PARAMS[norm_name]
     try:
-        val = expected_type(value_str)
-    except ValueError:
-        type_name = "integer" if expected_type is int else "float"
-        invalid_msg = _(
-            "Invalid value '{value_str}' for '{norm_name}'. Expected {type_name}.",
-            value_str=value_str,
-            norm_name=norm_name,
-            type_name=type_name,
-        )
-        console.print(f"[red]{escape(invalid_msg)}[/red]")
-        return
-
-    low, high = SAMPLING_PARAM_BOUNDS[norm_name]
-    if not (low <= val <= high):
-        out_of_range = _(
-            "'{norm_name}' must be between {low} and {high}.",
-            norm_name=norm_name,
-            low=low,
-            high=high,
-        )
-        console.print(f"[red]{escape(out_of_range)}[/red]")
+        norm_name, val = validate_sampling_param(param_name, value_str)
+    except ValueError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
         return
 
     await apply_runtime_change(

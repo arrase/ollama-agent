@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 
 from rich.console import Console
@@ -31,10 +32,14 @@ class RAGContext:
             error=RAGError,
         )[0]
 
+    async def aresolve_database(self, name: str) -> str:
+        """Find a database by name/prefix without blocking the event loop."""
+        return await asyncio.to_thread(self.resolve_database, name)
 
-def list_rag_databases(ctx: RAGContext) -> None:
+
+async def list_rag_databases(ctx: RAGContext) -> None:
     """List all RAG databases."""
-    dbs = ctx.rag_manager.list_databases()
+    dbs = await ctx.rag_manager.alist_databases()
     if not dbs:
         ctx.console.print(f"[yellow]{_('No RAG databases found.')}[/yellow]")
         ctx.console.print(f"[dim]{_('Create one with /rag create <name>')}[/dim]")
@@ -51,34 +56,34 @@ def list_rag_databases(ctx: RAGContext) -> None:
     ctx.console.print(table)
 
 
-def create_rag_database(ctx: RAGContext, name: str) -> None:
+async def create_rag_database(ctx: RAGContext, name: str) -> None:
     """Create a new RAG database."""
-    created = ctx.rag_manager.create_database(name)
+    created = await ctx.rag_manager.acreate_database(name)
     ctx.console.print(f"[green]✓ {_('RAG database created: {created}', created=created)}[/green]")
     ctx.console.print(f"[dim]{_('Load it with /rag load {created}', created=created)}[/dim]")
 
 
-def delete_rag_database(ctx: RAGContext, name: str) -> None:
+async def delete_rag_database(ctx: RAGContext, name: str) -> None:
     """Delete a RAG database."""
-    full_name = ctx.resolve_database(name)
-    ctx.rag_manager.delete_database(full_name)
+    full_name = await ctx.aresolve_database(name)
+    await ctx.rag_manager.adelete_database(full_name)
     ctx.console.print(f"[green]✓ {_('Deleted RAG database: {full_name}', full_name=full_name)}[/green]")
 
 
-def load_rag_database(ctx: RAGContext, name: str) -> None:
+async def load_rag_database(ctx: RAGContext, name: str) -> None:
     """Load a RAG database."""
-    full_name = ctx.resolve_database(name)
-    ctx.rag_manager.load_database(full_name)
+    full_name = await ctx.aresolve_database(name)
+    await ctx.rag_manager.aload_database(full_name)
     ctx.console.print(f"[green]✓ {_('Loaded RAG database: {full_name}', full_name=full_name)}[/green]")
 
 
-def unload_rag_database(ctx: RAGContext) -> None:
+async def unload_rag_database(ctx: RAGContext) -> None:
     """Unload the current RAG database."""
-    if ctx.rag_manager.current_database is None:
+    name = ctx.rag_manager.current_database
+    if name is None:
         ctx.console.print(f"[yellow]{_('No RAG database is currently loaded.')}[/yellow]")
         return
-    name = ctx.rag_manager.current_database
-    ctx.rag_manager.unload()
+    await ctx.rag_manager.aunload()
     ctx.console.print(f"[green]✓ {_('Unloaded RAG database: {name}', name=name)}[/green]")
 
 
@@ -89,15 +94,19 @@ async def add_rag_file(ctx: RAGContext, file_path: str) -> None:
     ctx.console.print(f"[green]✓ {msg}[/green]")
 
 
-async def add_rag_directory(ctx: RAGContext, dir_path: str) -> None:
-    """Add all files from a directory to the current RAG database."""
+async def add_rag_directory(ctx: RAGContext, dir_path: str) -> bool:
+    """Add all files from a directory to the current RAG database.
+
+    Returns ``False`` when at least one file failed and none succeeded.
+    """
     result = await ctx.rag_manager.add_directory(dir_path)
     added = result["added"]
     skipped = result["skipped"]
     failed = result["failed"]
     truncated = result["truncated"]
+    total_failure = failed > 0 and added == 0
     msg = _("Added {added} files (skipped: {skipped}, failed: {failed})", added=added, skipped=skipped, failed=failed)
-    if failed > 0 and added == 0:
+    if total_failure:
         ctx.console.print(f"[red]✕ {msg}[/red]")
     elif failed > 0 or truncated:
         ctx.console.print(f"[yellow]⚠ {msg}[/yellow]")
@@ -109,6 +118,7 @@ async def add_rag_directory(ctx: RAGContext, dir_path: str) -> None:
             limit=MAX_INDEXED_FILES,
         )
         ctx.console.print(f"[yellow]{cap_msg}[/yellow]")
+    return not total_failure
 
 
 def show_rag_status(ctx: RAGContext) -> None:

@@ -152,6 +152,45 @@ class TestStreamingSystem(unittest.IsolatedAsyncioTestCase):
 
         assert "ABCDE" in console.export_text()
 
+    def test_console_streaming_renderer_resets_live_after_tool_call_in_tty(self) -> None:
+        buf = io.StringIO()
+        console = Console(file=buf, force_terminal=True, force_interactive=True, width=80, color_system=None)
+        renderer = ConsoleStreamingRenderer(console=console)
+
+        renderer.on_event({"type": "text_delta", "content": "Line 1\n\nLine 2"})
+        renderer.on_event({"type": "tool_call", "name": "search"})
+        renderer.on_event({"type": "tool_output", "name": "search", "output_len": 10})
+        renderer.on_event({"type": "text_delta", "content": "Second text"})
+        renderer.close()
+
+        output = buf.getvalue()
+        assert "\x1b[1A" not in output
+        assert "Line 1" in output
+        assert "Calling tool: search" in output
+        assert "Second text" in output
+
+    def test_console_streaming_renderer_adds_newline_after_live_in_non_tty(self) -> None:
+        buf = io.StringIO()
+        console = Console(file=buf, force_terminal=False, width=80)
+        renderer = ConsoleStreamingRenderer(console=console)
+
+        renderer.on_event({"type": "text_delta", "content": "First text"})
+        renderer.on_event({"type": "tool_call", "name": "search"})
+        renderer.on_event({"type": "tool_output", "name": "search", "output_len": 10})
+        renderer.on_event({"type": "text_delta", "content": "Second text"})
+        renderer.on_event({"type": "warning", "content": "Watch out"})
+        renderer.close()
+
+        lines = buf.getvalue().splitlines()
+        first_idx = next(i for i, line in enumerate(lines) if "First text" in line)
+        tool_idx = next(i for i, line in enumerate(lines) if "Calling tool: search" in line)
+        second_idx = next(i for i, line in enumerate(lines) if "Second text" in line)
+        warn_idx = next(i for i, line in enumerate(lines) if "Watch out" in line)
+        assert first_idx < tool_idx
+        assert second_idx < warn_idx
+        assert "Calling tool: search" not in lines[first_idx]
+        assert "Watch out" not in lines[second_idx]
+
     def test_console_streaming_renderer_tool_output_ends_reasoning(self) -> None:
         console = Console(file=io.StringIO(), record=True)
         renderer = ConsoleStreamingRenderer(console=console)
@@ -239,6 +278,35 @@ class TestStreamingSystem(unittest.IsolatedAsyncioTestCase):
         assert completed is False
         assert renderer.closed
         assert renderer.errors == [{"type": "error", "content": "Model crashed"}]
+
+    async def test_stream_agent_events_closes_generator_on_renderer_exception(self) -> None:
+        mock_runtime = MagicMock()
+        closed = False
+
+        async def fake_stream(
+            _prompt: str, *, pinned_skills: Sequence[str] = ()
+        ) -> AsyncGenerator[dict[str, Any], None]:
+            nonlocal closed
+            _ = pinned_skills
+            try:
+                yield {"type": "text_delta", "content": "first"}
+                yield {"type": "text_delta", "content": "second"}
+            finally:
+                closed = True
+
+        mock_runtime.run_streamed = fake_stream
+
+        class FailingRenderer(DummyRenderer):
+            def on_text_delta(self, event: dict[str, Any]) -> None:
+                _ = event
+                raise RuntimeError("render failed")
+
+        renderer = FailingRenderer()
+        with pytest.raises(RuntimeError, match="render failed"):
+            await stream_agent_events(mock_runtime, "p", renderer)
+
+        assert closed
+        assert renderer.closed
 
     async def test_run_non_interactive_uses_provided_console(self) -> None:
         mock_runtime = MagicMock()
@@ -439,7 +507,8 @@ class TestInterruptHandling(unittest.IsolatedAsyncioTestCase):
         # EOF in respond mode cancels cleanly
         with self._mock_tty_input(side_effect=EOFError):
             renderer, _ = self._make_renderer()
-            assert await renderer.handle_interrupt(event, MagicMock()) is None
+            result = await renderer.handle_interrupt(event, MagicMock())
+        assert result is None
 
         # Non-ask_user tool with ["respond"] displays tool name and formatted arguments
         non_ask_event = self._interrupt_event(
@@ -503,16 +572,19 @@ class TestInterruptHandling(unittest.IsolatedAsyncioTestCase):
         event = {"type": "interrupt", "interrupts": [SimpleNamespace(id="custom-1", value="Approve migration?")]}
         with self._mock_tty_input(answers=['{"approved": true}']):
             renderer, _ = self._make_renderer()
-            assert await renderer.handle_interrupt(event, MagicMock()) == {"custom-1": {"approved": True}}
+            result = await renderer.handle_interrupt(event, MagicMock())
+        assert result == {"custom-1": {"approved": True}}
 
         with self._mock_tty_input(answers=["plain reply"]):
             renderer, _ = self._make_renderer()
-            assert await renderer.handle_interrupt(event, MagicMock()) == {"custom-1": "plain reply"}
+            result = await renderer.handle_interrupt(event, MagicMock())
+        assert result == {"custom-1": "plain reply"}
 
         # Scalar-looking strings must stay strings instead of being silently coerced by json.loads
         with self._mock_tty_input(answers=["123"]):
             renderer, _ = self._make_renderer()
-            assert await renderer.handle_interrupt(event, MagicMock()) == {"custom-1": "123"}
+            result = await renderer.handle_interrupt(event, MagicMock())
+        assert result == {"custom-1": "123"}
 
         # Non-JSON-serializable custom payload (e.g. Path) formats cleanly via default=str
         non_json_event = {
@@ -521,18 +593,21 @@ class TestInterruptHandling(unittest.IsolatedAsyncioTestCase):
         }
         with self._mock_tty_input(answers=["ok"]):
             renderer, console = self._make_renderer()
-            assert await renderer.handle_interrupt(non_json_event, MagicMock()) == {"custom-path": "ok"}
+            result = await renderer.handle_interrupt(non_json_event, MagicMock())
+        assert result == {"custom-path": "ok"}
         assert "/var/data/file.txt" in console.export_text()
 
         # interrupt(None) still prompts as custom interrupt
         none_event = {"type": "interrupt", "interrupts": [SimpleNamespace(id="custom-none", value=None)]}
         with self._mock_tty_input(answers=["confirmed"]):
             renderer, _ = self._make_renderer()
-            assert await renderer.handle_interrupt(none_event, MagicMock()) == {"custom-none": "confirmed"}
+            result = await renderer.handle_interrupt(none_event, MagicMock())
+        assert result == {"custom-none": "confirmed"}
 
         with self._mock_tty_input(side_effect=EOFError):
             renderer, _ = self._make_renderer()
-            assert await renderer.handle_interrupt(event, MagicMock()) is None
+            result = await renderer.handle_interrupt(event, MagicMock())
+        assert result is None
 
     async def test_sequential_multi_action_and_parallel_interrupts(self) -> None:
         runtime = MagicMock()
@@ -660,7 +735,8 @@ class TestInterruptHandling(unittest.IsolatedAsyncioTestCase):
                     patch("threading.excepthook", side_effect=thread_errors.append),
                 ):
                     task = asyncio.create_task(ConsoleStreamingRenderer._prompt())
-                    assert await asyncio.to_thread(started.wait, 2.0)
+                    started_ok = await asyncio.to_thread(started.wait, 2.0)
+                    assert started_ok
                     task.cancel()
                     with pytest.raises(asyncio.CancelledError):
                         await task
@@ -700,7 +776,8 @@ class TestInterruptHandling(unittest.IsolatedAsyncioTestCase):
 
                 async def _start_and_cancel() -> None:
                     task = asyncio.create_task(ConsoleStreamingRenderer._prompt())
-                    assert await asyncio.to_thread(started.wait, 2.0)
+                    started_ok = await asyncio.to_thread(started.wait, 2.0)
+                    assert started_ok
                     task.cancel()
                     with pytest.raises(asyncio.CancelledError):
                         await task
@@ -920,13 +997,6 @@ class TestParseInterrupts(unittest.TestCase):
                                 "args": {},
                                 "description": "[agent:worker-1] Tool execution requires approval\n\nTool: execute",
                             },
-                            {"name": "execute", "args": {}, "agent_name": "planner", "description": "Run tests"},
-                            {
-                                "name": "execute",
-                                "args": {},
-                                "agent_name": "planner",
-                                "description": "[agent:other] Run tests",
-                            },
                         ]
                     },
                 )
@@ -942,8 +1012,6 @@ class TestParseInterrupts(unittest.TestCase):
             ("code reviewer", ""),
             ("code reviewer", "Runs git diff"),
             ("worker-1", ""),
-            ("planner", "Run tests"),
-            ("planner", "Run tests"),
         ]
         assert [(a.agent_name, a.description) for a in actions] == expected
 

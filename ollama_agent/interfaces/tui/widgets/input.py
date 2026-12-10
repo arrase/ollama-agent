@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, ClassVar, cast
+from typing import Any, cast
 
-from rich.markup import escape
+from rich.text import Text
 from textual import events
-from textual.binding import BindingType
+from textual.binding import BindingsMap
 from textual.message import Message
 from textual.widgets import OptionList, TextArea
 
@@ -24,23 +24,24 @@ _MAX_INPUT_HEIGHT = 8
 class ReplInput(TextArea):
     """Interactive input field that captures Tab/arrow keys for autocomplete."""
 
-    BINDINGS: ClassVar[list[BindingType]] = [
-        ("ctrl+v", "paste", _("Paste")),
-        ("super+v", "paste", _("Paste")),
-        ("shift+insert", "paste", _("Paste")),
-    ]
-
     def __init__(self, **kwargs: Any) -> None:
         kwargs.setdefault("highlight_cursor_line", False)
         kwargs.setdefault("show_line_numbers", False)
         kwargs.setdefault("placeholder", _("Ask anything, / for commands, @ for files..."))
         super().__init__(**kwargs)
+        custom = BindingsMap(
+            [
+                ("ctrl+v", "paste", _("Paste")),
+                ("super+v", "paste", _("Paste")),
+                ("shift+insert", "paste", _("Paste")),
+            ]
+        )
+        self._bindings = BindingsMap.from_keys({**self._bindings.key_to_bindings, **custom.key_to_bindings})
         self._history: list[str] = []
         self._history_index: int = 0
         self._temp_input: str = ""
 
     def on_mount(self) -> None:
-        super().on_mount()  # type: ignore[no-untyped-call]
         self._update_height()
         self.run_worker(self._load_history())
 
@@ -52,7 +53,7 @@ class ReplInput(TextArea):
         self._update_height()
 
     def on_resize(self, _event: events.Resize) -> None:
-        self._update_height()
+        self.call_after_refresh(self._update_height)
 
     async def _load_history(self) -> None:
         try:
@@ -60,29 +61,27 @@ class ReplInput(TextArea):
         except HistoryError as exc:
             _log.warning("Prompt history unavailable: %s", exc)
             app = cast(TUIAppProtocol, self.app)
-            notice = escape(_("Prompt history unavailable: {exc}", exc=exc))
-            app.show_system_notice(f"[yellow]⚠ {notice}[/yellow]")
+            app.show_system_notice(Text(f"⚠ {_('Prompt history unavailable: {exc}', exc=exc)}", style="yellow"))
             return
         if not db_entries:
             return
         merged = list(db_entries)
         for entry in self._history:
-            if not merged or merged[-1] != entry:
+            if merged[-1] != entry:
                 merged.append(entry)
         added_prefix = len(merged) - len(self._history)
         self._history = merged
         self._history_index += added_prefix
 
     def add_history_entry(self, entry: str) -> None:
+        self._history_index = len(self._history)
+        self._temp_input = ""
         if not entry or entry.startswith("/"):
             return
         if self._history and self._history[-1] == entry:
-            self._history_index = len(self._history)
-            self._temp_input = ""
             return
         self._history.append(entry)
         self._history_index = len(self._history)
-        self._temp_input = ""
 
     class Submitted(Message):
         """Emitted when the user submits the input."""
@@ -102,42 +101,37 @@ class ReplInput(TextArea):
             autolist.highlighted -= 1
 
     def _handle_autocomplete_key(self, event: events.Key, app: TUIAppProtocol, autolist: OptionList) -> bool:
-        if not autolist.display or autolist.option_count == 0:
+        if autolist.option_count == 0:
             return False
-
-        if event.key in ("down", "up", "tab", "escape"):
-            event.stop()
-            event.prevent_default()
-            if event.key in ("down", "up"):
-                self._navigate_autocomplete(event.key, autolist)
-            elif event.key == "tab" and autolist.highlighted is not None:
+        if event.key in ("down", "up"):
+            self._navigate_autocomplete(event.key, autolist)
+        elif event.key == "tab":
+            if autolist.highlighted is not None:
                 app.accept_completion(autolist.highlighted)
-            elif event.key == "escape":
-                app.hide_autocomplete()
-            return True
-
-        if event.key == "enter" and autolist.highlighted is not None:
+        elif event.key == "escape":
+            app.hide_autocomplete()
+        elif event.key == "enter" and autolist.highlighted is not None:
             opt = autolist.get_option_at_index(autolist.highlighted)
-            if opt and opt.id and is_exact_completion_match(self.text, opt.id):
+            if opt.id and is_exact_completion_match(self.text, opt.id):
                 app.hide_autocomplete()
                 return False
-            event.stop()
-            event.prevent_default()
             app.accept_completion(autolist.highlighted)
-            return True
-        return False
+        else:
+            return False
+        event.stop()
+        event.prevent_default()
+        return True
 
     def move_cursor_to_end(self) -> None:
         """Move the text cursor to the end of the last line."""
-        lines = self.text.split("\n")
-        self.move_cursor((len(lines) - 1, len(lines[-1])))
+        self.move_cursor(self.document.end)
 
     def _handle_history_up(self, event: events.Key) -> bool:
-        if self.document.line_count > 1:
-            row, col = self.cursor_location
-            if row > 0:
+        if self.wrapped_document.height > 1:
+            visual_offset = self.wrapped_document.location_to_offset(self.cursor_location)
+            if visual_offset.y > 0:
                 return False
-            if col > 0:
+            if visual_offset.x > 0:
                 self.action_cursor_line_start()
                 event.stop()
                 event.prevent_default()
@@ -154,13 +148,11 @@ class ReplInput(TextArea):
         return True
 
     def _handle_history_down(self, event: events.Key) -> bool:
-        if self.document.line_count > 1:
-            row, col = self.cursor_location
-            last_row = self.document.line_count - 1
-            if row < last_row:
+        if self.wrapped_document.height > 1:
+            visual_offset = self.wrapped_document.location_to_offset(self.cursor_location)
+            if visual_offset.y < self.wrapped_document.height - 1:
                 return False
-            last_line_len = len(self.document.get_line(last_row))
-            if col < last_line_len:
+            if self.cursor_location < self.document.end:
                 self.action_cursor_line_end()
                 event.stop()
                 event.prevent_default()

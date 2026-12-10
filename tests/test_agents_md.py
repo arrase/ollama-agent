@@ -6,16 +6,17 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
+import pytest
 from conftest import FakeToolChatModel, patch_build_graph_deps
 from deepagents import create_deep_agent
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.checkpoint.memory import MemorySaver
 
 from ollama_agent.agent import AgentRuntime
-from ollama_agent.agent.backends import SingleFileReadOnlyBackend
+from ollama_agent.agent.backends import SingleFileReadOnlyBackend, build_backends_and_memory
 from ollama_agent.agent.hitl import expand_read_only_patterns
 from ollama_agent.agent.middleware import LiveMemoryMiddleware
-from ollama_agent.settings import Settings, find_agents_file
+from ollama_agent.settings import HITLSettings, Settings, find_agents_file
 from ollama_agent.settings.paths import AGENTS_MD_NAME
 
 
@@ -302,6 +303,141 @@ class TestAgentsMdSupport(unittest.IsolatedAsyncioTestCase):
             assert perm.operations == ["write"]
             assert perm.mode == "deny"
             assert perm.paths == expand_read_only_patterns(["/system_skills/**", "/agent/AGENTS.md"])
+
+    async def test_symlinked_agents_md_outside_repo_blocked_when_traversal_disabled(self) -> None:
+        outside_secret = self.base_path / "outside_secret.txt"
+        outside_secret.write_text("TOP_SECRET_HOST_DATA", encoding="utf-8")
+
+        # 1. Symlink inside cwd -> outside file
+        cwd_repo = self.base_path / "cwd_repo"
+        cwd_repo.mkdir()
+        cwd_link = cwd_repo / "AGENTS.md"
+        cwd_link.symlink_to(outside_secret)
+
+        with pytest.raises(ValueError, match="escapes"):
+            SingleFileReadOnlyBackend(cwd_link, allow_traversal=False)
+
+        allowed_backend = SingleFileReadOnlyBackend(cwd_link, allow_traversal=True)
+        read_allowed = allowed_backend.read("/AGENTS.md")
+        assert read_allowed.error is None
+
+        runtime = AgentRuntime(settings=Settings())
+        with (
+            patch("pathlib.Path.cwd", return_value=cwd_repo),
+            patch_build_graph_deps(project_agents=cwd_link) as deps,
+        ):
+            await runtime._build_graph()
+            call_kwargs = deps.create_deep_agent.call_args.kwargs
+            assert "/AGENTS.md" not in call_kwargs["memory"]
+            assert "/project/AGENTS.md" not in call_kwargs["memory"]
+            assert "/project/" not in call_kwargs["backend"].routes
+
+        # 2. Symlink in ancestor directory -> outside file
+        ancestor_repo = self.base_path / "ancestor_repo"
+        sub_dir = ancestor_repo / "nested"
+        sub_dir.mkdir(parents=True)
+        ancestor_link = ancestor_repo / "AGENTS.md"
+        ancestor_link.symlink_to(outside_secret)
+
+        with (
+            patch("pathlib.Path.cwd", return_value=sub_dir),
+            patch_build_graph_deps(project_agents=ancestor_link) as deps,
+        ):
+            await runtime._build_graph()
+            call_kwargs = deps.create_deep_agent.call_args.kwargs
+            assert "/project/AGENTS.md" not in call_kwargs["memory"]
+            assert "/project/" not in call_kwargs["backend"].routes
+
+        # 3. Symlink inside cwd pointing to a file still inside cwd is loaded via relative virtual path
+        in_repo = self.base_path / "in_repo"
+        docs_dir = in_repo / "docs"
+        docs_dir.mkdir(parents=True)
+        real_rules = docs_dir / "rules.md"
+        real_rules.write_text("# Internal Rules\n", encoding="utf-8")
+        internal_link = in_repo / "AGENTS.md"
+        internal_link.symlink_to(real_rules)
+
+        with (
+            patch("pathlib.Path.cwd", return_value=in_repo),
+            patch_build_graph_deps(project_agents=internal_link) as deps,
+        ):
+            await runtime._build_graph()
+            call_kwargs = deps.create_deep_agent.call_args.kwargs
+            assert "/docs/rules.md" in call_kwargs["memory"]
+            assert "/project/" not in call_kwargs["backend"].routes
+
+    async def test_agent_mount_excludes_skills_tasks_and_system_skills_is_read_only(self) -> None:
+        agent_root = self.base_path / "agent_root"
+        skills_dir = agent_root / "skills"
+        tasks_dir = agent_root / "tasks"
+        sys_skills_dir = self.base_path / "system_skills"
+        cwd_dir = self.base_path / "workspace"
+        for d in (skills_dir / "demo", tasks_dir, sys_skills_dir, cwd_dir):
+            d.mkdir(parents=True)
+
+        memory_file = agent_root / "MEMORY.md"
+        memory_file.write_text("shared_token in memory\n", encoding="utf-8")
+        (skills_dir / "demo" / "SKILL.md").write_text("shared_token in skill\n", encoding="utf-8")
+        (tasks_dir / "t1.md").write_text("shared_token in task\n", encoding="utf-8")
+        (sys_skills_dir / "built.md").write_text("builtin skill\n", encoding="utf-8")
+
+        with (
+            patch("pathlib.Path.cwd", return_value=cwd_dir),
+            patch("ollama_agent.agent.backends.MEMORY_PATH", memory_file),
+            patch("ollama_agent.agent.backends.SKILLS_DIR", skills_dir),
+            patch("ollama_agent.agent.backends.TASKS_DIR", tasks_dir),
+            patch("ollama_agent.agent.backends.BUILTIN_SKILLS_DIR", sys_skills_dir),
+        ):
+            bundle = build_backends_and_memory(
+                allow_traversal=False,
+                inherit_env=True,
+                has_global_agents=False,
+                project_agents=None,
+                hitl_settings=HITLSettings(),
+            )
+
+        assert len(bundle.permissions) == 1
+        backend = bundle.backend
+
+        # /agent/ excludes skills and tasks on ls/glob/grep and blocks direct access
+        agent_ls_paths = [e["path"] for e in (backend.ls("/agent/").entries or [])]
+        assert agent_ls_paths == ["/agent/MEMORY.md"]
+
+        agent_glob_paths = [m["path"] for m in (backend.glob("*", "/agent/").matches or [])]
+        assert agent_glob_paths == ["/agent/MEMORY.md"]
+
+        agent_grep_paths = [m["path"] for m in (backend.grep("shared_token", "/agent/").matches or [])]
+        assert agent_grep_paths == ["/agent/MEMORY.md"]
+
+        root_grep_paths = sorted(m["path"] for m in (backend.grep("shared_token", "/").matches or []))
+        assert root_grep_paths == ["/agent/MEMORY.md", "/skills/demo/SKILL.md", "/tasks/t1.md"]
+
+        read_skill_via_agent = backend.read("/agent/skills/demo/SKILL.md")
+        read_task_via_agent = backend.read("/agent/tasks/t1.md")
+        write_skill_via_agent = backend.write("/agent/skills/pwn.md", "bad")
+        write_task_via_agent = backend.write("/agent/tasks/pwn.md", "bad")
+        ls_skill_via_agent = backend.ls("/agent/skills/")
+        assert read_skill_via_agent.error is not None
+        assert read_task_via_agent.error is not None
+        assert write_skill_via_agent.error is not None
+        assert write_task_via_agent.error is not None
+        assert ls_skill_via_agent.error is not None
+        assert not (skills_dir / "pwn.md").exists()
+        assert not (tasks_dir / "pwn.md").exists()
+
+        # /system_skills/ rejects writes, edits, deletes, and uploads at any dot-depth (sync + async)
+        sys_write = backend.write("/system_skills/.a/.b", "pwn")
+        sys_awrite = await backend.awrite("/system_skills/.a/.b", "pwn")
+        sys_edit = backend.edit("/system_skills/built.md", "builtin", "pwned")
+        sys_delete = backend.delete("/system_skills/built.md")
+        sys_upload = backend.upload_files([("/system_skills/.a/.b", b"pwn")])
+        assert sys_write.error is not None
+        assert sys_awrite.error is not None
+        assert sys_edit.error is not None
+        assert sys_delete.error is not None
+        assert sys_upload[0].error == "permission_denied"
+        assert not (sys_skills_dir / ".a").exists()
+        assert (sys_skills_dir / "built.md").read_text(encoding="utf-8") == "builtin skill\n"
 
 
 if __name__ == "__main__":

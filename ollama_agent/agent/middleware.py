@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
+from collections.abc import Mapping
 from typing import Any, cast
 
 from deepagents.middleware.memory import MemoryMiddleware, MemoryState, MemoryStateUpdate
@@ -115,12 +116,23 @@ def _emit_tool_output(
     request.runtime.stream_writer(out_event)
 
 
-async def _stream_tool_events(request: Any, handler: Any) -> Any:  # noqa: ANN401
-    """Emit tool_call / tool_output events and enforce tool timeout."""
+def _effective_tool_call(request: Any) -> tuple[str, str, dict[str, Any]]:  # noqa: ANN401
     tool_call = request.tool_call
     tool_name = tool_call["name"]
     tool_call_id = tool_call["id"]
     args = tool_call["args"]
+    if tool_call_id and isinstance(request.state, Mapping):
+        edited_map = request.state.get("hitl_edited_tool_calls")
+        if isinstance(edited_map, Mapping) and tool_call_id in edited_map:
+            edited = edited_map[tool_call_id]
+            tool_name = edited["name"]
+            args = edited["args"]
+    return tool_name, tool_call_id, args
+
+
+async def _stream_tool_events(request: Any, handler: Any) -> Any:  # noqa: ANN401
+    """Emit tool_call / tool_output events and enforce tool timeout."""
+    tool_name, tool_call_id, args = _effective_tool_call(request)
     if tool_name == "task" and "subagent_type" in args:
         agent_name = args["subagent_type"]
     else:
@@ -183,7 +195,7 @@ class LiveMemoryMiddleware(MemoryMiddleware):
         runtime: Runtime[Any],
         config: RunnableConfig,
     ) -> MemoryStateUpdate | None:
-        return super().before_agent(cast("MemoryState", {}), runtime, config)
+        return super().before_agent(cast(MemoryState, {}), runtime, config)
 
     async def abefore_agent(  # type: ignore[override]
         self,
@@ -191,4 +203,4 @@ class LiveMemoryMiddleware(MemoryMiddleware):
         runtime: Runtime[Any],
         config: RunnableConfig,
     ) -> MemoryStateUpdate | None:
-        return await super().abefore_agent(cast("MemoryState", {}), runtime, config)
+        return await super().abefore_agent(cast(MemoryState, {}), runtime, config)

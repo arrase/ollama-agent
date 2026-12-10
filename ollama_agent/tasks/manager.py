@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import math
+import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -21,6 +24,9 @@ from ..i18n import _
 from ..settings.paths import TASKS_DIR
 
 logger = logging.getLogger(__name__)
+_TASK_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
+_INVALID_INPUT_DEF_MSG = "Invalid input definition for '{name}'"
+_SYMLINK_TASK_ERR_MSG = "Task path must not be a symlink: {path}"
 
 
 def _coerce_boolean(name: str, val: object) -> bool:
@@ -39,19 +45,20 @@ def _coerce_boolean(name: str, val: object) -> bool:
 
 
 def _coerce_number(name: str, val: object) -> int | float:
-    """Coerce an input value to int or float, or raise ValueError."""
+    """Coerce an input value to a finite int or float, or raise ValueError."""
     if isinstance(val, bool):
         raise ValueError(_("Invalid number value for input '{name}': {val}", name=name, val=val))
-    if isinstance(val, (int, float)):
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and math.isfinite(val):
         return val
     if isinstance(val, str):
-        try:
+        with contextlib.suppress(ValueError):
             return int(val)
-        except ValueError:
-            try:
-                return float(val)
-            except ValueError:
-                pass
+        with contextlib.suppress(ValueError):
+            parsed = float(val)
+            if math.isfinite(parsed):
+                return parsed
     raise ValueError(_("Invalid number value for input '{name}': {val}", name=name, val=val))
 
 
@@ -79,15 +86,18 @@ _VALID_TASK_INPUT_TYPES = ("string", "boolean", "number")
 def _task_input_from_dict(name: str, inp: object, valid_input_keys: set[str]) -> TaskInput:
     """Build a single TaskInput from its persisted mapping form."""
     if not isinstance(inp, dict):
-        raise ValueError(_("Invalid input definition for '{name}'", name=name))
+        raise ValueError(_(_INVALID_INPUT_DEF_MSG, name=name))
     unknown = set(inp) - valid_input_keys
     if unknown:
-        raise ValueError(_("Unknown input keys for '{name}': {keys}", name=name, keys=", ".join(sorted(unknown))))
+        keys = ", ".join(sorted(str(k) for k in unknown))
+        raise ValueError(_("Unknown input keys for '{name}': {keys}", name=name, keys=keys))
     inp_type = inp.get("type", "string")
     if not isinstance(inp_type, str) or inp_type not in _VALID_TASK_INPUT_TYPES:
         raise ValueError(_("Unsupported input type '{type}' for input '{name}'", type=inp_type, name=name))
     if "required" in inp and not isinstance(inp["required"], bool):
-        raise ValueError(_("Invalid input definition for '{name}'", name=name))
+        raise ValueError(_(_INVALID_INPUT_DEF_MSG, name=name))
+    if "description" in inp and not isinstance(inp["description"], str):
+        raise ValueError(_(_INVALID_INPUT_DEF_MSG, name=name))
     return TaskInput(**inp)
 
 
@@ -96,7 +106,12 @@ def _task_inputs_from_dict(raw_inputs: object) -> dict[str, TaskInput]:
     if not isinstance(raw_inputs, dict):
         raise ValueError(_("Expected mapping for inputs in Task"))
     valid_input_keys = {f.name for f in fields(TaskInput)}
-    return {name: _task_input_from_dict(name, inp, valid_input_keys) for name, inp in raw_inputs.items()}
+    parsed: dict[str, TaskInput] = {}
+    for name, inp in raw_inputs.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(_(_INVALID_INPUT_DEF_MSG, name=name))
+        parsed[name] = _task_input_from_dict(name, inp, valid_input_keys)
+    return parsed
 
 
 @dataclass(slots=True)
@@ -124,8 +139,6 @@ class Task:
         for k in ("title", "prompt", "model"):
             if not isinstance(d[k], str) or not d[k].strip():
                 raise ValueError(_("{name} cannot be empty.", name=k))
-        if "reasoning_effort" in d and d["reasoning_effort"] is None:
-            raise ValueError(_("{name} cannot be empty.", name="reasoning_effort"))
         return cls(
             title=d["title"],
             prompt=d["prompt"],
@@ -162,24 +175,31 @@ class TaskManager:
 
     def _path(self, item_id: str) -> Path:
         valid_id = validate_identifier(item_id, "task_id")
-        return (self.base_dir / f"{valid_id}.yaml").resolve()
+        return self.base_dir / f"{valid_id}.yaml"
 
     def save(self, task_id: str, task: Task, *, overwrite: bool = False) -> str:
         """Save a task and return its ID."""
         path = self._path(task_id)
+        valid_id = path.stem
+        if path.is_symlink():
+            raise ValueError(_(_SYMLINK_TASK_ERR_MSG, path=path))
+        if path.is_dir():
+            raise ValueError(_("Task path exists and is a directory: {path}", path=path))
         if path.exists() and not overwrite:
-            raise FileExistsError(_("Task already exists: {task_id}", task_id=path.stem))
+            raise FileExistsError(_("Task already exists: {task_id}", task_id=valid_id))
         text = yaml.safe_dump(asdict(task), allow_unicode=True)
         atomic_write_text(path, text)
-        return path.stem
+        return valid_id
 
     def _collect_tasks(self, prefix: str = "") -> list[tuple[str, Task]]:
         """Collect all valid tasks matching *prefix*, skipping corrupt files."""
         tasks: list[tuple[str, Task]] = []
         for path in self.base_dir.glob(f"{prefix}*.yaml"):
-            if not path.is_file():
+            if path.is_symlink() or not path.is_file():
                 continue
             try:
+                if self._path(path.stem) != path:
+                    continue
                 tasks.append((path.stem, self.get(path.stem)))
             except (ValueError, OSError) as exc:
                 logger.warning("Skipping unreadable task file %s: %s", path.name, exc)
@@ -187,12 +207,21 @@ class TaskManager:
 
     def find_matches(self, prefix: str) -> list[tuple[str, Task]]:
         """Return all tasks whose id starts with prefix."""
-        prefix = validate_identifier(prefix, "task_id")
-        return sorted(self._collect_tasks(prefix), key=lambda x: x[0])
+        cleaned = prefix.strip()
+        if not _TASK_ID_RE.fullmatch(cleaned):
+            raise ValueError(
+                _(
+                    "Invalid {label}. Use only letters, numbers, '_' and '-' (reserved device names not allowed).",
+                    label="task_id",
+                )
+            )
+        return sorted(self._collect_tasks(cleaned), key=lambda x: x[0])
 
     def get(self, item_id: str) -> Task:
         """Retrieve a task by ID. Raise FileNotFoundError if missing."""
         path = self._path(item_id)
+        if path.is_symlink():
+            raise ValueError(_(_SYMLINK_TASK_ERR_MSG, path=path))
         if not path.is_file():
             raise FileNotFoundError(str(path))
         try:
@@ -203,7 +232,12 @@ class TaskManager:
 
     def delete(self, item_id: str) -> None:
         """Delete a task by ID. Raise FileNotFoundError if missing."""
-        self._path(item_id).unlink()
+        path = self._path(item_id)
+        if path.is_symlink():
+            raise ValueError(_(_SYMLINK_TASK_ERR_MSG, path=path))
+        if not path.is_file():
+            raise FileNotFoundError(str(path))
+        path.unlink()
 
     def list_all(self) -> list[tuple[str, Task]]:
         """List all tasks sorted by title.

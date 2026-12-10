@@ -4,15 +4,24 @@ from __future__ import annotations
 
 import json
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from conftest import make_mock_runtime
 from textual.containers import ScrollableContainer
+from textual.content import Content
 from textual.widgets import Button, Input, OptionList, Static, TextArea
+from textual.widgets.option_list import Option
 
 from ollama_agent.interfaces.tui import OllamaREPL
 from ollama_agent.interfaces.tui.app import OllamaAgentApp
 from ollama_agent.interfaces.tui.widgets import AgentFooter, AgentResponse, ApprovalPanel, ReplInput
+from ollama_agent.interfaces.tui.widgets.approval_format import (
+    format_action_details,
+    format_approval_header,
+    format_custom_payload,
+    format_question_header_and_details,
+)
 from ollama_agent.interfaces.tui.widgets.messages import ApprovalOutcomeMessage
 from ollama_agent.streaming import InterruptGroup, PendingAction
 
@@ -670,3 +679,178 @@ class TestApprovalPanel(unittest.IsolatedAsyncioTestCase):
             assert editor.region.height >= 3
             assert editor_bar.display
             assert editor_bar.region.bottom <= 24
+
+    async def test_content_preserves_adversarial_markup_and_backslashes(self) -> None:
+        adversarial = "[A-Z] [$HOME] [ @click=app.exit]click [/unclosed C:\\"
+        action = PendingAction(
+            name=f"tool_{adversarial}",
+            args={"command": adversarial, "extra": adversarial},
+            description=adversarial,
+            agent_name=adversarial,
+            allowed_decisions=("approve", "edit", "reject"),
+        )
+        header = format_approval_header(action, " (1/1)")
+        details = format_action_details(action)
+        q_action = PendingAction(
+            name="ask_user",
+            args={"question": adversarial},
+            description=adversarial,
+            agent_name=adversarial,
+            allowed_decisions=("respond",),
+        )
+        q_header, q_details = format_question_header_and_details(q_action, "")
+        custom_str = format_custom_payload(adversarial)
+
+        for rendered in (header, details, q_header, q_details, custom_str):
+            assert isinstance(rendered, Content)
+            assert adversarial in str(rendered)
+            assert all("@click" not in str(span.style) for span in rendered.spans)
+
+        app, _repl = _make_approval_app()
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll", ScrollableContainer)
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            panel = app.query_one(ApprovalPanel)
+
+            panel.start(
+                [InterruptGroup(interrupt_id="intr-adv", actions=(action,))],
+                scroll=chat_scroll,
+                agent_msg=agent_msg,
+            )
+            await pilot.pause()
+
+            assert adversarial in str(panel.query_one("#approval-header", Static).render())
+            assert adversarial in str(panel.query_one("#approval-details", Static).render())
+            panel._set_error(adversarial)
+            assert adversarial in str(panel.query_one("#approval-error", Static).render())
+
+    async def test_stale_option_selected_and_non_editor_button_events_ignored(self) -> None:
+        app, _repl = _make_approval_app()
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll", ScrollableContainer)
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            panel = app.query_one(ApprovalPanel)
+            opts = panel.query_one("#approval-options", OptionList)
+            save_btn = panel.query_one("#approval-save-btn", Button)
+            back_btn = panel.query_one("#approval-back-btn", Button)
+
+            groups = [
+                InterruptGroup(
+                    interrupt_id="intr-1",
+                    actions=(
+                        PendingAction(
+                            name="execute",
+                            args={"command": "echo 1"},
+                            allowed_decisions=("approve", "edit", "reject"),
+                        ),
+                        PendingAction(
+                            name="delete",
+                            args={"file_path": "/work/a"},
+                            allowed_decisions=("approve", "reject"),
+                        ),
+                    ),
+                )
+            ]
+            with patch.object(app, "_handle_approval_decision", new_callable=AsyncMock) as mock_handle:
+                panel.start(groups, scroll=chat_scroll, agent_msg=agent_msg)
+                await pilot.pause()
+
+                # Buttons must be ignored when not in an editor view
+                panel.on_button_pressed(Button.Pressed(save_btn))
+                panel.on_button_pressed(Button.Pressed(back_btn))
+                assert panel.current_view == "menu"
+                mock_handle.assert_not_awaited()
+
+                # Stale Option instance from step 1 must be ignored after advancing to step 2
+                stale_step1_option = opts.get_option_at_index(0)
+                await pilot.press("y")
+                await pilot.pause()
+                assert "(2/2)" in str(panel.query_one("#approval-header", Static).render())
+
+                panel.on_option_list_option_selected(OptionList.OptionSelected(opts, stale_step1_option, 0))
+                await pilot.pause()
+                assert panel.is_active
+                assert "(2/2)" in str(panel.query_one("#approval-header", Static).render())
+                mock_handle.assert_not_awaited()
+
+                # Button press in non-editor input subview must also be ignored
+                await pilot.press("r")
+                await pilot.pause()
+                assert panel.current_view == "reject_reason"
+                panel.on_button_pressed(Button.Pressed(save_btn))
+                panel.on_button_pressed(Button.Pressed(back_btn))
+                assert panel.current_view == "reject_reason"
+
+                # Detached option when inactive must also be a no-op
+                panel.dismiss()
+                panel.on_option_list_option_selected(
+                    OptionList.OptionSelected(opts, Option("1. Approve", id="approve"), 0)
+                )
+                assert not panel.is_active
+
+    async def test_non_json_serializable_tool_args_render_and_open_editor(self) -> None:
+        app, _repl = _make_approval_app()
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll", ScrollableContainer)
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            panel = app.query_one(ApprovalPanel)
+
+            panel.start(
+                _single_group(name="write_file", args={"path": Path("/work/demo.txt"), "tags": {"a"}}),
+                scroll=chat_scroll,
+                agent_msg=agent_msg,
+            )
+            await pilot.pause()
+            assert "/work/demo.txt" in str(panel.query_one("#approval-details", Static).render())
+
+            await pilot.press("e")
+            await pilot.pause()
+            assert panel.current_view == "edit_json"
+            parsed = json.loads(panel.query_one("#approval-editor", TextArea).text)
+            assert parsed["path"] == "/work/demo.txt"
+
+    async def test_cancel_multistep_batch_removes_prior_step_outcomes(self) -> None:
+        app, _repl = _make_approval_app()
+        async with app.run_test() as pilot:
+            chat_scroll = app.query_one("#chat-scroll", ScrollableContainer)
+            agent_msg = AgentResponse()
+            await chat_scroll.mount(agent_msg)
+            panel = app.query_one(ApprovalPanel)
+
+            groups = [
+                InterruptGroup(
+                    interrupt_id="intr-batch",
+                    actions=(
+                        PendingAction(
+                            name="execute",
+                            args={"command": "echo step1"},
+                            allowed_decisions=("approve", "edit", "reject"),
+                        ),
+                        PendingAction(
+                            name="delete",
+                            args={"file_path": "/work/step2"},
+                            allowed_decisions=("approve", "reject"),
+                        ),
+                    ),
+                )
+            ]
+            with patch.object(app, "cancel_approval", new_callable=AsyncMock) as mock_cancel:
+                panel.start(groups, scroll=chat_scroll, agent_msg=agent_msg)
+                await pilot.pause()
+
+                await pilot.press("y")
+                await pilot.pause()
+                outcomes = list(agent_msg.query(ApprovalOutcomeMessage))
+                assert len(outcomes) == 1
+                assert "Approved" in str(outcomes[0].render())
+
+                await pilot.press("c")
+                await pilot.pause()
+                mock_cancel.assert_awaited_once()
+                outcomes = list(agent_msg.query(ApprovalOutcomeMessage))
+                assert len(outcomes) == 1
+                assert "Cancelled" in str(outcomes[0].render())
+                assert "Approved" not in str(outcomes[0].render())

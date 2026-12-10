@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import yaml
 from conftest import FakeToolChatModel, patch_build_graph_deps
 from deepagents import create_deep_agent
 from deepagents.backends import FilesystemBackend
@@ -22,7 +24,8 @@ from ollama_agent.agent.agent import AgentRuntime, _prepare_instructions
 from ollama_agent.agent.builtin_tools import ask_user, rag_search, set_rag_manager
 from ollama_agent.agent.hitl import DEFAULT_ALLOWED_DECISIONS
 from ollama_agent.agent.middleware import LiveMemoryMiddleware, stream_tool_events_mw
-from ollama_agent.core import ModelCapabilityError, ModelContextWindowError, PromptProcessingError
+from ollama_agent.core import ModelCapabilityError, ModelContextWindowError, OllamaChatModel, PromptProcessingError
+from ollama_agent.mcp.loader import MCPConfigError
 from ollama_agent.settings.config import (
     ModelSettings,
     RuntimeSettings,
@@ -773,3 +776,238 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
             assert len(pinned_messages) == 1
             assert '<skill name="alpha"' in str(pinned_messages[0].content)
             assert "Alpha instructions body." in str(pinned_messages[0].content)
+
+    async def test_run_streamed_handles_none_token_metadata(self) -> None:
+        runtime = AgentRuntime(settings=Settings())
+
+        async def mock_astream(*_args: object, **_kwargs: object) -> AsyncIterator[tuple[tuple[str, ...], str, object]]:
+            chunk_both_none = MagicMock(
+                type="ai",
+                content="Part 1",
+                additional_kwargs={},
+                response_metadata={"prompt_eval_count": None, "eval_count": None},
+            )
+            yield (), "messages", (chunk_both_none, {})
+            chunk_eval_none = MagicMock(
+                type="ai",
+                content=" Part 2",
+                additional_kwargs={},
+                response_metadata={"prompt_eval_count": 42, "eval_count": None},
+            )
+            yield (), "messages", (chunk_eval_none, {})
+
+        mock_graph = MagicMock()
+        mock_graph.astream = mock_astream
+        runtime.graph = mock_graph
+
+        events = [event async for event in runtime.run_streamed("Hello")]
+        assert events == [
+            {"type": "text_delta", "content": "Part 1"},
+            {"type": "text_delta", "content": " Part 2"},
+        ]
+        assert runtime.last_context_tokens == 42
+
+    async def test_owned_models_closed_on_reload_and_aclose_resets_state(self) -> None:
+        settings = Settings(subagents=[SubAgentSettings(name="worker", description="Worker", system_prompt="Work.")])
+        runtime = AgentRuntime(settings=settings)
+
+        main_m1 = MagicMock(spec=OllamaChatModel)
+        main_m1.num_ctx = 8192
+        main_m1.effective_params = {"temperature": (0.5, "user")}
+        main_m1.show_info = None
+        main_m1.aclose = AsyncMock()
+        sub_m1 = MagicMock(spec=OllamaChatModel)
+        sub_m1.aclose = AsyncMock()
+
+        main_m2 = MagicMock(spec=OllamaChatModel)
+        main_m2.num_ctx = 16384
+        main_m2.effective_params = {}
+        main_m2.show_info = None
+        main_m2.aclose = AsyncMock()
+        sub_m2 = MagicMock(spec=OllamaChatModel)
+        sub_m2.aclose = AsyncMock()
+
+        with (
+            patch_build_graph_deps(model=main_m1),
+            patch("ollama_agent.agent.subagents.build_model_from_settings", AsyncMock(return_value=sub_m1)),
+        ):
+            await runtime.reload()
+
+        assert runtime.model is main_m1
+        assert runtime._owned_models == [main_m1, sub_m1]
+        main_m1.aclose.assert_not_awaited()
+        sub_m1.aclose.assert_not_awaited()
+
+        with (
+            patch_build_graph_deps(model=main_m2),
+            patch("ollama_agent.agent.subagents.build_model_from_settings", AsyncMock(return_value=sub_m2)),
+        ):
+            await runtime.reload()
+
+        main_m1.aclose.assert_awaited_once()
+        sub_m1.aclose.assert_awaited_once()
+        assert runtime._owned_models == [main_m2, sub_m2]
+        main_m2.aclose.assert_not_awaited()
+        sub_m2.aclose.assert_not_awaited()
+
+        runtime._paused_tool_call_ids.add("tc-1")
+        runtime.last_context_tokens = 123
+        await runtime.aclose()
+
+        main_m2.aclose.assert_awaited_once()
+        sub_m2.aclose.assert_awaited_once()
+        assert runtime._owned_models == []
+        assert runtime.model is None
+        assert runtime.graph is None
+        assert runtime._paused_tool_call_ids == set()
+        assert runtime.last_context_tokens == 0
+        assert runtime.effective_context_window == 0
+        assert runtime.effective_model_params == {}
+
+    async def test_persisted_settings_rolls_back_when_save_fails(self) -> None:
+        persisted = Settings(model=ModelSettings(name="disk:8b"))
+        effective = Settings(model=ModelSettings(name="disk:8b"))
+        runtime = AgentRuntime(settings=effective, persisted_settings=persisted)
+
+        with (
+            patch("ollama_agent.agent.agent.save_settings", side_effect=OSError("disk full")) as mock_save,
+            patch.object(AgentRuntime, "_build_graph", AsyncMock(return_value=MagicMock())),
+            pytest.raises(OSError, match="disk full"),
+        ):
+            await runtime.set_model("new-model:8b")
+
+        mock_save.assert_called_once_with(persisted)
+        assert persisted.model.name == "disk:8b"
+        assert runtime.settings.model.name == "new-model:8b"
+
+    async def test_incompatible_main_model_cancels_mcp_and_skips_subagents(self) -> None:
+        settings = Settings(subagents=[SubAgentSettings(name="worker", description="Worker", system_prompt="Work.")])
+        runtime = AgentRuntime(settings=settings)
+        built_model = MagicMock(spec=OllamaChatModel)
+        built_model.show_info = MagicMock()
+        built_model.aclose = AsyncMock()
+        mcp_cancelled = False
+
+        async def slow_mcp() -> list[Any]:
+            nonlocal mcp_cancelled
+            try:
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                mcp_cancelled = True
+                raise
+            return []
+
+        with (
+            patch_build_graph_deps(model=built_model) as deps,
+            patch("ollama_agent.agent.agent.load_main_mcp_tools", side_effect=slow_mcp),
+            patch("ollama_agent.agent.agent.build_subagents", AsyncMock()) as mock_build_sub,
+        ):
+            deps.ensure_tools.side_effect = ModelCapabilityError("no tools")
+            with pytest.raises(ModelCapabilityError, match="no tools"):
+                await runtime._build_graph()
+
+        assert mcp_cancelled is True
+        mock_build_sub.assert_not_awaited()
+        built_model.aclose.assert_awaited_once()
+
+    async def test_build_graph_cancellation_closes_completed_model(self) -> None:
+        runtime = AgentRuntime(settings=Settings())
+        built_model = MagicMock(spec=OllamaChatModel)
+        built_model.show_info = None
+        built_model.aclose = AsyncMock()
+        model_ready = asyncio.Event()
+        mcp_waiting = asyncio.Event()
+
+        async def mark_ready(*_args: object, **_kwargs: object) -> None:
+            model_ready.set()
+
+        async def hang_mcp() -> list[Any]:
+            await model_ready.wait()
+            mcp_waiting.set()
+            await asyncio.get_running_loop().create_future()
+            return []
+
+        with (
+            patch_build_graph_deps(model=built_model) as deps,
+            patch("ollama_agent.agent.agent.load_main_mcp_tools", side_effect=hang_mcp),
+        ):
+            deps.ensure_tools.side_effect = mark_ready
+            task = asyncio.create_task(runtime._build_graph())
+            await mcp_waiting.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        built_model.aclose.assert_awaited_once()
+
+    async def test_set_model_param_normalizes_alias_via_settings_validator(self) -> None:
+        runtime = AgentRuntime(settings=Settings())
+        with (
+            patch("ollama_agent.agent.agent.save_settings") as mock_save,
+            patch.object(AgentRuntime, "_build_graph", AsyncMock(return_value=MagicMock())),
+        ):
+            await runtime.set_model_param("repetition_penalty", 1.2)
+
+        assert runtime.settings.model.repeat_penalty == 1.2
+        mock_save.assert_called_once()
+
+    async def test_get_pending_interrupts_omits_subgraphs_flag(self) -> None:
+        runtime = AgentRuntime(settings=Settings())
+        mock_graph = MagicMock()
+        mock_graph.aget_state = AsyncMock(return_value=MagicMock(interrupts=(), tasks=()))
+        runtime.graph = mock_graph
+
+        interrupts = await runtime.get_pending_interrupts("thread-1")
+        assert interrupts == ()
+        mock_graph.aget_state.assert_awaited_once_with({"configurable": {"thread_id": "thread-1"}})
+
+    async def test_reload_refresh_subagents_success_error_and_rollback(self) -> None:
+        initial_sa = [SubAgentSettings(name="old", description="Old", system_prompt="Old.")]
+        updated_sa = [SubAgentSettings(name="fresh", description="Fresh", system_prompt="Fresh.")]
+        persisted = Settings(
+            model=ModelSettings(name="disk:8b"),
+            runtime=RuntimeSettings(allow_traversal=False),
+            subagents=list(initial_sa),
+        )
+        effective = Settings(
+            model=ModelSettings(name="override:32b"),
+            runtime=RuntimeSettings(allow_traversal=True),
+            subagents=list(initial_sa),
+        )
+        runtime = AgentRuntime(settings=effective, persisted_settings=persisted)
+
+        # 1. Invalid YAML / OSError / ValueError translated to MCPConfigError
+        for exc in (yaml.YAMLError("bad yaml"), ValueError("bad schema"), OSError("unreadable")):
+            with (
+                patch("ollama_agent.agent.agent.load_settings", side_effect=exc),
+                pytest.raises(MCPConfigError),
+            ):
+                await runtime.reload(refresh_subagents=True)
+            assert [s.name for s in runtime.settings.subagents] == ["old"]
+
+        # 2. Rollback when _build_graph fails after loading fresh subagents
+        disk_settings = Settings(
+            model=ModelSettings(name="disk:8b"),
+            runtime=RuntimeSettings(allow_traversal=False),
+            subagents=list(updated_sa),
+        )
+        with (
+            patch("ollama_agent.agent.agent.load_settings", return_value=disk_settings),
+            patch.object(AgentRuntime, "_build_graph", AsyncMock(side_effect=MCPConfigError("bad sub mcp"))),
+            pytest.raises(MCPConfigError, match="bad sub mcp"),
+        ):
+            await runtime.reload(refresh_subagents=True)
+        assert [s.name for s in runtime.settings.subagents] == ["old"]
+        assert [s.name for s in persisted.subagents] == ["old"]
+
+        # 3. Success updates subagents, syncs persisted_settings copy, preserves CLI/session overrides
+        with (
+            patch("ollama_agent.agent.agent.load_settings", return_value=disk_settings),
+            patch.object(AgentRuntime, "_build_graph", AsyncMock(return_value=MagicMock())),
+        ):
+            await runtime.reload(refresh_subagents=True)
+        assert [s.name for s in runtime.settings.subagents] == ["fresh"]
+        assert [s.name for s in persisted.subagents] == ["fresh"]
+        assert persisted.subagents is not runtime.settings.subagents
+        assert runtime.settings.model.name == "override:32b"
+        assert runtime.settings.runtime.allow_traversal is True

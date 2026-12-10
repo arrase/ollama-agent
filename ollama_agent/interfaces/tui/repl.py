@@ -20,9 +20,13 @@ from ..commands.sessions import new_session
 from .app import OllamaAgentApp
 from .protocols import TUIAppProtocol
 from .theme import ACCENT_EMERALD, ACCENT_SKY, ACCENT_STEALTH
-from .widgets.system import format_queue_line
 
 _MIN_QUEUE_RM_ARGS = 2
+
+
+def format_queue_line(index: int, item: str) -> str:
+    """Format a numbered queue entry line for Rich console display."""
+    return f"  [dim]#{index}[/dim] {escape(shorten(item))}"
 
 
 def _parse_toggle_arg(args: list[str], *, current: bool, usage: str) -> tuple[bool | None, str]:
@@ -58,18 +62,19 @@ def _format_queue_rm(queue: deque[str], pos_str: str) -> str:
 
 
 def _format_queue_cmd(queue: deque[str], args: list[str]) -> str:
-    if not args or args[0] == "list":
+    sub = args[0].lower() if args else "list"
+    if sub == "list":
         if not queue:
             return f"[dim]{escape(_('Prompt queue is empty.'))}[/dim]"
         header = f"[bold {ACCENT_SKY}]{escape(_('Queued prompts ({count}):', count=len(queue)))}[/bold {ACCENT_SKY}]"
         lines = [header, *(format_queue_line(i, item) for i, item in enumerate(queue, 1))]
         return "\n".join(lines)
-    if args[0] == "clear":
+    if sub == "clear":
         count = len(queue)
         queue.clear()
         msg = _("Prompt queue cleared ({count} removed).", count=count)
         return f"[bold {ACCENT_EMERALD}]✓ {escape(msg)}[/bold {ACCENT_EMERALD}]"
-    if args[0] in ("rm", "remove", "delete"):
+    if sub in ("rm", "remove", "delete"):
         if len(args) < _MIN_QUEUE_RM_ARGS:
             return f"[red]{escape(_('Usage: /queue rm <position>'))}[/red]"
         return _format_queue_rm(queue, args[1])
@@ -135,25 +140,24 @@ class OllamaREPL:
             skills_ctx=skills_ctx,
             get_rag_ctx=lambda: self._get_rag_ctx(target),
             console=target,
-            handle_yolo=lambda args: target.print(self.apply_yolo(args)),
-            handle_stealth=lambda args: self._run_stealth_on_console(args, target),
-            handle_queue=lambda args: target.print(self.apply_queue(args)),
         )
         return build_repl_handlers(env)
 
-    _get_commands = get_commands
-
     async def cleanup(self) -> None:
-        if self._rag_ctx:
-            set_rag_manager(None)
-            await self._rag_ctx.rag_manager.aclose()
-        await self.runtime.aclose()
+        rag_ctx = self._rag_ctx
+        self._rag_ctx = None
+        try:
+            if rag_ctx is not None:
+                set_rag_manager(None)
+                await rag_ctx.rag_manager.aclose()
+        finally:
+            await self.runtime.aclose()
 
     async def run(self) -> None:
         try:
             if self._initial_rag_database:
                 rag_ctx = self._get_rag_ctx()
-                load_rag_database(rag_ctx, self._initial_rag_database)
+                await load_rag_database(rag_ctx, self._initial_rag_database)
 
             app = OllamaAgentApp(self)
             await app.run_async()
@@ -168,8 +172,6 @@ class OllamaREPL:
         self.runtime.thread_id = new_session(self.runtime)
         return self.runtime.thread_id
 
-    _handle_new_session = start_new_session
-
     def apply_yolo(self, args: list[str]) -> str:
         """Toggle or explicitly set YOLO mode, returning Rich markup feedback."""
         new_val, err = _parse_toggle_arg(args, current=self.runtime.yolo_mode, usage=_("Usage: /yolo [on|off]"))
@@ -183,11 +185,16 @@ class OllamaREPL:
 
     async def apply_stealth(self, args: list[str]) -> str:
         """Toggle or explicitly set stealth mode, reloading the runtime and returning Rich markup."""
-        new_val, err = _parse_toggle_arg(args, current=self.runtime.stealth_mode, usage=_("Usage: /stealth [on|off]"))
+        prev_val = self.runtime.stealth_mode
+        new_val, err = _parse_toggle_arg(args, current=prev_val, usage=_("Usage: /stealth [on|off]"))
         if new_val is None:
             return err
         self.runtime.stealth_mode = new_val
-        await self.runtime.reload()
+        try:
+            await self.runtime.reload()
+        except BaseException:
+            self.runtime.stealth_mode = prev_val
+            raise
 
         status = _("on") if self.runtime.stealth_mode else _("off")
         color = ACCENT_STEALTH if self.runtime.stealth_mode else "green"
@@ -202,18 +209,3 @@ class OllamaREPL:
     def apply_queue(self, args: list[str]) -> str:
         """Execute a ``/queue`` subcommand against the app queue and return Rich markup."""
         return _format_queue_cmd(self.app.prompt_queue, args)
-
-    async def _run_stealth_on_console(self, args: list[str], console: Console) -> None:
-        console.print(await self.apply_stealth(args))
-
-    def _handle_yolo_cmd(self, args: list[str]) -> None:
-        self.console.print(self.apply_yolo(args))
-
-    async def _handle_stealth_cmd(self, args: list[str]) -> None:
-        self.console.print(await self.apply_stealth(args))
-
-    def _handle_queue_rm(self, queue: deque[str], pos_str: str) -> None:
-        self.console.print(_format_queue_rm(queue, pos_str))
-
-    def _handle_queue_cmd(self, args: list[str]) -> None:
-        self.console.print(_format_queue_cmd(self.app.prompt_queue, args))

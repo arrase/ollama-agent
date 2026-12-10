@@ -16,7 +16,6 @@ class _TUIStreamingRenderer(StreamingRenderer):
     """Bridge connecting streaming event callbacks to Textual TUI widgets."""
 
     def __init__(self, app: App[None], scroll: ScrollableContainer, widget: AgentResponse) -> None:
-        self.app = app
         self.scroll = scroll
         self.widget = widget
         self.last_interrupt: dict[str, Any] | None = None
@@ -24,6 +23,7 @@ class _TUIStreamingRenderer(StreamingRenderer):
         self._last_scroll_y = scroll.scroll_y
         self._last_max_scroll_y = scroll.max_scroll_y
         self._at_bottom = scroll.scroll_y >= scroll.max_scroll_y - 1
+        self._closed = False
         self._timer = app.set_interval(0.1, self._do_scroll)
 
     def _update_auto_scroll(self) -> None:
@@ -89,6 +89,9 @@ class _TUIStreamingRenderer(StreamingRenderer):
         return None
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         self._timer.stop()
         self.widget.finish_generation(preserve_active=self.last_interrupt is not None)
         self._update_auto_scroll()
