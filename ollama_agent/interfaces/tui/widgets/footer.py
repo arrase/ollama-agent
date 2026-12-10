@@ -91,7 +91,9 @@ class AgentFooter(Static):
             self._approval_mode = None
             self._approval_allowed = None
         else:
-            self._approval_mode = mode if mode is not None else ("question" if is_question else "menu")
+            if mode is None:
+                mode = "question" if is_question else "menu"
+            self._approval_mode = mode
             self._approval_allowed = allowed
         self.update_footer()
 

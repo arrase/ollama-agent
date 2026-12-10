@@ -22,6 +22,15 @@ from .messages import AgentResponse
 
 _ApprovalView = Literal["menu", "reject_reason", "edit_command", "edit_json", "respond", "custom"]
 
+_HEADER_ID = "#approval-header"
+_DETAILS_SCROLL_ID = "#approval-details-scroll"
+_DETAILS_ID = "#approval-details"
+_OPTIONS_ID = "#approval-options"
+_INPUT_ID = "#approval-input"
+_EDITOR_ID = "#approval-editor"
+_ERROR_ID = "#approval-error"
+_EDITOR_BAR_ID = "#approval-editor-bar"
+
 
 @dataclass(frozen=True, slots=True)
 class _ReviewStep:
@@ -124,20 +133,20 @@ class ApprovalPanel(Container):
         )
 
     def compose(self) -> ComposeResult:
-        yield Static("", id="approval-header", classes="approval-title")
-        with VerticalScroll(id="approval-details-scroll", classes="approval-details"):
-            yield Static("", id="approval-details")
-        yield OptionList(id="approval-options")
-        yield Input(id="approval-input", classes="approval-input", select_on_focus=False)
+        yield Static("", id=_HEADER_ID.lstrip("#"), classes="approval-title")
+        with VerticalScroll(id=_DETAILS_SCROLL_ID.lstrip("#"), classes="approval-details"):
+            yield Static("", id=_DETAILS_ID.lstrip("#"))
+        yield OptionList(id=_OPTIONS_ID.lstrip("#"))
+        yield Input(id=_INPUT_ID.lstrip("#"), classes="approval-input", select_on_focus=False)
         yield TextArea(
             "",
-            id="approval-editor",
+            id=_EDITOR_ID.lstrip("#"),
             classes="approval-editor",
             show_line_numbers=False,
             highlight_cursor_line=False,
         )
-        yield Static("", id="approval-error", classes="approval-error")
-        with Horizontal(id="approval-editor-bar", classes="approval-editor-bar"):
+        yield Static("", id=_ERROR_ID.lstrip("#"), classes="approval-error")
+        with Horizontal(id=_EDITOR_BAR_ID.lstrip("#"), classes="approval-editor-bar"):
             yield Button(_("Save & Run"), id="approval-save-btn", variant="success", classes="approval-editor-btn")
             yield Button(_("Back"), id="approval-back-btn", classes="approval-editor-btn")
             yield Static(
@@ -147,7 +156,7 @@ class ApprovalPanel(Container):
             )
 
     def on_mount(self) -> None:
-        self.query_one("#approval-details-scroll", VerticalScroll).can_focus = False
+        self.query_one(_DETAILS_SCROLL_ID, VerticalScroll).can_focus = False
 
     def start(
         self,
@@ -254,7 +263,7 @@ class ApprovalPanel(Container):
         self._tui_app.query_one(AgentFooter).set_approval(True, mode=mode, allowed=allowed)
 
     def _set_error(self, message: str) -> None:
-        err = self.query_one("#approval-error", Static)
+        err = self.query_one(_ERROR_ID, Static)
         err.update(f"[bold #f87171]✕ {escape(message)}[/bold #f87171]" if message else "")
         err.display = bool(message)
 
@@ -265,16 +274,16 @@ class ApprovalPanel(Container):
         line_input: bool = False,
         editor: bool = False,
     ) -> None:
-        self.query_one("#approval-details-scroll", VerticalScroll).display = not editor
-        self.query_one("#approval-options", OptionList).display = options
-        self.query_one("#approval-input", Input).display = line_input
-        self.query_one("#approval-editor", TextArea).display = editor
-        self.query_one("#approval-editor-bar", Horizontal).display = editor
+        self.query_one(_DETAILS_SCROLL_ID, VerticalScroll).display = not editor
+        self.query_one(_OPTIONS_ID, OptionList).display = options
+        self.query_one(_INPUT_ID, Input).display = line_input
+        self.query_one(_EDITOR_ID, TextArea).display = editor
+        self.query_one(_EDITOR_BAR_ID, Horizontal).display = editor
         self._set_error("")
 
     def _render_current_step(self) -> None:
         step = self._current_step()
-        self.query_one("#approval-details-scroll", VerticalScroll).scroll_home(animate=False)
+        self.query_one(_DETAILS_SCROLL_ID, VerticalScroll).scroll_home(animate=False)
         if step.action is None:
             self._show_custom_view(step.custom_payload)
             return
@@ -291,12 +300,12 @@ class ApprovalPanel(Container):
         if action.agent_name:
             parts.append(f"[bold #c084fc]{escape(f'[{action.agent_name}]')}[/bold #c084fc]")
         parts.append(f"[bold #38bdf8]{escape(action.name)}[/bold #38bdf8]")
-        self.query_one("#approval-header", Static).update(" [dim]·[/dim] ".join(parts))
-        self.query_one("#approval-details", Static).update(_format_action_details(action))
+        self.query_one(_HEADER_ID, Static).update(" [dim]·[/dim] ".join(parts))
+        self.query_one(_DETAILS_ID, Static).update(_format_action_details(action))
 
         entries = _build_menu_entries(action)
         self._menu_option_ids = [opt_id for opt_id, _label in entries]
-        opts = self.query_one("#approval-options", OptionList)
+        opts = self.query_one(_OPTIONS_ID, OptionList)
         opts.clear_options()
         for idx, (opt_id, label) in enumerate(entries, 1):
             opts.add_option(Option(prompt=Text(f"{idx}. {label}"), id=opt_id))
@@ -316,7 +325,7 @@ class ApprovalPanel(Container):
     ) -> None:
         self._view = view
         self._set_subview_visibility(line_input=True)
-        inp = self.query_one("#approval-input", Input)
+        inp = self.query_one(_INPUT_ID, Input)
         inp.value = value
         inp.placeholder = placeholder
         inp.cursor_position = len(value)
@@ -332,7 +341,7 @@ class ApprovalPanel(Container):
         question = str(action.args.get("question", "")).strip()
         if not question:
             parts.append(f"[bold #38bdf8]{escape(action.name)}[/bold #38bdf8]")
-        self.query_one("#approval-header", Static).update(" [dim]·[/dim] ".join(parts))
+        self.query_one(_HEADER_ID, Static).update(" [dim]·[/dim] ".join(parts))
 
         if question:
             detail_lines: list[str] = []
@@ -342,7 +351,7 @@ class ApprovalPanel(Container):
             details_markup = "\n".join(detail_lines)
         else:
             details_markup = _format_action_details(action)
-        self.query_one("#approval-details", Static).update(details_markup)
+        self.query_one(_DETAILS_ID, Static).update(details_markup)
 
         placeholder = (
             _("Type your response — Enter to send, Esc to back")
@@ -360,8 +369,8 @@ class ApprovalPanel(Container):
         self._respond_from_menu = False
         self.add_class("question-mode")
         header = f"[bold #38bdf8]💬 {_('Input Required')}{self._progress_suffix()}[/bold #38bdf8]"
-        self.query_one("#approval-header", Static).update(header)
-        self.query_one("#approval-details", Static).update(_format_custom_payload(payload))
+        self.query_one(_HEADER_ID, Static).update(header)
+        self.query_one(_DETAILS_ID, Static).update(_format_custom_payload(payload))
         self._open_input_view(
             "custom",
             value="",
@@ -381,7 +390,7 @@ class ApprovalPanel(Container):
 
         self._view = "edit_json"
         self._set_subview_visibility(editor=True)
-        editor = self.query_one("#approval-editor", TextArea)
+        editor = self.query_one(_EDITOR_ID, TextArea)
         editor.text = json.dumps(action.args, indent=2, ensure_ascii=False)
         self._set_footer(mode="editor")
         editor.focus()
@@ -457,7 +466,7 @@ class ApprovalPanel(Container):
 
     def _submit_json_edit(self) -> None:
         action = self._current_action()
-        raw = self.query_one("#approval-editor", TextArea).text
+        raw = self.query_one(_EDITOR_ID, TextArea).text
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError as exc:
@@ -554,7 +563,7 @@ class ApprovalPanel(Container):
         if key in ("j", "k"):
             event.stop()
             event.prevent_default()
-            opts = self.query_one("#approval-options", OptionList)
+            opts = self.query_one(_OPTIONS_ID, OptionList)
             if key == "j":
                 opts.action_cursor_down()
             else:
