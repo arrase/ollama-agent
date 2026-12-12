@@ -41,7 +41,7 @@ from ..settings import (
     find_agents_file,
 )
 from .builtin_tools import get_tool_timeout
-from .hitl import build_fs_interrupt_configs, expand_read_only_patterns
+from .hitl import build_fs_interrupt_configs
 from .middleware import LiveMemoryMiddleware
 
 
@@ -291,7 +291,7 @@ def build_backends_and_memory(
 
     backend = CompositeBackend(default=default_backend, routes=routes, artifacts_root="/agent/artifacts")
     permissions = [
-        FilesystemPermission(operations=["write"], paths=expand_read_only_patterns(read_only_paths), mode="deny"),
+        FilesystemPermission(operations=["write"], paths=read_only_paths, mode="deny"),
     ]
     fs_interrupt_configs = build_fs_interrupt_configs(hitl_settings, tuple(routes), backend)
     memory_mw = LiveMemoryMiddleware(backend=backend, sources=memory_sources, add_cache_control=True)
