@@ -11,11 +11,10 @@ from deepagents import FilesystemPermission
 from deepagents.backends.protocol import BackendProtocol
 from deepagents.backends.utils import validate_path
 from deepagents.middleware._fs_interrupt import _build_interrupt_on_from_permissions, _candidate_paths
-from deepagents.middleware.filesystem import _FS_WCMATCH_FLAGS, _check_fs_permission
+from deepagents.middleware.filesystem import _check_fs_permission
 from langchain.agents.middleware import InterruptOnConfig
 from langchain_core.tools import BaseTool
 from langgraph.config import get_config
-from wcmatch import glob as wcglob
 
 from ..settings import HITLSettings
 
@@ -28,12 +27,6 @@ _WIN_UNSAFE_CHARS: tuple[str, ...] = ("%", "^", "!")
 _SHELL_OPERATOR_CHARS: frozenset[str] = frozenset(";&|<>()")
 _UNSAFE_FLAGS: frozenset[str] = frozenset(
     {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls", "--output"}
-)
-_FS_DOTGLOB_FLAGS = _FS_WCMATCH_FLAGS | wcglob.DOTGLOB
-_EXACT_FS_TOOLS: tuple[tuple[str, str, str], ...] = (
-    ("read_file", "read", "file_path"),
-    ("write_file", "write", "file_path"),
-    ("edit_file", "write", "file_path"),
 )
 
 
@@ -73,17 +66,6 @@ def is_safe_command(command: str, safe_prefixes: Sequence[str]) -> bool:
     return False
 
 
-def expand_read_only_patterns(paths: Sequence[str]) -> list[str]:
-    """Expand ``/**`` patterns so wcmatch deny rules also cover dotfiles and dot-directories."""
-    expanded: list[str] = []
-    for pattern in paths:
-        expanded.append(pattern)
-        if pattern.endswith("/**"):
-            prefix = pattern.removesuffix("/**")
-            expanded.extend((f"{prefix}/**/.**", f"{prefix}/**/.*/**"))
-    return expanded
-
-
 def is_denied_write_call(
     tool_name: str,
     args: Mapping[str, Any],
@@ -104,30 +86,6 @@ def is_denied_write_call(
     return any(_check_fs_permission(rules, "write", path) == "deny" for path in _candidate_paths(backend, normalized))
 
 
-def _make_dotglob_exact_when(
-    patterns: Sequence[str],
-    path_arg_name: str,
-    backend: BackendProtocol,
-) -> Callable[[Any], bool]:
-    pattern_tuple = tuple(patterns)
-
-    def when(req: Any) -> bool:  # noqa: ANN401
-        raw_path = req.tool_call.get("args", {}).get(path_arg_name)
-        if not isinstance(raw_path, str):
-            return False
-        try:
-            normalized = validate_path(raw_path)
-        except ValueError:
-            return False
-        return any(
-            wcglob.globmatch(candidate, pattern, flags=_FS_DOTGLOB_FLAGS)
-            for candidate in _candidate_paths(backend, normalized)
-            for pattern in pattern_tuple
-        )
-
-    return when
-
-
 def build_fs_interrupt_configs(
     hitl_settings: HITLSettings,
     active_routes: Sequence[str],
@@ -136,21 +94,11 @@ def build_fs_interrupt_configs(
     """Build per-tool ``InterruptOnConfig`` predicates for configured filesystem interrupt paths."""
     prefixes = tuple(active_routes)
     rules: list[FilesystemPermission] = []
-    patterns_by_op: dict[str, list[str]] = {}
     if read_paths := [p for p in hitl_settings.interrupt_read_paths if p.startswith(prefixes)]:
         rules.append(FilesystemPermission(operations=["read"], paths=read_paths, mode="interrupt"))
-        patterns_by_op["read"] = read_paths
     if write_paths := [p for p in hitl_settings.interrupt_write_paths if p.startswith(prefixes)]:
         rules.append(FilesystemPermission(operations=["write"], paths=write_paths, mode="interrupt"))
-        patterns_by_op["write"] = write_paths
-    configs = _build_interrupt_on_from_permissions(rules, backend)
-    for tool_name, op, path_arg in _EXACT_FS_TOOLS:
-        if tool_name in configs and op in patterns_by_op:
-            configs[tool_name] = InterruptOnConfig(
-                allowed_decisions=configs[tool_name]["allowed_decisions"],
-                when=_make_dotglob_exact_when(patterns_by_op[op], path_arg, backend),
-            )
-    return configs
+    return _build_interrupt_on_from_permissions(rules, backend)
 
 
 def is_ask_user_enabled(

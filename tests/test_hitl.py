@@ -22,7 +22,6 @@ from ollama_agent.agent.hitl import (
     build_fs_interrupt_configs,
     build_interrupt_config,
     describe_tool_call,
-    expand_read_only_patterns,
     is_denied_write_call,
     is_safe_command,
 )
@@ -178,7 +177,7 @@ class TestHITLPoliciesAndIntegration(unittest.IsolatedAsyncioTestCase):
 
     def test_is_denied_write_call_parity_with_deepagents_and_dotfiles(self) -> None:
         ro = ["/system_skills/**", "/agent/AGENTS.md", "/project/**"]
-        perms = [FilesystemPermission(operations=["write"], paths=expand_read_only_patterns(ro), mode="deny")]
+        perms = [FilesystemPermission(operations=["write"], paths=ro, mode="deny")]
 
         sample_paths = [
             "/system_skills/foo/SKILL.md",
@@ -199,7 +198,7 @@ class TestHITLPoliciesAndIntegration(unittest.IsolatedAsyncioTestCase):
         assert is_denied_write_call("write_file", {"file_path": "/system_skills/.pwned"}, perms)
         assert is_denied_write_call("write_file", {"file_path": "/project/.env"}, perms)
         assert is_denied_write_call("edit_file", {"file_path": "/project/.git/config"}, perms)
-        assert not is_denied_write_call("write_file", {"file_path": "/project/.a/.b/c"}, perms)
+        assert is_denied_write_call("write_file", {"file_path": "/project/.a/.b/c"}, perms)
         assert not is_denied_write_call("read_file", {"file_path": "/agent/AGENTS.md"}, perms)
         assert not is_denied_write_call("write_file", {"file_path": "/agent/MEMORY.md"}, perms)
         assert not is_denied_write_call("write_file", {"file_path": "  "}, perms)
@@ -233,11 +232,6 @@ class TestHITLPoliciesAndIntegration(unittest.IsolatedAsyncioTestCase):
         assert runtime._paused_tool_call_ids == set()
 
     def test_build_fs_interrupt_configs_covers_dotfiles_and_dotdirs(self) -> None:
-        assert expand_read_only_patterns(["/project/**"]) == [
-            "/project/**",
-            "/project/**/.**",
-            "/project/**/.*/**",
-        ]
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             agent_dir = root / "agent"
@@ -754,7 +748,7 @@ class TestHITLPoliciesAndIntegration(unittest.IsolatedAsyncioTestCase):
             permissions = [
                 FilesystemPermission(
                     operations=["write"],
-                    paths=expand_read_only_patterns(read_only_paths),
+                    paths=read_only_paths,
                     mode="deny",
                 )
             ]
@@ -887,7 +881,7 @@ class TestHITLPoliciesAndIntegration(unittest.IsolatedAsyncioTestCase):
             permissions = [
                 FilesystemPermission(
                     operations=["write"],
-                    paths=expand_read_only_patterns(["/system_skills/**", "/agent/AGENTS.md"]),
+                    paths=["/system_skills/**", "/agent/AGENTS.md"],
                     mode="deny",
                 )
             ]

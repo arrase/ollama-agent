@@ -14,7 +14,6 @@ from langgraph.checkpoint.memory import MemorySaver
 
 from ollama_agent.agent import AgentRuntime
 from ollama_agent.agent.backends import SingleFileReadOnlyBackend, build_backends_and_memory
-from ollama_agent.agent.hitl import expand_read_only_patterns
 from ollama_agent.agent.middleware import LiveMemoryMiddleware
 from ollama_agent.settings import HITLSettings, Settings, find_agents_file
 from ollama_agent.settings.paths import AGENTS_MD_NAME
@@ -117,9 +116,7 @@ class TestAgentsMdSupport(unittest.IsolatedAsyncioTestCase):
             assert len(permissions) == 1
             assert permissions[0].operations == ["write"]
             assert permissions[0].mode == "deny"
-            assert permissions[0].paths == expand_read_only_patterns(
-                ["/system_skills/**", "/agent/AGENTS.md", "/project/**"]
-            )
+            assert permissions[0].paths == ["/system_skills/**", "/agent/AGENTS.md", "/project/**"]
 
             memory_mw = next(m for m in call_kwargs["middleware"] if isinstance(m, LiveMemoryMiddleware))
             mem_update = await memory_mw.abefore_agent(cast(Any, {}), MagicMock(), {})
@@ -237,7 +234,7 @@ class TestAgentsMdSupport(unittest.IsolatedAsyncioTestCase):
             assert backend.download_files(["/AGENTS.md"])[0].content == b"# CWD Rules\n"
 
             permissions = call_kwargs["permissions"]
-            assert permissions[0].paths == expand_read_only_patterns(["/system_skills/**", "/agent/AGENTS.md"])
+            assert permissions[0].paths == ["/system_skills/**", "/agent/AGENTS.md"]
 
     async def test_agent_runtime_loads_cwd_agents_md_when_traversal_enabled(self) -> None:
         agents_file = self.base_path / "AGENTS.md"
@@ -259,7 +256,7 @@ class TestAgentsMdSupport(unittest.IsolatedAsyncioTestCase):
             assert "/project/" not in backend.routes
             assert backend.download_files([agents_file.as_posix()])[0].content == b"# Traversal Rules\n"
             permissions = call_kwargs["permissions"]
-            assert permissions[0].paths == expand_read_only_patterns(["/system_skills/**", "/agent/AGENTS.md"])
+            assert permissions[0].paths == ["/system_skills/**", "/agent/AGENTS.md"]
 
     async def test_agent_runtime_includes_global_agents_md_when_present(self) -> None:
         empty_dir = self.base_path / "with_global"
@@ -302,7 +299,7 @@ class TestAgentsMdSupport(unittest.IsolatedAsyncioTestCase):
             perm = permissions[0]
             assert perm.operations == ["write"]
             assert perm.mode == "deny"
-            assert perm.paths == expand_read_only_patterns(["/system_skills/**", "/agent/AGENTS.md"])
+            assert perm.paths == ["/system_skills/**", "/agent/AGENTS.md"]
 
     async def test_symlinked_agents_md_outside_repo_blocked_when_traversal_disabled(self) -> None:
         outside_secret = self.base_path / "outside_secret.txt"
