@@ -18,7 +18,7 @@ dependencies = [
     "aiosqlite==0.22.1",
     "langchain-mcp-adapters==0.3.2",
     "langchain-text-splitters==1.2.0",
-    "PyYAML==6.0.3",
+    "PyYAML==6.0.4",
     "ollama==0.6.3",
     "textual==8.2.8",
     "qdrant-client==1.20.0",
