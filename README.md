@@ -173,7 +173,7 @@ Reference local files or folders directly in your prompts with autocompletion:
 ### 🧩 Tasks, Skills & Local RAG
 - **Saved Tasks**: Reusable YAML prompt templates with Jinja2 expressions (`~/.ollama-agent/tasks/`), input type validation, and CLI execution (`ollama-agent task run <id>`).
 - **Agent Skills**: Modular procedural workflows adhering to the open [Agent Skills specification](https://agentskills.io/specification).
-- **Local RAG Engine**: Hybrid local search (dense cosine + BM25 RRF) in embedded Qdrant with Ollama embeddings (`ollama pull embeddinggemma-2:740m`, asymmetric model prefixes, auto-detected dimensions & Matryoshka truncation), native PDF ingestion and structure-aware chunking (code, Markdown, JSON, CSV, HTML), SHA-256 incremental indexing (`--prune`), zero-reload live switching (`RAGMiddleware`), prompt-injection-hardened `rag_search` with adaptive context offloading, and the built-in `rag-research` skill.
+- **Local RAG Engine**: Hybrid local search (dense cosine + BM25 RRF) in embedded Qdrant with Ollama embeddings (`ollama pull embeddinggemma-2:740m`, configurable query/document prefix templates, `/api/embed` auto-detected dimensions & server-side Matryoshka truncation), native PDF ingestion and structure-aware chunking (code, Markdown, JSON, CSV, HTML), SHA-256 incremental indexing (`--prune`), zero-reload live switching (`RAGMiddleware`), prompt-injection-hardened `rag_search` with adaptive context offloading, and the built-in `rag-research` skill.
 
 ### 🔌 Model Context Protocol (MCP) & Subagents
 - **MCP Extensibility**: Connect external tools over `stdio`, `http`, and `sse` transports declared in `~/.ollama-agent/mcp.json`.

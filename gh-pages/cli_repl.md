@@ -339,7 +339,7 @@ Slash commands provide complete control over model parameters, persistent sessio
 
 | Command | Subcommands / Syntax | Description |
 | :--- | :--- | :--- |
-| `/rag status` | `/rag status` *(or `/rag`)* | Show the active RAG database name and any embedder model mismatch warning. |
+| `/rag status` | `/rag status` *(or `/rag`)* | Show the active RAG database name and any embedder model or prefix mismatch warning. |
 | `/rag list` | `/rag list` | List all local vector databases (showing chunk count for the active DB). See [Local RAG Engine](rag.md). |
 | `/rag create` | `/rag create <name>` | Create a new schema v2 Qdrant database collection. |
 | `/rag load` | `/rag load <name>` | Load a vector database into the active session dynamically (zero graph reload). |

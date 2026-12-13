@@ -16,8 +16,8 @@ Download the default local embedding model via Ollama:
 ollama pull embeddinggemma-2:740m
 ```
 
-!!! tip "Zero-Config Dimensions & Prefixes"
-    By default, `rag.embedding_dims` is set to `"auto"`—Ollama Agent queries Ollama's `/api/show` API to detect the model's native vector dimensions automatically and applies model-specific asymmetric query/document prefixes out of the box.
+!!! tip "Auto-Detected Dimensions & Optional Prefix Templates"
+    By default, `rag.embedding_dims` is set to `"auto"`—on `rag create`, Ollama Agent probes Ollama's `/api/embed` endpoint once to measure the model's exact output vector dimensions automatically. Raw `{text}` is embedded by default (`query_prefix: ""`, `document_prefix: ""`); for asymmetric embedding models, configure explicit `rag.query_prefix` and `rag.document_prefix` templates in `settings.yaml` (see [recipes below](#2-optional-embedding-prefix-templates-auto-detected-dimensions-mrl)).
 
 ### 2. Create a Knowledge Base
 
@@ -78,8 +78,8 @@ flowchart TD
         Files["Local Files\n(Code, .md, .pdf, .json, .csv, .html)"] --> Validate["Validate, SHA-256 Hash\n& index_sig Check"]
         Validate -->|"Skip unchanged"| Skip["Unchanged (0 Embed Calls)"]
         Validate -->|"New / modified / settings changed"| Split["Structure-Aware Splitter\n(Code, Fence-Safe MD, PDF Pages, CSV, JSON, HTML)"]
-        Split --> Prefix["Asymmetric Prefix Templates\n+ Multi-File Batching (up to 100 chunks/call)"]
-        Prefix --> Embed["Ollama /api/embed\n(Auto Dims or MRL Truncation)"]
+        Split --> Prefix["Optional Prefix Templates\n+ Multi-File Batching (up to 100 chunks/call)"]
+        Prefix --> Embed["Ollama /api/embed\n(Auto Probe on Create or MRL dimensions)"]
         Embed --> Qdrant[("Embedded Qdrant Store\n~/.ollama-agent/rag/&lt;db&gt;/\nCosine Vectors + BM25 Text Index + Schema v2")]
     end
 
@@ -111,22 +111,32 @@ Rather than slicing text blindly on fixed character counts, the splitter (`ollam
 
 Every indexed chunk stores rich payload metadata in Qdrant: `source`, `filename`, `ext`, `chunk_index`, `total_chunks`, `start_index`, `file_hash` (SHA-256), `index_sig` (indexing settings fingerprint), `source_prefixes` (normalized ancestor paths for fast `path_prefix` filter pushdown), and—when applicable—`start_line`, `end_line`, `section`, and `page`.
 
-### 2. Asymmetric Embedding Prefixes & Auto-Detected Dimensions (MRL)
+### 2. Optional Embedding Prefix Templates & Auto-Detected Dimensions (MRL)
 
-Modern retrieval embedding models are trained with asymmetric prefixes distinguishing search queries from indexed documents. Ollama Agent resolves these templates automatically from `rag.embedder_model`:
+By default (`rag.query_prefix: ""` and `rag.document_prefix: ""`), Ollama Agent embeds raw `{text}` with **no hardcoded model-family prefix presets**—staying aligned with its zero-hardcoded-model-tables design and preventing silent retrieval drift across upgrades.
 
-| Model Family | Query Template | Document Template |
+Many retrieval embedding models are trained with asymmetric prefixes distinguishing search queries from indexed documents. Configure `rag.query_prefix` and `rag.document_prefix` explicitly in `~/.ollama-agent/settings.yaml` whenever your model benefits from them:
+
+* **Empty (`""`)**: Defaults to raw `{text}`.
+* **Plain strings without `{text}`**: Automatically append `{text}` (for example, `"search_query: "` becomes `"search_query: {text}"`).
+* **`{title}` placeholder in `document_prefix`**: Populated automatically with the filename and optional structural section heading (for example, `auth.md (Token Refresh)`).
+* **Safe template rendering**: Placeholders are substituted in a single brace-safe, cross-substitution-safe pass, so literal `{...}` braces in source code or `{text}` inside a title never trigger formatting errors or double substitution.
+
+Copy-pasteable prefix recipes for popular Ollama embedding models:
+
+| Model | `rag.query_prefix` | `rag.document_prefix` |
 | :--- | :--- | :--- |
-| `embeddinggemma*` *(Default)* | `task: search result \| query: {text}` | `title: {title} \| text: {text}` |
-| `nomic-embed*` | `search_query: {text}` | `search_document: {text}` |
-| `mxbai-embed*`, `snowflake-arctic-embed*` | `Represent this sentence for searching relevant passages: {text}` | `{text}` |
-| `e5*`, `multilingual-e5*` *(or `*-e5-*`)* | `query: {text}` | `passage: {text}` |
-| `qwen3-embedding*` | `Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: {text}` | `{text}` |
-| *Other models* | `{text}` | `{text}` |
+| `embeddinggemma-2` / `embeddinggemma` | <code>task: search result &#124; query: {text}</code> | <code>title: {title} &#124; text: {text}</code> |
+| `nomic-embed-text` (`v1.5` / `v2-moe`) | `search_query: {text}` | `search_document: {text}` |
+| `mxbai-embed-large` | `Represent this sentence for searching relevant passages: {text}` | `""` *(raw)* |
+| `snowflake-arctic-embed2` | `query: {text}` | `""` *(raw)* |
+| `e5` / `multilingual-e5` *(standard)* | `query: {text}` | `passage: {text}` |
+| `qwen3-embedding` | `Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: {text}` | `""` *(raw)* |
+| `bge-m3`, `mxbai-embed-xsmall-v1`, `all-minilm` | `""` *(raw)* | `""` *(raw)* |
 
-For document templates containing `{title}`, the title automatically includes the filename and structural section heading when available (e.g., `auth.md (Token Refresh)`). Override either template in `settings.yaml` with `rag.query_prefix` and `rag.document_prefix`.
+*(In `settings.yaml`, wrap values containing `\n`—such as the `qwen3-embedding` recipe—in double quotes so YAML interprets the newline.)*
 
-Vector dimensions resolve automatically via Ollama's `/api/show` API when `rag.embedding_dims: "auto"` (the default). If your embedding model supports **Matryoshka Representation Learning (MRL)**—such as `embeddinggemma-2:740m`—you can set `rag.embedding_dims` to a smaller positive integer (e.g., `512`, `256`, or `128`), and Ollama Agent passes `dimensions` to `/api/embed` to store compact truncated vectors. Setting `embedding_dims` higher than the model's native dimensionality fails fast with an error.
+When `rag.embedding_dims: "auto"` (the default), `rag create` probes Ollama's `/api/embed` endpoint once with a minimal probe token (`"probe"`) to measure the model's exact post-projection output vector dimension. Probing `/api/embed` directly guarantees accurate dimensions even for models whose projection head differs from the GGUF internal hidden size (such as `embeddinggemma-2:740m`, which projects `512` → `768`). If your embedding model supports **Matryoshka Representation Learning (MRL)**—such as `embeddinggemma-2:740m`—set `rag.embedding_dims` to a positive integer (for example, `512`, `256`, or `128`), and Ollama Agent forwards `dimensions` directly to `/api/embed`, letting Ollama enforce native dimension bounds and supported MRL sizes server-side.
 
 ### 3. Native Local Hybrid Search, Diversity & Neighbor Expansion
 
@@ -161,7 +171,7 @@ Collections run directly inside an embedded Qdrant instance under `~/.ollama-age
 * **Content-Addressed Incremental Updates**: Each file is hashed with SHA-256 (`file_hash`) and tagged with `index_sig` (a fingerprint of `embedder_model`, `document_prefix`, `chunk_size`, and `chunk_overlap`). Re-indexing skips unchanged files immediately, automatically re-indexes once when any of those settings change, and self-heals partial delete failures by checking stored chunk counts against `total_chunks`.
 * **Multi-File Embedding Batching**: Directory ingestion packs chunks across multiple files into batches of up to **100 chunks per `/api/embed` call**, retrying individual files automatically if a non-transport batch error occurs so a single problematic file never fails the entire batch.
 * **Safe `--prune` Synchronization**: Passing `--dir --prune` removes indexed chunks for files under the target directory that no longer exist on disk. If directory traversal hits the `2,000`-file cap (`MAX_INDEXED_FILES`), pruning is automatically skipped to prevent accidental deletion of valid entries.
-* **Schema v2 Metadata & Model Mismatch Warnings**: New collections record schema v2 metadata (`schema_version`, `embedder_model`, `embedding_dims`, `chunk_size`, `chunk_overlap`, `query_prefix`, `document_prefix`). Loading a database whose vector size mismatches explicit `rag.embedding_dims` (or whose active model outputs a different vector size) fails fast. If the stored `embedder_model` differs from your current `rag.embedder_model` (for example, two different 768-dim models), a clear warning is displayed in CLI commands, REPL `/rag load` and `/rag status`, and as a TUI startup notice banner. Re-indexing all sources under the new model automatically refreshes the collection metadata and clears the warning.
+* **Schema v2 Metadata & Model/Prefix Mismatch Warnings**: New collections record schema v2 metadata (`schema_version`, `embedder_model`, `embedding_dims`, `chunk_size`, `chunk_overlap`, `query_prefix`, `document_prefix`). Loading a database whose vector size mismatches explicit `rag.embedding_dims` (or whose active model outputs a different vector size) fails fast. If the stored `embedder_model`, `query_prefix`, or `document_prefix` differs from your current configuration, a clear warning is displayed in CLI commands, REPL `/rag load` and `/rag status`, and as a TUI startup notice banner. Re-running `rag add` refreshes collection metadata and clears the warning once all indexed chunks match the active `index_sig` (including for `query_prefix`-only changes, where unchanged chunks already match `index_sig` and metadata refreshes without re-embedding).
 
 ---
 
@@ -174,11 +184,11 @@ Manage your knowledge bases from your shell or interactively inside the REPL.
 | Action | CLI Command | REPL Command | Description |
 | :--- | :--- | :--- | :--- |
 | **List Knowledge Bases** | `ollama-agent rag list` | `/rag list` | List all local knowledge bases (displays chunk count for the active DB). |
-| **Create Knowledge Base** | `ollama-agent rag create <name>` | `/rag create <name>` | Create a new schema v2 Qdrant collection (auto-resolving dims if `"auto"`). |
+| **Create Knowledge Base** | `ollama-agent rag create <name>` | `/rag create <name>` | Create a new schema v2 Qdrant collection (probing `/api/embed` for dims if `"auto"`). |
 | **Index File or Directory** | `ollama-agent rag add <db> <path> [--dir [--prune]]` | `/rag add <path> [--dir [--prune]]` | Incrementally index a file or directory; `--prune` removes deleted files under the directory. |
 | **List Indexed Files** | `ollama-agent rag files <db>` | `/rag files` | List every indexed source path and its chunk count in the database. |
 | **Remove Indexed File** | `ollama-agent rag remove <db> <path>` | `/rag remove <path>` | Remove all indexed chunks for a specific source file. |
-| **Check Status** | — | `/rag status` *(or `/rag`)* | Display the active database name and any model mismatch warning. |
+| **Check Status** | — | `/rag status` *(or `/rag`)* | Display the active database name and any model or prefix mismatch warning. |
 | **Load into Session** | `ollama-agent --rag <name>` | `/rag load <name>` | Activate a knowledge base instantaneously (zero graph reload in REPL). |
 | **Unload from Session** | — | `/rag unload` | Deactivate the current database and hide `rag_search` immediately. |
 | **Delete Knowledge Base** | `ollama-agent rag delete <name>` | `/rag delete <name>` | Unload if active and permanently delete the database directory from disk. |
@@ -301,7 +311,7 @@ Delete an entire knowledge base when no longer needed:
 * **Unambiguous Prefix Matching**: You do not need to type full database names. If you have a database named `my-finance-project`, `/rag load my-fin`, `/rag delete my-fin`, or `ollama-agent --rag my-fin` resolves automatically whenever the prefix is unique.
 * **Tab Autocompletion**: In the REPL, pressing <kbd>Tab</kbd> after `/rag ` lists all subcommands, and pressing <kbd>Tab</kbd> after `/rag load ` or `/rag delete ` autocompletes existing database names.
 * **Immediate Non-Blocking Inspection**: `/rag`, `/rag status`, `/rag list`, `/rag create`, and `/rag files` are immediate commands in the REPL—they execute right away even while the agent is actively streaming a response.
-* **TUI Status Bar & Startup Notices**: When a database is loaded, the REPL header and welcome banner show `RAG: <database-name>`. If a preloaded database triggers an embedder model mismatch warning, the TUI surfaces an amber warning notice automatically on startup.
+* **TUI Status Bar & Startup Notices**: When a database is loaded, the REPL header and welcome banner show `RAG: <database-name>`. If a preloaded database triggers an embedder model or prefix mismatch warning, the TUI surfaces an amber warning notice automatically on startup.
 
 ---
 
@@ -363,8 +373,8 @@ rag:
 | :--- | :--- | :--- | :--- |
 | `rag_dir` | `string` | `~/.ollama-agent/rag` | Non-empty path where embedded Qdrant collections are stored. |
 | `embedder_model` | `string` | `embeddinggemma-2:740m` | Ollama embedding model tag used for indexing and queries. |
-| `embedder_base_url` | `string` | `http://localhost:11434` | Ollama server endpoint used for `/api/show` and `/api/embed`. |
-| `embedding_dims` | `int \| "auto"` | `"auto"` | Positive integer or `"auto"`. Auto-detects native dimensions via `/api/show`; values smaller than native dimensions enable Matryoshka (MRL) truncation. |
+| `embedder_base_url` | `string` | `http://localhost:11434` | Ollama server endpoint used for `/api/embed`. |
+| `embedding_dims` | `int \| "auto"` | `"auto"` | Positive integer or `"auto"`. `"auto"` probes `/api/embed` once on `rag create` to measure output dimensions; a positive integer forwards `dimensions` directly to `/api/embed` for server-side Matryoshka (MRL) truncation. |
 | `default_top_k` | `int` | `5` | Must be `> 0`. Default maximum passages returned by `rag_search` (tool max is `50`). |
 | `chunk_size` | `int` | `1000` | Must be `> 0`. Target maximum character length per chunk. |
 | `chunk_overlap` | `int` | `200` | Must satisfy `0 <= chunk_overlap < chunk_size`. Overlap between consecutive chunks. |
@@ -373,8 +383,8 @@ rag:
 | `max_chunks_per_source` | `int` | `3` | Must be `> 0`. Maximum retrieved passages allowed from any single source file per query. |
 | `mmr_diversity` | `float \| null` | `null` | `0.0`–`1.0` when set. Enables Qdrant MMR diversification on dense retrieval and hybrid dense prefetch (`0.0` = pure relevance, `1.0` = maximum diversity). |
 | `neighbor_window` | `int` | `0` | Must be `>= 0`. Automatically merges `±neighbor_window` adjacent chunks around every hit. Keep `0` to rely on on-demand `expand_neighbors=True`. |
-| `query_prefix` | `string` | `""` | Custom query prefix template overriding the model preset (uses `{text}` placeholder, or prepends before `{text}`). |
-| `document_prefix` | `string` | `""` | Custom document prefix template overriding the model preset (supports `{title}` and `{text}` placeholders). |
+| `query_prefix` | `string` | `""` | Optional query prefix template. Empty embeds raw `{text}`; plain prefixes without `{text}` automatically append `{text}`. |
+| `document_prefix` | `string` | `""` | Optional document prefix template. Empty embeds raw `{text}`; supports `{title}` (filename and optional section heading) and `{text}` placeholders. |
 
 See the [Configuration Reference](configuration.md) for full details on global settings.
 
@@ -396,22 +406,24 @@ RAG v2 integrates natively with Agent Skills and Specialized Subagents for deep 
 
 Ollama Agent defaults to **`embeddinggemma-2:740m`**, built on the Gemma 4 architecture with native **768-dimensional** embeddings, an 8,192-token context window, strong code and multilingual retrieval, and Matryoshka Representation Learning (MRL) support.
 
-* Leave `embedding_dims: "auto"` for full 768-dimensional accuracy.
-* For large corpora where disk space or search latency matters, set `embedding_dims: 256` (or `512`) before creating your database to enable automatic MRL truncation on `/api/embed`.
+* Leave `embedding_dims: "auto"` to probe `/api/embed` on `rag create` for full 768-dimensional accuracy.
+* For large corpora where disk space or search latency matters, set `embedding_dims: 256` (or `512`) before creating your database to forward `dimensions` directly to `/api/embed` for server-side MRL truncation.
+* For asymmetric models, configure `rag.query_prefix` and `rag.document_prefix` in `settings.yaml` using the [prefix recipes above](#2-optional-embedding-prefix-templates-auto-detected-dimensions-mrl).
 
-Popular Ollama embedding models and their native dimensions (all auto-detected when `embedding_dims: "auto"`):
+Popular Ollama embedding models and their native dimensions (all auto-detected via `/api/embed` when `embedding_dims: "auto"`):
 
-| Model | Native Dimensions | Built-In Prefix Preset | Best Used For |
-| :--- | :--- | :--- | :--- |
-| `embeddinggemma-2:740m` *(Default)* | `768` *(MRL: 128–768)* | `embeddinggemma` | High-accuracy code, technical docs, and multilingual retrieval. |
-| `embeddinggemma-2:270m` | `768` *(MRL: 128–768)* | `embeddinggemma` | Lightweight text/code retrieval with minimal VRAM footprint. |
-| `nomic-embed-text` | `768` | `nomic-embed` | General documentation and mixed technical prose. |
-| `mxbai-embed-large` | `1024` | `mxbai-embed` | Deep semantic search across long-form specifications. |
-| `qwen3-embedding` | `1024`–`4096` *(variant)* | `qwen3-embedding` | High-precision multilingual and instruction-steered retrieval. |
-| `bge-m3` | `1024` | *(plain `{text}`)* | Cross-language corpora and dense multilingual search. |
+| Model | Native Dimensions | Best Used For |
+| :--- | :--- | :--- |
+| `embeddinggemma-2:740m` *(Default)* | `768` *(MRL: 128–768)* | High-accuracy code, technical docs, and multilingual retrieval. |
+| `embeddinggemma-2:270m` | `768` *(MRL: 128–768)* | Lightweight text/code retrieval with minimal VRAM footprint. |
+| `nomic-embed-text` | `768` | General documentation and mixed technical prose. |
+| `mxbai-embed-large` | `1024` | Deep semantic search across long-form specifications. |
+| `qwen3-embedding` | `1024`–`4096` *(variant)* | High-precision multilingual and instruction-steered retrieval. |
+| `bge-m3` | `1024` | Cross-language corpora and dense multilingual search. |
 
-!!! important "Changing Models or Chunking Settings"
-    * Changing **`chunk_size`**, **`chunk_overlap`**, or **`document_prefix`** (or switching to another model with the same vector dimensions) changes the `index_sig` fingerprint—simply re-run `rag add <db> <path> --dir` to automatically re-index affected files and refresh collection metadata.
+!!! important "Changing Models, Prefixes, or Chunking Settings"
+    * Changing **`chunk_size`**, **`chunk_overlap`**, or **`document_prefix`** (or switching to another model with the same vector dimensions) changes the `index_sig` fingerprint—re-run `rag add <db> <path> --dir` to automatically re-index affected files, refresh collection metadata, and clear any mismatch warning.
+    * Changing **`query_prefix`** alone triggers a prefix mismatch warning on load; re-running `rag add` refreshes collection metadata and clears the warning without re-embedding unchanged chunks.
     * Switching to a model with **different vector dimensions** requires creating a fresh database (`rag create <new_db>`).
 
 ### 2. Tune Hybrid Search & Diversity for Your Corpus

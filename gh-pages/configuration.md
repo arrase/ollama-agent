@@ -141,11 +141,11 @@ rag:
   # Ollama model used to generate embeddings for document indexing and queries.
   embedder_model: "embeddinggemma-2:740m"
 
-  # Ollama endpoint used specifically for embeddings generation (/api/show & /api/embed).
+  # Ollama endpoint used specifically for embeddings generation (/api/embed).
   embedder_base_url: "http://localhost:11434"
 
-  # Embedding dimensionality: "auto" detects native dimensions via /api/show,
-  # or set a positive integer (values < native dims enable Matryoshka MRL truncation).
+  # Embedding dimensionality: "auto" probes /api/embed once on `rag create` to measure
+  # output dimensions, or set a positive integer forwarded as `dimensions` to /api/embed (MRL).
   embedding_dims: "auto"
 
   # Default number of top relevant document chunks retrieved per search query (tool max: 50).
@@ -173,8 +173,8 @@ rag:
   # Automatic adjacent chunk expansion window (>= 0). Keep 0 to expand on demand via expand_neighbors=True.
   neighbor_window: 0
 
-  # Optional custom query/document prefix templates overriding built-in model presets
-  # (embeddinggemma, nomic-embed, mxbai-embed, snowflake-arctic-embed, e5, qwen3-embedding).
+  # Optional query/document prefix templates (empty defaults to raw `{text}`).
+  # Plain strings without `{text}` append `{text}` automatically; `document_prefix` also supports `{title}`.
   query_prefix: ""
   document_prefix: ""
 
@@ -279,8 +279,8 @@ The following table details every configuration key available in `settings.yaml`
 | **`runtime.inherit_env`** | `boolean` | `true` | When `true`, child processes inherit the current host shell environment variables. |
 | **`rag.rag_dir`** | `string` | `~/.ollama-agent/rag` | Directory storing embedded Qdrant vector database collections and indexes. |
 | **`rag.embedder_model`** | `string` | `embeddinggemma-2:740m` | Ollama embeddings model tag. |
-| **`rag.embedder_base_url`** | `string` | `http://localhost:11434` | Ollama server endpoint used for embeddings inference and `/api/show` metadata inspection. |
-| **`rag.embedding_dims`** | `int \| "auto"` | `"auto"` | Auto-detects native vector dimensions via `/api/show`, or accepts an explicit positive integer (values below native dimensions trigger Matryoshka MRL truncation). |
+| **`rag.embedder_base_url`** | `string` | `http://localhost:11434` | Ollama server endpoint used for `/api/embed` embeddings requests. |
+| **`rag.embedding_dims`** | `int \| "auto"` | `"auto"` | `"auto"` probes `/api/embed` once on `rag create` to measure output vector dimensions; a positive integer forwards `dimensions` directly to `/api/embed` for server-side Matryoshka (MRL) truncation. |
 | **`rag.default_top_k`** | `int` | `5` | Default maximum document chunks retrieved per `rag_search` call (must be `> 0`; tool cap is `50`). |
 | **`rag.chunk_size`** | `int` | `1000` | Target maximum chunk size in characters for structure-aware document splitting (`> 0`). |
 | **`rag.chunk_overlap`** | `int` | `200` | Character overlap between adjacent chunks (`0 <= chunk_overlap < chunk_size`). |
@@ -289,8 +289,8 @@ The following table details every configuration key available in `settings.yaml`
 | **`rag.max_chunks_per_source`** | `int` | `3` | Maximum chunks returned from any single source file per query (`> 0`). |
 | **`rag.mmr_diversity`** | `float \| null` | `null` | Optional `0.0`–`1.0` Qdrant MMR diversity factor applied to dense retrieval and hybrid dense prefetch. |
 | **`rag.neighbor_window`** | `int` | `0` | Adjacent chunk window (`>= 0`) automatically merged around every hit (`0` relies on on-demand `expand_neighbors=True`). |
-| **`rag.query_prefix`** | `string` | `""` | Custom query prefix template overriding built-in asymmetric presets (`embeddinggemma`, `nomic-embed`, `mxbai-embed`, `snowflake-arctic-embed`, `e5`, `qwen3-embedding`). |
-| **`rag.document_prefix`** | `string` | `""` | Custom document prefix template overriding built-in asymmetric presets (supports `{title}` and `{text}` placeholders). |
+| **`rag.query_prefix`** | `string` | `""` | Optional query prefix template (`""` embeds raw `{text}`; plain prefixes automatically append `{text}`). See [RAG prefix recipes](rag.md#2-optional-embedding-prefix-templates-auto-detected-dimensions-mrl). |
+| **`rag.document_prefix`** | `string` | `""` | Optional document prefix template (`""` embeds raw `{text}`; supports `{title}` and `{text}` placeholders). See [RAG prefix recipes](rag.md#2-optional-embedding-prefix-templates-auto-detected-dimensions-mrl). |
 | **`mentions.max_file_size`** | `int` | `1048576` *(1 MB)* | Maximum file size allowed when using `@filename` context injection. |
 | **`mentions.max_files`** | `int` | `100` | Maximum number of files attached when using directory mentions (`@src/`). |
 | **`mentions.max_total_size`** | `int` | `10485760` *(10 MB)* | Maximum cumulative payload size across all attached files in a prompt. |
