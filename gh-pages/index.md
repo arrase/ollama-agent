@@ -58,14 +58,14 @@ hide:
     <div>
       <i class="fa-solid fa-sitemap feature-icon" aria-hidden="true"></i>
       <h3>Specialized Subagents</h3>
-      <p>Delegate complex workflows to custom subagents with isolated context windows, dedicated models, tailored system prompts, and exclusive MCP toolsets.</p>
+      <p>Delegate complex workflows to custom subagents with isolated context windows, dedicated models, tailored system prompts, opt-in RAG access, and exclusive MCP toolsets.</p>
     </div>
   </div>
   <div class="feature-card">
     <div>
       <i class="fa-solid fa-database feature-icon" aria-hidden="true"></i>
       <h3>Local RAG Engine</h3>
-      <p>Index local documentation and codebases into an embedded vector store powered by Ollama embeddings for fast, private semantic search.</p>
+      <p>Index local codebases, documentation, and PDFs into an embedded Qdrant store with native hybrid search (dense + BM25 RRF), structure-aware chunking, and zero-reload switching.</p>
     </div>
   </div>
   <div class="feature-card">
@@ -225,11 +225,11 @@ In the interactive REPL, attach local files, directories, or media directly usin
 ```
 
 ### 3. Local Knowledge Base (RAG) Querying
-Create a local semantic search database for your documentation and query it on demand:
+Create a local hybrid (BM25 + dense vector) knowledge base for your documentation, PDFs, or source code and query it on demand:
 ```bash
-# Create knowledge base collection and index local docs
+# Create knowledge base collection and incrementally index local docs
 ollama-agent rag create project-docs
-ollama-agent rag add project-docs ./docs --dir
+ollama-agent rag add project-docs ./docs --dir --prune
 
 # Query the collection via CLI
 ollama-agent --rag project-docs -p "How do I configure subagents in settings.yaml?"
@@ -354,7 +354,7 @@ ollama-agent -p "Read the JSON on my clipboard and convert it into a typed Pydan
         <span class="card-badge">Read →</span>
       </div>
       <h3>Local RAG Engine</h3>
-      <p>Build, embed, and query private vector databases from your local documentation and source files.</p>
+      <p>Build and query private hybrid knowledge bases (BM25 + dense vectors) from local codebases, docs, and PDFs.</p>
     </div>
   </a>
   <a href="configuration/" class="feature-card">

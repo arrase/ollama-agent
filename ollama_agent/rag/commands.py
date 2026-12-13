@@ -75,6 +75,8 @@ async def load_rag_database(ctx: RAGContext, name: str) -> None:
     full_name = await ctx.aresolve_database(name)
     await ctx.rag_manager.aload_database(full_name)
     ctx.console.print(f"[green]✓ {_('Loaded RAG database: {full_name}', full_name=full_name)}[/green]")
+    if warning := ctx.rag_manager.model_mismatch_warning:
+        ctx.console.print(f"[yellow]⚠ {escape(warning)}[/yellow]")
 
 
 async def unload_rag_database(ctx: RAGContext) -> None:
@@ -90,22 +92,44 @@ async def unload_rag_database(ctx: RAGContext) -> None:
 async def add_rag_file(ctx: RAGContext, file_path: str) -> None:
     """Add a file to the current RAG database."""
     result = await ctx.rag_manager.add_file(file_path)
+    if result["unchanged"]:
+        msg = _("Unchanged in RAG: {file} ({chunks} chunks)", file=escape(result["file"]), chunks=result["chunks"])
+        ctx.console.print(f"[dim]• {msg}[/dim]")
+        return
     msg = _("Added to RAG: {file} ({chunks} chunks)", file=escape(result["file"]), chunks=result["chunks"])
     ctx.console.print(f"[green]✓ {msg}[/green]")
 
 
-async def add_rag_directory(ctx: RAGContext, dir_path: str) -> bool:
+async def add_rag_directory(ctx: RAGContext, dir_path: str, *, prune: bool = False) -> bool:
     """Add all files from a directory to the current RAG database.
 
     Returns ``False`` when at least one file failed and none succeeded.
     """
-    result = await ctx.rag_manager.add_directory(dir_path)
+    result = await ctx.rag_manager.add_directory(dir_path, prune=prune)
     added = result["added"]
+    unchanged = result["unchanged"]
     skipped = result["skipped"]
     failed = result["failed"]
+    pruned = result["pruned"]
     truncated = result["truncated"]
-    total_failure = failed > 0 and added == 0
-    msg = _("Added {added} files (skipped: {skipped}, failed: {failed})", added=added, skipped=skipped, failed=failed)
+    total_failure = failed > 0 and added == 0 and unchanged == 0
+    if prune or pruned > 0:
+        msg = _(
+            "Added {added} files (unchanged: {unchanged}, skipped: {skipped}, failed: {failed}, pruned: {pruned})",
+            added=added,
+            unchanged=unchanged,
+            skipped=skipped,
+            failed=failed,
+            pruned=pruned,
+        )
+    else:
+        msg = _(
+            "Added {added} files (unchanged: {unchanged}, skipped: {skipped}, failed: {failed})",
+            added=added,
+            unchanged=unchanged,
+            skipped=skipped,
+            failed=failed,
+        )
     if total_failure:
         ctx.console.print(f"[red]✕ {msg}[/red]")
     elif failed > 0 or truncated:
@@ -121,11 +145,37 @@ async def add_rag_directory(ctx: RAGContext, dir_path: str) -> bool:
     return not total_failure
 
 
+async def list_rag_files(ctx: RAGContext) -> None:
+    """List all indexed source files in the active RAG database."""
+    sources = await ctx.rag_manager.alist_sources()
+    if not sources:
+        ctx.console.print(f"[yellow]{_('No indexed files in active RAG database.')}[/yellow]")
+        return
+
+    table = Table(title=_("Indexed RAG Files"), show_header=True, header_style="bold magenta")
+    table.add_column(_("Source"), style="cyan")
+    table.add_column(_("Chunks"), style="green")
+
+    for entry in sources:
+        table.add_row(escape(entry["source"]), str(entry["chunks"]))
+
+    ctx.console.print(table)
+
+
+async def remove_rag_source(ctx: RAGContext, source_path: str) -> None:
+    """Remove an indexed source file from the active RAG database."""
+    deleted = await ctx.rag_manager.aremove_source(source_path)
+    msg = _("Removed from RAG: {source} ({chunks} chunks)", source=escape(source_path), chunks=deleted)
+    ctx.console.print(f"[green]✓ {msg}[/green]")
+
+
 def show_rag_status(ctx: RAGContext) -> None:
     """Show current RAG status."""
     current = ctx.rag_manager.current_database
     if current:
         ctx.console.print(f"[bold]{_('Active RAG database: {current}', current=current)}[/bold]")
+        if warning := ctx.rag_manager.model_mismatch_warning:
+            ctx.console.print(f"[yellow]⚠ {escape(warning)}[/yellow]")
     else:
         ctx.console.print(f"[yellow]{_('No RAG database is currently loaded.')}[/yellow]")
         ctx.console.print(f"[dim]{_('Use /rag list to see available databases')}[/dim]")

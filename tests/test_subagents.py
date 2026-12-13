@@ -11,7 +11,7 @@ from rich.console import Console
 
 from ollama_agent.agent.builtin_tools import BUILTIN_TOOLS, ask_user, rag_search, set_rag_manager
 from ollama_agent.agent.hitl import DEFAULT_ALLOWED_DECISIONS
-from ollama_agent.agent.middleware import stream_tool_events_mw
+from ollama_agent.agent.middleware import RAGMiddleware, stream_tool_events_mw
 from ollama_agent.agent.subagents import build_subagents
 from ollama_agent.core import ModelCapabilityError
 from ollama_agent.interfaces.commands.agents import list_subagents
@@ -444,15 +444,22 @@ class TestSubAgents(unittest.IsolatedAsyncioTestCase):
         assert "10000 (inherited)" in output
         assert "-" in output
 
-    async def test_build_subagents_with_mcp_includes_active_rag_tool(self) -> None:
+    async def test_build_subagents_use_rag_opt_in_controls_rag_tool_and_middleware(self) -> None:
         ms = ModelSettings(name="gemma4:26b")
         sa_list = [
             SubAgentSettings(
-                name="researcher",
-                description="Researcher",
+                name="default_worker",
+                description="Default subagent without RAG",
                 system_prompt="Prompt",
                 mcp_servers=[SubAgentMCPServer(name="srv", command="npx")],
-            )
+            ),
+            SubAgentSettings(
+                name="rag_researcher",
+                description="RAG-enabled researcher",
+                system_prompt="Prompt",
+                mcp_servers=[SubAgentMCPServer(name="srv", command="npx")],
+                use_rag=True,
+            ),
         ]
         mock_rag = MagicMock()
         mock_rag.current_database = "docs"
@@ -469,10 +476,28 @@ class TestSubAgents(unittest.IsolatedAsyncioTestCase):
                     AsyncMock(return_value=[mock_mcp_tool]),
                 ),
             ):
-                specs = await build_subagents(sa_list, model_settings=ms, should_interrupt_tool=lambda _: True)
-                assert len(specs) == 1
-                assert rag_search in specs[0]["tools"]
-                assert mock_mcp_tool in specs[0]["tools"]
+                specs = await build_subagents(
+                    sa_list,
+                    model_settings=ms,
+                    should_interrupt_tool=lambda _: True,
+                    rag_default_top_k=9,
+                )
+                assert len(specs) == 2
+
+                # Default use_rag=False omits rag_search and RAGMiddleware even when a RAG DB is active
+                default_spec = specs[0]
+                assert rag_search not in default_spec["tools"]
+                assert mock_mcp_tool in default_spec["tools"]
+                assert default_spec["middleware"] == [stream_tool_events_mw]
+
+                # Opt-in use_rag=True includes both rag_search and RAGMiddleware with configured top_k
+                rag_spec = specs[1]
+                assert rag_search in rag_spec["tools"]
+                assert mock_mcp_tool in rag_spec["tools"]
+                assert len(rag_spec["middleware"]) == 2
+                assert rag_spec["middleware"][0] is stream_tool_events_mw
+                assert isinstance(rag_spec["middleware"][1], RAGMiddleware)
+                assert rag_spec["middleware"][1].default_top_k == 9
         finally:
             set_rag_manager(None)
 

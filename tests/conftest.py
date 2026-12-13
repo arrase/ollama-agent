@@ -162,6 +162,7 @@ def make_mock_repl(**overrides: Any) -> MagicMock:
     repl.console = recording_console()
     repl._rag_ctx = None
     repl.active_rag_database = None
+    repl.active_rag_warning = None
     for name, value in overrides.items():
         setattr(repl, name, value)
     return repl

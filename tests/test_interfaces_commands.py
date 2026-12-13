@@ -43,7 +43,7 @@ from ollama_agent.interfaces.commands.registry import (
 )
 from ollama_agent.mcp import MCPConfigError
 from ollama_agent.rag import RAGError
-from ollama_agent.settings.config import Settings
+from ollama_agent.settings.config import Settings, SubAgentSettings
 from ollama_agent.skills import SkillError
 from ollama_agent.tasks.commands import TaskError
 
@@ -62,6 +62,23 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
             list_subagents_mod(console, Settings())
         out = console.export_text()
         assert "/opt/[proj]/settings.yaml" in out
+
+    def test_list_subagents_shows_rag_column(self) -> None:
+        console = recording_console()
+        settings = Settings(
+            subagents=[
+                SubAgentSettings(name="researcher", description="Searches KB", use_rag=True),
+                SubAgentSettings(name="coder", description="Writes code", use_rag=False),
+            ]
+        )
+        list_subagents_mod(console, settings)
+        out = console.export_text()
+        assert "RAG" in out
+        lines = out.splitlines()
+        researcher_line = next(line for line in lines if "researcher" in line)
+        coder_line = next(line for line in lines if "coder" in line)
+        assert "yes" in researcher_line
+        assert "yes" not in coder_line
 
     async def test_safe_call_sync_and_async_returns_value(self) -> None:
         console = recording_console()
@@ -629,9 +646,9 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
         handlers["/rag"](["BoGuS"])
         assert "'BoGuS'" in console.export_text()
 
-    async def test_repl_rag_basic_and_conditional_reload(self) -> None:
+    async def test_repl_rag_switching_does_not_reload_runtime(self) -> None:
         console = recording_console()
-        rag_mgr = MagicMock(current_database=None)
+        rag_mgr = MagicMock(current_database=None, model_mismatch_warning=None)
         rag_mgr.aload_database = AsyncMock(side_effect=lambda name: setattr(rag_mgr, "current_database", name))
         rag_mgr.aunload = AsyncMock(side_effect=lambda: setattr(rag_mgr, "current_database", None))
 
@@ -663,28 +680,23 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
         runtime.reload.assert_not_awaited()
         assert "No RAG database is currently loaded." in console.export_text()
 
-        # Load new DB reloads once and prints confirmation; loading already-active DB does not reload.
+        # Load DB prints confirmation (and any mismatch warning) WITHOUT reloading the runtime graph.
+        rag_mgr.model_mismatch_warning = "Mismatch warning"
         await safe_call(handlers["/rag"], ["load", "db_a"], console=console)
         rag_mgr.aload_database.assert_awaited_once_with("db_a")
-        runtime.reload.assert_awaited_once()
-        assert "Loaded RAG database: db_a" in console.export_text()
-
-        rag_mgr.aload_database.reset_mock()
-        runtime.reload.reset_mock()
-        await safe_call(handlers["/rag"], ["load", "db_a"], console=console)
-        rag_mgr.aload_database.assert_not_awaited()
         runtime.reload.assert_not_awaited()
-        assert "Loaded RAG database: db_a" in console.export_text()
+        load_out = console.export_text()
+        assert "Loaded RAG database: db_a" in load_out
+        assert "Mismatch warning" in load_out
 
-        # Unload active DB reloads and prints confirmation.
+        # Unload active DB prints confirmation WITHOUT reloading the runtime graph.
         await safe_call(handlers["/rag"], ["unload"], console=console)
         rag_mgr.aunload.assert_awaited_once()
-        runtime.reload.assert_awaited_once()
+        runtime.reload.assert_not_awaited()
         assert "Unloaded RAG database: db_a" in console.export_text()
 
-        # Delete inactive DB does not reload; delete active DB reloads.
+        # Delete inactive or active DB prints confirmation WITHOUT reloading the runtime graph.
         rag_mgr.current_database = "db_a"
-        runtime.reload.reset_mock()
         await safe_call(handlers["/rag"], ["delete", "other_db"], console=console)
         rag_mgr.adelete_database.assert_awaited_once_with("other_db")
         runtime.reload.assert_not_awaited()
@@ -693,65 +705,31 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
         rag_mgr.adelete_database.reset_mock()
         await safe_call(handlers["/rag"], ["delete", "db_a"], console=console)
         rag_mgr.adelete_database.assert_awaited_once_with("db_a")
-        runtime.reload.assert_awaited_once()
+        runtime.reload.assert_not_awaited()
         assert "Deleted RAG database: db_a" in console.export_text()
 
-    async def test_repl_rag_reload_failure_rolls_back_manager_state(self) -> None:
+    async def test_repl_rag_files_and_remove(self) -> None:
         console = recording_console()
-        rag_mgr = MagicMock(current_database=None)
-        rag_mgr.aload_database = AsyncMock(side_effect=lambda name: setattr(rag_mgr, "current_database", name))
-        rag_mgr.aunload = AsyncMock(side_effect=lambda: setattr(rag_mgr, "current_database", None))
-        rag_mgr.adelete_database = AsyncMock(side_effect=lambda _name: setattr(rag_mgr, "current_database", None))
-        rag_ctx = MagicMock(rag_manager=rag_mgr, console=console)
-        rag_ctx.aresolve_database = AsyncMock(side_effect=lambda name: name)
-        runtime = MagicMock(reload=AsyncMock(side_effect=RuntimeError("graph boom")))
-        handlers = _repl_handlers(runtime=runtime, get_rag_ctx=lambda: rag_ctx, console=console)
+        rag_ctx = MagicMock()
+        handlers = _repl_handlers(console=console, get_rag_ctx=lambda: rag_ctx)
 
-        # Load from None fails on reload -> rolls back via aunload() and does NOT print green confirmation.
-        await safe_call(handlers["/rag"], ["load", "db_a"], console=console)
-        rag_mgr.aunload.assert_awaited_once()
-        out_load = console.export_text()
-        assert "graph boom" in out_load
-        assert "Loaded RAG database" not in out_load
+        with patch("ollama_agent.interfaces.commands.dispatch.list_rag_files", AsyncMock()) as mock_files:
+            await safe_call(handlers["/rag"], ["files"], console=console)
+            mock_files.assert_awaited_once_with(rag_ctx)
 
-        # Load switching db_a -> db_b fails on reload -> restores db_a via aload_database.
-        rag_mgr.current_database = "db_a"
-        rag_mgr.aload_database.reset_mock()
-        await safe_call(handlers["/rag"], ["load", "db_b"], console=console)
-        assert [c.args for c in rag_mgr.aload_database.await_args_list] == [("db_b",), ("db_a",)]
-        out_switch = console.export_text()
-        assert "graph boom" in out_switch
-        assert "Loaded RAG database" not in out_switch
+        with patch("ollama_agent.interfaces.commands.dispatch.remove_rag_source", AsyncMock()) as mock_remove:
+            await safe_call(handlers["/rag"], ["remove"], console=console)
+            mock_remove.assert_not_awaited()
+            assert "Usage: /rag remove <path>" in console.export_text()
 
-        # Unload active DB fails on reload -> restores previous active DB and does NOT print green confirmation.
-        rag_mgr.current_database = "db_a"
-        rag_mgr.aload_database.reset_mock()
-        await safe_call(handlers["/rag"], ["unload"], console=console)
-        rag_mgr.aload_database.assert_awaited_once_with("db_a")
-        out_unload = console.export_text()
-        assert "graph boom" in out_unload
-        assert "Unloaded RAG database" not in out_unload
+            await safe_call(handlers["/rag"], ["remove", "docs/guide.md"], console=console)
+            mock_remove.assert_awaited_once_with(rag_ctx, "docs/guide.md")
 
-        # Rollback restore failure falls back to best-effort aunload() without masking original reload error.
-        rag_mgr.current_database = "db_a"
-        rag_mgr.aload_database = AsyncMock(side_effect=[None, RAGError("restore boom")])
-        rag_mgr.aunload.reset_mock()
-        await safe_call(handlers["/rag"], ["load", "db_b"], console=console)
-        rag_mgr.aunload.assert_awaited_once()
-        out_rollback_fail = console.export_text()
-        assert "graph boom" in out_rollback_fail
-        assert "restore boom" not in out_rollback_fail
+            mock_remove.reset_mock()
+            await safe_call(handlers["/rag"], ["remove", "my", "folder/guide.md"], console=console)
+            mock_remove.assert_awaited_once_with(rag_ctx, "my folder/guide.md")
 
-        # CancelledError during reload runs rollback and propagates without being swallowed.
-        rag_mgr.current_database = None
-        rag_mgr.aload_database = AsyncMock(side_effect=lambda name: setattr(rag_mgr, "current_database", name))
-        rag_mgr.aunload.reset_mock()
-        runtime.reload = AsyncMock(side_effect=asyncio.CancelledError())
-        with pytest.raises(asyncio.CancelledError):
-            await safe_call(handlers["/rag"], ["load", "db_a"], console=console)
-        rag_mgr.aunload.assert_awaited_once()
-
-    async def test_repl_rag_add_rejects_unknown_flags_and_accepts_dir_flag(self) -> None:
+    async def test_repl_rag_add_flags_dir_and_prune(self) -> None:
         console = recording_console()
         rag_ctx = MagicMock()
         handlers = _repl_handlers(console=console, get_rag_ctx=lambda: rag_ctx)
@@ -760,28 +738,37 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
             patch("ollama_agent.interfaces.commands.dispatch.add_rag_file", AsyncMock()) as mock_add_file,
             patch("ollama_agent.interfaces.commands.dispatch.add_rag_directory", AsyncMock()) as mock_add_dir,
         ):
-            # Unknown flags must be rejected instead of concatenated into target_path.
+            # Unknown flags and missing path must be rejected cleanly.
             for bad_args in (
                 ["add", "--recursive", "my_folder"],
                 ["add", "my_folder", "-d"],
                 ["add", "--dir"],
+                ["add", "--prune"],
             ):
                 with self.subTest(bad_args=bad_args):
                     await safe_call(handlers["/rag"], bad_args, console=console)
-                    assert "Usage: /rag add <path> [--dir]" in console.export_text()
+                    assert "Usage: /rag add <path> [--dir [--prune]]" in console.export_text()
+
+            # --prune without --dir must be rejected with clear usage error.
+            await safe_call(handlers["/rag"], ["add", "my_folder", "--prune"], console=console)
+            assert "Usage: /rag add <path> --dir --prune" in console.export_text()
             mock_add_file.assert_not_awaited()
             mock_add_dir.assert_not_awaited()
 
-            # Valid file and directory forms (leading or trailing --dir).
+            # Valid file and directory forms (leading, trailing, and mixed --dir/--prune).
             await safe_call(handlers["/rag"], ["add", "my_file.txt"], console=console)
             mock_add_file.assert_awaited_once_with(rag_ctx, "my_file.txt")
 
             await safe_call(handlers["/rag"], ["add", "my_folder", "--dir"], console=console)
-            mock_add_dir.assert_awaited_once_with(rag_ctx, "my_folder")
+            mock_add_dir.assert_awaited_once_with(rag_ctx, "my_folder", prune=False)
 
             mock_add_dir.reset_mock()
             await safe_call(handlers["/rag"], ["add", "--dir", "my", "folder"], console=console)
-            mock_add_dir.assert_awaited_once_with(rag_ctx, "my folder")
+            mock_add_dir.assert_awaited_once_with(rag_ctx, "my folder", prune=False)
+
+            mock_add_dir.reset_mock()
+            await safe_call(handlers["/rag"], ["add", "--prune", "my", "folder", "--dir"], console=console)
+            mock_add_dir.assert_awaited_once_with(rag_ctx, "my folder", prune=True)
 
     def test_ensure_model_configured_available_and_latest_isolation(self) -> None:
         settings = Settings()
@@ -1032,7 +1019,12 @@ class TestInterfacesCommands(unittest.IsolatedAsyncioTestCase):
             ("/rag", ["delete"], "Usage: /rag delete"),
             ("/rag", ["load"], "Usage: /rag load"),
             ("/rag", ["add"], "Usage: /rag add"),
-            ("/rag", ["unknown_sub"], "Unknown rag subcommand"),
+            ("/rag", ["remove"], "Usage: /rag remove <path>"),
+            (
+                "/rag",
+                ["unknown_sub"],
+                "Usage: /rag [status | list | create | delete | load | unload | add | files | remove]",
+            ),
         ]
         for cmd, args, expected in checks:
             with self.subTest(cmd=cmd, args=args):

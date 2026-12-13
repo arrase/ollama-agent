@@ -26,8 +26,11 @@ from ...rag import (
     create_rag_database,
     delete_rag_database,
     list_rag_databases,
+    list_rag_files,
     load_rag_database,
+    remove_rag_source,
     show_rag_status,
+    unload_rag_database,
 )
 from ...settings import Settings
 from ...skills import (
@@ -122,24 +125,6 @@ async def safe_call(
         return result
 
 
-async def _best_effort_unload(mgr: RAGManager) -> None:
-    try:
-        await mgr.aunload()
-    except Exception:  # noqa: BLE001
-        _log.exception("Failed to unload RAG manager during reload rollback")
-
-
-async def _rollback_rag_manager(mgr: RAGManager, prev_db: str | None, *, can_restore_prev: bool) -> None:
-    if can_restore_prev and prev_db is not None:
-        try:
-            await mgr.aload_database(prev_db)
-        except Exception:  # noqa: BLE001
-            _log.exception("Failed to restore RAG database %r during reload rollback", prev_db)
-            await _best_effort_unload(mgr)
-        return
-    await _best_effort_unload(mgr)
-
-
 async def _dispatch_task_cli(args: argparse.Namespace, console: Console, settings: Settings) -> None:
     task_ctx = TasksContext(console=console, settings=settings)
     sub = args.subcommand
@@ -184,10 +169,18 @@ async def _dispatch_rag_cli(args: argparse.Namespace, console: Console, settings
         elif sub == "delete":
             await delete_rag_database(rag_ctx, args.name)
         elif sub == "add":
+            if args.prune and not args.dir:
+                raise RAGError(_("--prune requires --dir."))
             await load_rag_database(rag_ctx, args.database)
             if args.dir:
-                return await add_rag_directory(rag_ctx, args.path)
+                return await add_rag_directory(rag_ctx, args.path, prune=args.prune)
             await add_rag_file(rag_ctx, args.path)
+        elif sub == "files":
+            await load_rag_database(rag_ctx, args.database)
+            await list_rag_files(rag_ctx)
+        elif sub == "remove":
+            await load_rag_database(rag_ctx, args.database)
+            await remove_rag_source(rag_ctx, args.path)
     finally:
         await rag_manager.aclose()
     return None
@@ -394,96 +387,64 @@ class REPLEnvironment:
         return None
 
     def _handle_rag_add(self, sub_args: list[str]) -> object:
-        # "--dir" is accepted in leading or trailing position (as documented by the
-        # usage string). Quote-stripping the joined path is deliberately avoided so a
-        # path containing quotes is passed through verbatim.
+        # Flags (--dir, --prune) are accepted in any position. Quote-stripping the
+        # joined path is deliberately avoided so paths containing quotes pass verbatim.
         is_dir = False
+        is_prune = False
         paths: list[str] = []
         for arg in sub_args:
             if arg == "--dir":
                 is_dir = True
+            elif arg == "--prune":
+                is_prune = True
             elif arg.startswith("-"):
-                self._error(_("Usage: /rag add <path> [--dir]"))
+                self._error(_("Usage: /rag add <path> [--dir [--prune]]"))
                 return None
             else:
                 paths.append(arg)
         if not paths:
-            self._error(_("Usage: /rag add <path> [--dir]"))
+            self._error(_("Usage: /rag add <path> [--dir [--prune]]"))
+            return None
+        if is_prune and not is_dir:
+            self._error(_("Usage: /rag add <path> --dir --prune"))
             return None
         target_path = " ".join(paths)
         if is_dir:
-            return add_rag_directory(self.get_rag_ctx(), target_path)
+            return add_rag_directory(self.get_rag_ctx(), target_path, prune=is_prune)
         return add_rag_file(self.get_rag_ctx(), target_path)
-
-    async def _reload_rag_runtime(
-        self,
-        mgr: RAGManager,
-        prev_db: str | None,
-        *,
-        can_restore_prev: bool,
-    ) -> None:
-        try:
-            await self.runtime.reload()
-        except BaseException:
-            await _rollback_rag_manager(mgr, prev_db, can_restore_prev=can_restore_prev)
-            raise
-
-    async def _handle_rag_unload(self) -> None:
-        ctx = self.get_rag_ctx()
-        prev_db = ctx.rag_manager.current_database
-        if prev_db is None:
-            ctx.console.print(f"[yellow]{_('No RAG database is currently loaded.')}[/yellow]")
-            return
-        await ctx.rag_manager.aunload()
-        await self._reload_rag_runtime(ctx.rag_manager, prev_db, can_restore_prev=True)
-        ctx.console.print(f"[green]✓ {escape(_('Unloaded RAG database: {name}', name=prev_db))}[/green]")
-
-    async def _handle_rag_load(self, name: str) -> None:
-        ctx = self.get_rag_ctx()
-        prev_db = ctx.rag_manager.current_database
-        full_name = await ctx.aresolve_database(name)
-        if full_name != prev_db:
-            await ctx.rag_manager.aload_database(full_name)
-            await self._reload_rag_runtime(ctx.rag_manager, prev_db, can_restore_prev=True)
-        ctx.console.print(f"[green]✓ {escape(_('Loaded RAG database: {full_name}', full_name=full_name))}[/green]")
-
-    async def _handle_rag_delete(self, name: str) -> None:
-        ctx = self.get_rag_ctx()
-        prev_db = ctx.rag_manager.current_database
-        full_name = await ctx.aresolve_database(name)
-        await ctx.rag_manager.adelete_database(full_name)
-        ctx.console.print(f"[green]✓ {escape(_('Deleted RAG database: {full_name}', full_name=full_name))}[/green]")
-        if full_name == prev_db:
-            await self._reload_rag_runtime(ctx.rag_manager, prev_db, can_restore_prev=False)
-
-    def _handle_rag_reload_sub(self, sub: str, args: list[str]) -> object:
-        if sub == "unload":
-            return self._handle_rag_unload()
-        usage = _("Usage: /rag delete <name>") if sub == "delete" else _("Usage: /rag load <name>")
-        name = self._require_arg(args, 1, usage)
-        if name is None:
-            return None
-        if sub == "delete":
-            return self._handle_rag_delete(name)
-        return self._handle_rag_load(name)
 
     def handle_rag(self, args: list[str]) -> object:
         sub = args[0].lower() if args else "status"
-        if sub == "status":
-            show_rag_status(self.get_rag_ctx())
-            return None
-        if sub == "list":
-            return list_rag_databases(self.get_rag_ctx())
-        if sub == "create":
-            name = self._require_arg(args, 1, _("Usage: /rag create <name>"))
-            return create_rag_database(self.get_rag_ctx(), name) if name is not None else None
-        if sub in ("delete", "load", "unload"):
-            return self._handle_rag_reload_sub(sub, args)
+        no_arg_handlers: dict[str, Callable[[RAGContext], object]] = {
+            "status": show_rag_status,
+            "list": list_rag_databases,
+            "unload": unload_rag_database,
+            "files": list_rag_files,
+        }
+        if (no_arg_fn := no_arg_handlers.get(sub)) is not None:
+            return no_arg_fn(self.get_rag_ctx())
+
+        named_handlers: dict[str, tuple[Callable[[RAGContext, str], object], str]] = {
+            "create": (create_rag_database, _("Usage: /rag create <name>")),
+            "delete": (delete_rag_database, _("Usage: /rag delete <name>")),
+            "load": (load_rag_database, _("Usage: /rag load <name>")),
+        }
+        if (named := named_handlers.get(sub)) is not None:
+            name = self._require_arg(args, 1, named[1])
+            return named[0](self.get_rag_ctx(), name) if name is not None else None
+
         if sub == "add":
             return self._handle_rag_add(args[1:])
+        if sub == "remove":
+            if len(args) < _MIN_SUBCMD_VALUE_ARGS:
+                self._error(_("Usage: /rag remove <path>"))
+                return None
+            return remove_rag_source(self.get_rag_ctx(), " ".join(args[1:]))
+
         self._error(
             _(
-                "Unknown rag subcommand '{sub}'. Usage: /rag [status | list | create | delete | load | unload | add]",
+                "Unknown rag subcommand '{sub}'. "
+                "Usage: /rag [status | list | create | delete | load | unload | add | files | remove]",
                 sub=args[0],
             )
         )

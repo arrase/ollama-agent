@@ -33,6 +33,7 @@ def list_subagents(
     table.add_column(_("Description"), style="white")
     table.add_column(_("Model"), style="green", no_wrap=True)
     table.add_column(_("Context"), style="yellow", no_wrap=True)
+    table.add_column(_("RAG"), style="magenta", no_wrap=True)
     table.add_column(_("MCP Servers"), style="blue")
 
     for sa in settings.subagents:
@@ -42,6 +43,7 @@ def list_subagents(
             if sa.context_window
             else f"[dim]{escape(str(settings.model.context_window))} ({_('inherited')})[/dim]"
         )
+        rag_str = f"[green]{escape(_('yes'))}[/green]" if sa.use_rag else "[dim]-[/dim]"
         mcp_str = ", ".join(escape(srv.name) for srv in sa.mcp_servers) if sa.mcp_servers else "[dim]-[/dim]"
 
         table.add_row(
@@ -49,6 +51,7 @@ def list_subagents(
             escape(sa.description),
             model_str,
             ctx_str,
+            rag_str,
             mcp_str,
         )
 

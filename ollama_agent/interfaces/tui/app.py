@@ -238,6 +238,8 @@ class OllamaAgentApp(App[None]):
         self.query_one(ReplInput).focus()
         self.sync_welcome(show=True)
         self.update_mode_ui()
+        if warning := self.repl.active_rag_warning:
+            self.show_system_notice(Content.styled(f"⚠ {warning}", f"bold {ACCENT_AMBER}"))
         # exit_on_error=False: a startup failure must be reported in the UI, not crash the app.
         self.run_worker(self._warmup_agent(), group="warmup", exit_on_error=False)
 

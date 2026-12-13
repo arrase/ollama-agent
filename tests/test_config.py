@@ -57,8 +57,17 @@ class TestConfigManagement(unittest.TestCase):
         assert s.mentions.max_files == 100
         assert s.rag.default_top_k == 5
         assert s.rag.embedder_model == "embeddinggemma-2:740m"
-        assert s.rag.embedding_dims == 768
+        assert s.rag.embedding_dims == "auto"
+        assert s.rag.chunk_size == 1000
+        assert s.rag.chunk_overlap == 200
         assert s.rag.score_threshold is None
+        assert s.rag.retrieval_mode == "hybrid"
+        assert s.rag.max_chunks_per_source == 3
+        assert s.rag.mmr_diversity is None
+        assert s.rag.neighbor_window == 0
+        assert s.rag.query_prefix == ""
+        assert s.rag.document_prefix == ""
+        assert SubAgentSettings().use_rag is False
         assert s.hitl == HITLSettings()
         assert s.hitl.tools == {}
         assert s.hitl.safe_commands == []
@@ -78,11 +87,23 @@ class TestConfigManagement(unittest.TestCase):
                 repeat_penalty=1.2,
             ),
             runtime=RuntimeSettings(allow_traversal=True, builtin_tool_timeout=60),
+            rag=RAGSettings(
+                embedding_dims=1024,
+                chunk_size=1200,
+                chunk_overlap=150,
+                retrieval_mode="dense",
+                max_chunks_per_source=5,
+                mmr_diversity=0.4,
+                neighbor_window=2,
+                query_prefix="search_query: ",
+                document_prefix="search_document: ",
+            ),
             subagents=[
                 SubAgentSettings(
                     name="coder",
                     description="Expert coder",
                     mcp_servers=[SubAgentMCPServer(name="git", command="npx", args=["-y", "mcp-server-git"])],
+                    use_rag=True,
                 )
             ],
         )
@@ -101,10 +122,28 @@ class TestConfigManagement(unittest.TestCase):
         assert loaded.model.repeat_penalty == 1.2
         assert loaded.runtime.allow_traversal
         assert loaded.runtime.builtin_tool_timeout == 60
+        assert loaded.rag.embedding_dims == 1024
+        assert loaded.rag.chunk_size == 1200
+        assert loaded.rag.chunk_overlap == 150
+        assert loaded.rag.retrieval_mode == "dense"
+        assert loaded.rag.max_chunks_per_source == 5
+        assert loaded.rag.mmr_diversity == 0.4
+        assert loaded.rag.neighbor_window == 2
+        assert loaded.rag.query_prefix == "search_query: "
+        assert loaded.rag.document_prefix == "search_document: "
         assert len(loaded.subagents) == 1
         assert loaded.subagents[0].name == "coder"
+        assert loaded.subagents[0].use_rag is True
         assert len(loaded.subagents[0].mcp_servers) == 1
         assert loaded.subagents[0].mcp_servers[0].name == "git"
+
+        # Default RAGSettings (including embedding_dims="auto") also round-trips cleanly
+        save_settings(Settings(), self.settings_file)
+        loaded_default = load_settings(self.settings_file)
+        assert loaded_default.rag.embedding_dims == "auto"
+        assert loaded_default.rag.retrieval_mode == "hybrid"
+        assert loaded_default.rag.mmr_diversity is None
+        assert loaded_default.rag.neighbor_window == 0
 
     def test_unknown_setting_keys_raise_value_error(self) -> None:
         raw = {
@@ -184,7 +223,7 @@ class TestConfigManagement(unittest.TestCase):
         assert "CORE OBJECTIVE" in content
         assert "MEMORY GUIDELINES" in content
         assert "runtime.allow_traversal" in content
-        assert "RAG POLICY" in content
+        assert "# RAG POLICY" not in content
 
     def test_load_settings_does_not_overwrite_existing_file(self) -> None:
         custom_yaml = "model:\n  name: my-custom-model:latest\n  temperature: 0.8\n"
@@ -257,9 +296,7 @@ class TestConfigManagement(unittest.TestCase):
         assert "/project/AGENTS.md" in rendered_full_sandboxed
         assert "You have full access to the host filesystem" not in rendered_full_sandboxed
         assert "# CLARIFYING QUESTIONS" not in rendered_full_sandboxed
-        assert "# RAG POLICY" in rendered_full_sandboxed
-        assert "('test_kb')" in rendered_full_sandboxed
-        assert "(7)" in rendered_full_sandboxed
+        assert "# RAG POLICY" not in rendered_full_sandboxed
 
     def test_reset_config_options(self) -> None:
         with pytest.raises(ValueError):
@@ -467,9 +504,35 @@ class TestConfigManagement(unittest.TestCase):
             with self.subTest(timeout=bad_timeout), pytest.raises(ValueError):
                 RuntimeSettings(builtin_tool_timeout=bad_timeout)
 
-        # RAGSettings limits and score_threshold
+        # MentionSettings positive limits
+        for field_name in ("max_file_size", "max_files", "max_total_size", "max_completions"):
+            with self.subTest(mentions=field_name), pytest.raises(ValueError):
+                MentionSettings(**{field_name: 0})
+
+        # SubAgentSettings context_window, use_rag, and Settings subagent name checks
+        assert SubAgentSettings(name="w", context_window=0).context_window == 0
+        assert SubAgentSettings(name="w", context_window="MAX").context_window == "max"
+        assert SubAgentSettings(name="w", use_rag=True).use_rag is True
+        with pytest.raises(ValueError):
+            SubAgentSettings(name="w", context_window=-1)
+        for bad_use_rag in ("true", 1, None):
+            with self.subTest(use_rag=bad_use_rag), pytest.raises(ValueError):
+                Settings.from_dict({"subagents": [{"name": "coder", "use_rag": bad_use_rag}]})
+        with pytest.raises(ValueError, match="name cannot be empty"):
+            Settings.from_dict({"subagents": [{"name": "   "}]})
+        with pytest.raises(ValueError, match="Duplicate subagent name"):
+            Settings.from_dict({"subagents": [{"name": "coder"}, {"name": "coder"}]})
+
+    def test_rag_settings_validation(self) -> None:
         for bad_rag in (
             {"embedding_dims": 0},
+            {"embedding_dims": -8},
+            {"embedding_dims": True},
+            {"embedding_dims": False},
+            {"embedding_dims": "768"},
+            {"embedding_dims": "AUTO"},
+            {"embedding_dims": "invalid"},
+            {"embedding_dims": 3.5},
             {"default_top_k": 0},
             {"chunk_size": 0},
             {"chunk_overlap": -1},
@@ -480,32 +543,74 @@ class TestConfigManagement(unittest.TestCase):
             {"score_threshold": float("nan")},
             {"score_threshold": "0.5"},
             {"score_threshold": True},
+            {"retrieval_mode": "semantic"},
+            {"retrieval_mode": "HYBRID"},
+            {"retrieval_mode": ""},
+            {"retrieval_mode": 123},
+            {"max_chunks_per_source": 0},
+            {"max_chunks_per_source": -1},
+            {"max_chunks_per_source": True},
+            {"max_chunks_per_source": "3"},
+            {"mmr_diversity": -0.1},
+            {"mmr_diversity": 1.1},
+            {"mmr_diversity": float("nan")},
+            {"mmr_diversity": float("inf")},
+            {"mmr_diversity": "0.5"},
+            {"mmr_diversity": True},
+            {"neighbor_window": -1},
+            {"neighbor_window": True},
+            {"neighbor_window": "0"},
+            {"query_prefix": 123},
+            {"query_prefix": None},
+            {"document_prefix": True},
         ):
             with self.subTest(rag=bad_rag), pytest.raises(ValueError):
                 Settings.from_dict({"rag": bad_rag})
 
-        rag_valid = Settings.from_dict({"rag": {"score_threshold": 0.65}})
+        # Direct Python instantiation validation for embedding_dims, retrieval_mode, and bounds
+        for bad_dims in (0, -4, True, False, "AUTO", "invalid"):
+            with self.subTest(direct_embedding_dims=bad_dims), pytest.raises(ValueError):
+                RAGSettings(embedding_dims=bad_dims)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            RAGSettings(retrieval_mode="semantic")  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            RAGSettings(max_chunks_per_source=0)
+        with pytest.raises(ValueError):
+            RAGSettings(mmr_diversity=1.5)
+        with pytest.raises(ValueError, match="greater than or equal to 0"):
+            RAGSettings(neighbor_window=-1)
+
+        rag_valid = Settings.from_dict(
+            {
+                "rag": {
+                    "embedding_dims": "auto",
+                    "score_threshold": 0.65,
+                    "retrieval_mode": "lexical",
+                    "max_chunks_per_source": 2,
+                    "mmr_diversity": 0.5,
+                    "neighbor_window": 1,
+                    "query_prefix": "q: ",
+                    "document_prefix": "d: ",
+                }
+            }
+        )
+        assert rag_valid.rag.embedding_dims == "auto"
         assert rag_valid.rag.score_threshold == 0.65
+        assert rag_valid.rag.retrieval_mode == "lexical"
+        assert rag_valid.rag.max_chunks_per_source == 2
+        assert rag_valid.rag.mmr_diversity == 0.5
+        assert rag_valid.rag.neighbor_window == 1
+        assert rag_valid.rag.query_prefix == "q: "
+        assert rag_valid.rag.document_prefix == "d: "
         save_settings(rag_valid, self.settings_file)
         loaded_rag = load_settings(self.settings_file)
-        assert loaded_rag.rag.score_threshold == 0.65
+        assert loaded_rag.rag == rag_valid.rag
+        assert RAGSettings(embedding_dims=768).embedding_dims == 768
         assert RAGSettings(score_threshold=0).score_threshold == 0
         assert RAGSettings(score_threshold=1.0).score_threshold == 1.0
-
-        # MentionSettings positive limits
-        for field_name in ("max_file_size", "max_files", "max_total_size", "max_completions"):
-            with self.subTest(mentions=field_name), pytest.raises(ValueError):
-                MentionSettings(**{field_name: 0})
-
-        # SubAgentSettings context_window and Settings subagent name checks
-        assert SubAgentSettings(name="w", context_window=0).context_window == 0
-        assert SubAgentSettings(name="w", context_window="MAX").context_window == "max"
-        with pytest.raises(ValueError):
-            SubAgentSettings(name="w", context_window=-1)
-        with pytest.raises(ValueError, match="name cannot be empty"):
-            Settings.from_dict({"subagents": [{"name": "   "}]})
-        with pytest.raises(ValueError, match="Duplicate subagent name"):
-            Settings.from_dict({"subagents": [{"name": "coder"}, {"name": "coder"}]})
+        assert RAGSettings(mmr_diversity=0).mmr_diversity == 0
+        assert RAGSettings(mmr_diversity=1.0).mmr_diversity == 1.0
+        assert RAGSettings(neighbor_window=0).neighbor_window == 0
 
     def test_load_instructions_and_ensure_memory_write_atomically(self) -> None:
         inst_file = Path(self.temp_dir.name) / "atomic_inst.md"
@@ -545,7 +650,8 @@ class TestConfigManagement(unittest.TestCase):
         reset_config("system-prompt", settings_path=self.settings_file, instructions_path=inst_file)
         restored = inst_file.read_text(encoding="utf-8")
         assert "`context` field" not in restored
-        assert "retrieved passages" in restored
+        assert "# RAG POLICY" not in restored
+        assert "MEMORY GUIDELINES" in restored
 
     def test_validate_sampling_param(self) -> None:
         assert validate_sampling_param("temperature", 0.7) == ("temperature", 0.7)

@@ -55,9 +55,10 @@ from .backends import (
 from .builtin_tools import (
     BUILTIN_TOOLS,
     ask_user,
-    get_rag_manager,
     rag_search,
     set_active_thread_id,
+    set_effective_context_window,
+    set_stealth_mode,
 )
 from .environment import SKILL_ROOTS, environment_block
 from .hitl import (
@@ -66,23 +67,25 @@ from .hitl import (
     is_denied_write_call,
     is_safe_command,
 )
-from .middleware import LiveMemoryMiddleware, stream_tool_events_mw
+from .middleware import LiveMemoryMiddleware, RAGMiddleware, stream_tool_events_mw
 from .subagents import build_subagents
 
 _log = logging.getLogger(__name__)
 
 
-def _prepare_instructions(settings: Settings, *, interactive: bool = True) -> str:
+def _prepare_instructions(
+    settings: Settings,
+    *,
+    interactive: bool = True,
+) -> str:
     base_instructions = load_instructions()
-    rag_mgr = get_rag_manager()
-    rag_db_name = rag_mgr.current_database if rag_mgr is not None else None
     context = {
         "settings": settings,
         "runtime": settings.runtime,
         "rag": settings.rag,
         "model": settings.model,
-        "rag_active": rag_db_name is not None,
-        "rag_database": rag_db_name or "",
+        "rag_active": False,
+        "rag_database": "",
         "interactive": interactive,
     }
     instructions = render_prompt_template(base_instructions, context)
@@ -90,14 +93,18 @@ def _prepare_instructions(settings: Settings, *, interactive: bool = True) -> st
     return instructions + os_info
 
 
-def _assemble_subagents(subagents: list[dict[str, Any]], memory_mw: LiveMemoryMiddleware) -> list[dict[str, Any]]:
+def _assemble_subagents(
+    subagents: list[dict[str, Any]],
+    memory_mw: LiveMemoryMiddleware,
+    rag_mw: RAGMiddleware,
+) -> list[dict[str, Any]]:
     for sa_spec in subagents:
         sa_spec["middleware"].append(memory_mw)
     if not any(sa_spec["name"] == "general-purpose" for sa_spec in subagents):
         subagents.append(
             {
                 **GENERAL_PURPOSE_SUBAGENT,
-                "middleware": [stream_tool_events_mw, memory_mw],
+                "middleware": [stream_tool_events_mw, rag_mw, memory_mw],
                 "skills": SKILL_ROOTS,
             }
         )
@@ -219,7 +226,7 @@ class AgentRuntime:
         """Tear down existing resources and rebuild the agent graph.
 
         Serialised on ``_init_lock`` because ``/model``, ``/effort``, ``/context``,
-        ``/stealth`` and ``/rag`` all rebuild concurrently with lazy initialisation.
+        and ``/stealth`` all rebuild concurrently with lazy initialisation.
         """
         async with self._init_lock:
             if not refresh_subagents:
@@ -244,7 +251,11 @@ class AgentRuntime:
     async def _build_graph(self) -> Any:  # noqa: ANN401
         ms = self.settings.model
         ask_enabled = is_ask_user_enabled(self.interactive, self.settings.hitl.tools)
-        instructions = await asyncio.to_thread(_prepare_instructions, self.settings, interactive=ask_enabled)
+        instructions = await asyncio.to_thread(
+            _prepare_instructions,
+            self.settings,
+            interactive=ask_enabled,
+        )
 
         # Filesystem probes run off the event loop so reloads never stall the UI.
         has_global_agents, project_agents = await asyncio.to_thread(locate_agents_files)
@@ -271,6 +282,7 @@ class AgentRuntime:
                 fs_interrupt_configs=bundle.fs_interrupt_configs,
                 paused_tool_call_ids=self._paused_tool_call_ids,
                 show_info=resolved_model.show_info,
+                rag_default_top_k=self.settings.rag.default_top_k,
             )
 
         # TaskGroup cancels siblings when one fails: a bad main model or subagent
@@ -304,10 +316,9 @@ class AgentRuntime:
                 paused_tool_call_ids=self._paused_tool_call_ids,
             )
 
-            rag_mgr = get_rag_manager()
-            rag_tools = [rag_search] if rag_mgr and rag_mgr.current_database else []
             interactive_tools = [ask_user] if ask_enabled else []
-            tools: list[Any] = [*BUILTIN_TOOLS, *interactive_tools, *rag_tools, *mcp_tools]
+            tools: list[Any] = [*BUILTIN_TOOLS, *interactive_tools, rag_search, *mcp_tools]
+            rag_mw = RAGMiddleware(default_top_k=self.settings.rag.default_top_k)
             graph = create_deep_agent(
                 model=model,
                 tools=tools,
@@ -321,10 +332,11 @@ class AgentRuntime:
                     create_summarization_tool_middleware(model, bundle.backend),
                     stream_tool_events_mw,
                     bundle.memory_mw,
+                    rag_mw,
                 ],
                 name="ollama-agent",
                 interrupt_on=interrupt_on,
-                subagents=cast(Any, _assemble_subagents(subagents, bundle.memory_mw)),
+                subagents=cast(Any, _assemble_subagents(subagents, bundle.memory_mw, rag_mw)),
             )
         except BaseException:
             await self._close_models(new_models)
@@ -438,6 +450,9 @@ class AgentRuntime:
         target_thread = self.thread_id
         config: dict[str, Any] = {"configurable": {"thread_id": target_thread}}
         set_active_thread_id(target_thread)
+        set_stealth_mode(self.stealth_mode)
+        if self.effective_context_window > 0:
+            set_effective_context_window(self.effective_context_window)
         hide_reasoning = self.settings.model.reasoning_effort.lower() in REASONING_HIDE_VALUES
 
         if not isinstance(prompt, Command):

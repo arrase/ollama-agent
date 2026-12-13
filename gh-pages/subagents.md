@@ -9,7 +9,7 @@ flowchart TD
     subgraph SubagentGraph ["Subagent Sandbox (Context Isolated)"]
         SubModel["Specialized Model\n(e.g., qwen2.5-coder:32b)"]
         SubPrompt["Role-Specific System Instructions"]
-        SubTools["Dedicated MCP Servers & Built-in File Tools"]
+        SubTools["Dedicated MCP Servers, Built-in Tools\n& Opt-In RAG (use_rag: true)"]
         SubSkills["Inherited Skills (/system_skills/ & /skills/)"]
         SubMemory["Inherited Memory & Guidelines (LiveMemoryMiddleware)"]
     end
@@ -53,7 +53,7 @@ Check that your subagent is registered and ready:
     ollama-agent agents list
     ```
 
-You will see a formatted table showing the agent name, description, assigned model, context window limit, and active MCP servers.
+You will see a formatted table showing the agent name, description, assigned model, context window limit, **RAG** opt-in status (`yes` when `use_rag: true`, `-` otherwise), and active MCP servers.
 
 ### 3. Put Your Subagent to Work
 
@@ -117,8 +117,11 @@ All subagents—both the built-in `general-purpose` subagent and custom subagent
 * **Conversation History Search (`search_past_conversations`)**: Subagents have built-in access to `search_past_conversations` to search past conversations by keyword or inspect full session transcripts via `session_id`.
 * **Filesystem & Terminal Tools (`FilesystemPermission`)**: Read files, write files, apply targeted diff edits, delete files (`delete`), list directory trees, search via grep/glob, and run bash commands, governed by the same `FilesystemPermission` rules as the parent agent (enforcing read-only protection on `/system_skills/**`, `/agent/AGENTS.md`, and `/project/**`, read-write access on `/skills/**`, `/tasks/**`, and `/agent/MEMORY.md`, plus any configured `hitl.interrupt_read_paths` / `hitl.interrupt_write_paths`).
 * **Interactive Clarifying Questions (`ask_user`)**: In interactive sessions, subagents inherit `ask_user` (`respond` decision) to ask clarifying questions when blocked (falling back autonomously in YOLO mode and omitted in non-TTY runs).
+* **Dynamic RAG Access (`general-purpose` vs. Custom `use_rag: true`)**:
+    * The built-in **`general-purpose`** subagent automatically receives `RAGMiddleware` and inherits `rag_search` dynamically whenever a RAG knowledge base is loaded—enabling zero-config context quarantine for multi-document searches (as used by the built-in `rag-research` [skill](skills.md#system-skills-vs-user-skills)).
+    * Custom subagents declared in `settings.yaml` default to **`use_rag: false`** to keep their tool schemas minimal. Add `use_rag: true` on any custom subagent to attach `rag_search` and `RAGMiddleware`, giving it live access to `# ACTIVE RAG KNOWLEDGE BASE`, `# RAG POLICY`, and instant `/rag load`/`unload`/`delete` switching with zero reload.
 * **Dedicated vs. Inherited MCP Tools**:
-    * Custom subagents declared in `settings.yaml` receive the built-in tools, the active RAG search tool (when a database is loaded), `ask_user` (in interactive sessions), and any dedicated servers listed in their own `mcp_servers` block—they do **not** inherit the primary agent's global MCP servers from [mcp.json](mcp.md).
+    * Custom subagents declared in `settings.yaml` receive the built-in tools, `ask_user` (in interactive sessions), `rag_search` (only when `use_rag: true` and a database is active), and any dedicated servers listed in their own `mcp_servers` block—they do **not** inherit the primary agent's global MCP servers from [mcp.json](mcp.md).
     * Only the built-in `general-purpose` subagent inherits the primary agent's global MCP tools configured in [mcp.json](mcp.md).
 * **Inherited HITL Guardrails**: Subagents automatically require approval for sensitive built-in tools (`execute`, `write_file`, `edit_file`, `delete`) and their attached MCP tools, inheriting `hitl.tools` and `hitl.safe_commands` from `settings.yaml` unless overridden via `interrupt_on`.
 
@@ -170,6 +173,7 @@ Subagents are defined as a list under the `subagents:` block in `~/.ollama-agent
 | `context_window` | `integer` \| `string` | No | Token limit for this subagent's context window (e.g., `32768` or `"max"`). Inherits main settings if omitted or set to `0`. |
 | `mcp_servers` | `list` | No | List of dedicated MCP server definitions attached exclusively to this subagent. |
 | `interrupt_on` | `map[string, bool \| list[string]]` | No | Per-subagent HITL approval overrides merged on top of global `hitl.tools`. Set a tool to `false` to skip approval, `true` for default decisions (`approve`, `edit`, `reject`), or a non-empty list of allowed decisions (`approve`, `edit`, `reject`, `respond`). |
+| `use_rag` | `boolean` | No | Opt-in flag (default `false`). When `true`, attaches `rag_search` and `RAGMiddleware` so this subagent dynamically inherits the active RAG database, corpus manifest, and policy whenever a database is loaded (displayed in the `RAG` column of `/agents list`). |
 
 ### Jinja2 Prompt Templating
 
@@ -177,7 +181,7 @@ Your `system_prompt` can use Jinja2 variables to adapt dynamically to your curre
 
 | Variable | Available Properties | Description |
 | :--- | :--- | :--- |
-| `{{ subagent }}` | `name`, `description`, `model`, `context_window` | The configuration properties of the current subagent. |
+| `{{ subagent }}` | `name`, `description`, `model`, `context_window`, `use_rag` | The configuration properties of the current subagent. |
 | `{{ model_settings }}` | `name`, `base_url`, `context_window`, `reasoning_effort`, `temperature` | The primary agent's global model settings. |
 
 #### Example: Adapting Prompt Depth to Reasoning Effort
@@ -307,6 +311,39 @@ subagents:
 
 ---
 
+### Recipe 3: RAG Documentation Specialist (`use_rag: true`)
+
+A dedicated corpus researcher that opts into the active RAG knowledge base via `use_rag: true`, keeping large multi-document search results quarantined out of your primary conversation:
+
+```yaml
+subagents:
+  - name: "docs-researcher"
+    description: "Research specialist for cross-document synthesis over the active RAG knowledge base (specs, PDFs, RFCs, and indexed codebases). Invoke when deep citation-backed research across indexed documents is needed."
+    context_window: 32768
+    use_rag: true
+    system_prompt: |
+      You are a Technical Documentation Researcher.
+      Use rag_search with targeted filters (filename, extensions, path_prefix) and expand_neighbors=True when context is cut off.
+      Inspect offloaded files under /agent/artifacts/rag/ selectively with grep or read_file.
+      Return a concise, evidence-backed summary with exact source paths and line or page citations.
+```
+
+Verify that RAG opt-in is enabled with `/agents list` (or `ollama-agent agents list`):
+
+```text
+╭─────────────────┬──────────────────────────────────────┬──────────────────────┬────────────────────┬─────┬─────────────╮
+│ Name            │ Description                          │ Model                │ Context            │ RAG │ MCP Servers │
+├─────────────────┼──────────────────────────────────────┼──────────────────────┼────────────────────┼─────┼─────────────┤
+│ code-reviewer   │ Specialist in analyzing code...      │ qwen2.5-coder:32b    │ 32768              │ -   │ git         │
+│ docs-researcher │ Research specialist for cross-doc... │ gemma4:26b (inher... │ 32768              │ yes │ -           │
+╰─────────────────┴──────────────────────────────────────┴──────────────────────┴────────────────────┴─────┴─────────────╯
+```
+
+!!! tip "Zero-Config Alternative"
+    If you do not define a custom RAG subagent, the built-in `general-purpose` subagent automatically inherits active RAG access via `RAGMiddleware` and pairs with the built-in `rag-research` skill to quarantine broad corpus exploration automatically.
+
+---
+
 ## Pro Tips & Best Practices
 
 ### 1. Write Trigger-Rich Descriptions for Auto-Delegation
@@ -352,6 +389,7 @@ If you attach every MCP server globally in `mcp.json`, the model has to browse d
 
 ## Next Steps
 
+* Index and query local docs, PDFs, and codebases with the [Local RAG Engine](rag.md).
 * Connect external developer tools using [Model Context Protocol (MCP)](mcp.md).
 * Teach your subagents domain procedures with [Agent Skills](skills.md).
 * Explore interactive shortcuts and slash commands in the [CLI & REPL Interface Guide](cli_repl.md).

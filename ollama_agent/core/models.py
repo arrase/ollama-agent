@@ -140,15 +140,13 @@ def _parse_num_ctx(text: str, *, require_prefix: bool = False) -> int | None:
 
 
 def _model_context_length(model_info: dict[str, Any]) -> int | None:
-    values = [
-        int(s)
-        for k, v in model_info.items()
-        if str(k).endswith("context_length")
-        and not isinstance(v, bool)
-        and (s := str(v)).isascii()
-        and s.isdigit()
-        and int(s) > 0
-    ]
+    values: list[int] = []
+    for k, v in model_info.items():
+        if not str(k).endswith("context_length") or isinstance(v, bool):
+            continue
+        s = str(v)
+        if s.isascii() and s.isdigit() and int(s) > 0:
+            values.append(int(s))
     return max(values, default=None)
 
 

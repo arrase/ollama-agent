@@ -281,6 +281,7 @@ class TestSkillsManager(unittest.TestCase):
         assert (BUILTIN_SKILLS_DIR / "task-creator" / "SKILL.md").is_file()
         assert (BUILTIN_SKILLS_DIR / "mcp-configurator" / "SKILL.md").is_file()
         assert (BUILTIN_SKILLS_DIR / "memory-consolidator" / "SKILL.md").is_file()
+        assert (BUILTIN_SKILLS_DIR / "rag-research" / "SKILL.md").is_file()
 
         sc = _read_skill(BUILTIN_SKILLS_DIR / "skill-creator")
         assert sc.name == "skill-creator"
@@ -302,6 +303,15 @@ class TestSkillsManager(unittest.TestCase):
         assert len(memc.description) > 0
         assert "MEMORY.md" in memc.content
 
+        ragr = _read_skill(BUILTIN_SKILLS_DIR / "rag-research")
+        assert ragr.name == "rag-research"
+        assert len(ragr.description) > 0
+        assert "# ACTIVE RAG KNOWLEDGE BASE" in ragr.description
+        assert "rag_search" in ragr.description
+        assert "# ACTIVE RAG KNOWLEDGE BASE" in ragr.content
+        assert "rag_search" in ragr.content
+        assert "/agent/artifacts/rag/" in ragr.content
+
     def test_broken_skill_does_not_break_listing(self) -> None:
         (self.skills_dir / "broken").mkdir(parents=True)
         (self.skills_dir / "broken" / "SKILL.md").write_text("no frontmatter here", encoding="utf-8")
@@ -316,7 +326,8 @@ class TestSkillsManager(unittest.TestCase):
     def test_builtin_skills_loading_and_override(self) -> None:
         mgr_with_builtin = SkillManager(self.skills_dir, builtin_skills_dir=BUILTIN_SKILLS_DIR)
         all_skills = dict(mgr_with_builtin.list_all())
-        assert len(all_skills) == 4
+        assert len(all_skills) == 5
+        assert "rag-research" in all_skills
         builtin_skill = all_skills["skill-creator"]
         assert builtin_skill.name == "skill-creator"
         builtin_description = builtin_skill.description
@@ -333,7 +344,7 @@ class TestSkillsManager(unittest.TestCase):
         assert "Custom instructions" in overridden.content
 
         listed = mgr_with_builtin.list_all()
-        assert len(listed) == 4
+        assert len(listed) == 5
         assert [sid for sid, _ in listed].count("skill-creator") == 1
         assert dict(listed)["skill-creator"].description == "Custom user skill creator"
 
@@ -349,7 +360,7 @@ class TestSkillsManager(unittest.TestCase):
         for source_path in ("/system_skills/", "/skills/"):
             for skill_meta in _list_skills(backend, source_path):
                 merged[skill_meta["name"]] = skill_meta
-        assert len(merged) == 4
+        assert len(merged) == 5
         assert merged["skill-creator"]["description"] == "Custom user skill creator"
         assert merged["skill-creator"]["path"] == "/skills/skill-creator/SKILL.md"
 
