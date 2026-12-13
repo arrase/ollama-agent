@@ -17,10 +17,10 @@ from ..settings import (
     SubAgentSettings,
     build_model_from_settings,
 )
-from .builtin_tools import BUILTIN_TOOLS, ask_user, get_rag_manager, rag_search
+from .builtin_tools import BUILTIN_TOOLS, ask_user, rag_search
 from .environment import SKILL_ROOTS, environment_block
 from .hitl import build_interrupt_config, is_ask_user_enabled
-from .middleware import stream_tool_events_mw
+from .middleware import RAGMiddleware, stream_tool_events_mw
 
 if TYPE_CHECKING:
     from ..core.models import ExtendedShowResponse
@@ -65,6 +65,7 @@ async def build_subagents(
     fs_interrupt_configs: Mapping[str, Any] | None = None,
     paused_tool_call_ids: set[str] | None = None,
     show_info: ExtendedShowResponse | None = None,
+    rag_default_top_k: int = 5,
 ) -> list[dict[str, Any]]:
     """Convert ``SubAgentSettings`` into dicts for ``create_deep_agent(subagents=...)``."""
     if not subagent_settings:
@@ -84,6 +85,7 @@ async def build_subagents(
                         fs_interrupt_configs=fs_interrupt_configs,
                         paused_tool_call_ids=paused_tool_call_ids,
                         show_info=show_info,
+                        rag_default_top_k=rag_default_top_k,
                     )
                 )
                 tasks.append(task)
@@ -106,6 +108,7 @@ async def _build_spec(
     fs_interrupt_configs: Mapping[str, Any] | None,
     paused_tool_call_ids: set[str] | None,
     show_info: ExtendedShowResponse | None,
+    rag_default_top_k: int,
 ) -> dict[str, Any]:
     """Build a single subagent spec dict."""
     _validate_subagent(sa)
@@ -126,8 +129,10 @@ async def _build_spec(
             await ensure_model_supports_tools(sa.model, model_settings.base_url, show_info=sub_model.show_info)
 
         tools = await load_subagent_mcp_tools(sa.name, sa.mcp_servers) if sa.mcp_servers else []
-        rag_mgr = get_rag_manager()
-        rag_tools = [rag_search] if rag_mgr and rag_mgr.current_database else []
+        rag_tools = [rag_search] if sa.use_rag else []
+        middleware: list[Any] = [stream_tool_events_mw]
+        if sa.use_rag:
+            middleware.append(RAGMiddleware(default_top_k=rag_default_top_k))
         merged_overrides: dict[str, bool | Sequence[str]] = {**hitl_tools, **sa.interrupt_on}
         ask_enabled = is_ask_user_enabled(interactive, merged_overrides)
         interactive_tools = [ask_user] if ask_enabled else []
@@ -136,7 +141,7 @@ async def _build_spec(
             "name": sa.name,
             "description": sa.description,
             "system_prompt": rendered_prompt + environment_block(include_cwd=False),
-            "middleware": [stream_tool_events_mw],
+            "middleware": middleware,
             "model": sub_model,
             "skills": SKILL_ROOTS,
             "tools": [*BUILTIN_TOOLS, *interactive_tools, *rag_tools, *tools],

@@ -3,26 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
-import os
 import shutil
 import threading
-import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, ParamSpec, TypeVar
+from typing import Any, Literal
 
+import httpx
 import ollama
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
     Distance,
-    FieldCondition,
     Filter,
-    HasIdCondition,
-    MatchValue,
+    NearestQuery,
     PointStruct,
+    Prefetch,
+    Record,
+    Rrf,
+    RrfQuery,
     ScoredPoint,
+    TextQuery,
     VectorParams,
 )
 
@@ -30,10 +32,61 @@ from ..core.common import validate_identifier
 from ..core.models import create_ollama_async_client
 from ..i18n import _
 from ..settings import RAGSettings
+from .documents import (
+    MAX_INDEXED_FILES,
+    MAX_RAG_FILE_SIZE,
+    SUPPORTED_RAG_EXTENSIONS,
+    SUPPORTED_RAG_FILENAMES,
+    DocumentChunk,
+    LoadedDocument,
+    is_supported_rag_file,
+    load_document,
+    walk_files,
+)
+from .embeddings import (
+    EmbeddingPrefixes,
+    ResolvedEmbeddingSpec,
+    format_document_text,
+    format_query_text,
+    resolve_embedding_prefixes,
+    resolve_embedding_spec,
+)
+from .errors import RAGError
+from .retrieval import (
+    TEXT_INDEX_SCHEMA,
+    aggregate_indexed_hashes,
+    aggregate_sources,
+    build_dense_query,
+    build_file_points,
+    build_search_filter,
+    build_source_filter,
+    collect_neighbor_ids,
+    format_corpus_manifest,
+    format_hit,
+    generate_point_id,
+    is_int,
+    merge_neighbors,
+    neighbor_span,
+    normalize_path_prefix,
+    resolve_clean_source_hash,
+    select_hits,
+    validate_embeddings_batch,
+)
+from .splitter import split_document
 
 logger = logging.getLogger(__name__)
-_P = ParamSpec("_P")
-_T = TypeVar("_T")
+
+_EMBEDDING_BATCH_SIZE = 100
+_SCROLL_BATCH_SIZE = 256
+_SCHEMA_VERSION = 2
+_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
+    httpx.ConnectError,
+    httpx.TimeoutException,
+    ConnectionError,
+    TimeoutError,
+)
+
+_generate_point_id = generate_point_id
 
 
 def _validate_name(name: str) -> str:
@@ -44,121 +97,41 @@ def _validate_name(name: str) -> str:
         raise RAGError(str(e)) from e
 
 
-def _generate_point_id(source: str, chunk_index: int) -> str:
-    """Generate a unique point ID as a UUID string from source and chunk index."""
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{source}:{chunk_index}"))
+def _resolve_user_path(raw: str) -> Path:
+    """Expand and resolve a user-supplied filesystem path, translating path errors to RAGError."""
+    try:
+        return Path(raw).expanduser().resolve()
+    except (RuntimeError, OSError, ValueError) as e:
+        raise RAGError(_("Invalid path '{path}': {e}", path=raw, e=e)) from e
 
 
-SUPPORTED_RAG_EXTENSIONS: frozenset[str] = frozenset(
-    {
-        ".py",
-        ".js",
-        ".ts",
-        ".tsx",
-        ".jsx",
-        ".sh",
-        ".yaml",
-        ".yml",
-        ".json",
-        ".xml",
-        ".md",
-        ".txt",
-        ".toml",
-        ".c",
-        ".cpp",
-        ".h",
-        ".hpp",
-        ".go",
-        ".rs",
-        ".css",
-        ".html",
-        ".sql",
-        ".ini",
-        ".cfg",
-        ".properties",
-        ".java",
-        ".kt",
-        ".gradle",
-        ".bat",
-        ".ps1",
-        ".csv",
-        ".rst",
-    }
-)
-
-SUPPORTED_RAG_FILENAMES: frozenset[str] = frozenset(
-    {
-        "dockerfile",
-        "makefile",
-        "readme",
-        "license",
-        "licence",
-        "changelog",
-        "procfile",
-        "justfile",
-        "gemfile",
-        "rakefile",
-        "vagrantfile",
-        "containerfile",
-        "cmakelists.txt",
-        ".env.example",
-        ".gitignore",
-        ".dockerignore",
-        ".editorconfig",
-    }
-)
-
-_EXCLUDED_RAG_DIRS: frozenset[str] = frozenset(
-    {
-        ".git",
-        ".venv",
-        "venv",
-        "node_modules",
-        "__pycache__",
-        ".mypy_cache",
-        ".pytest_cache",
-        ".ruff_cache",
-        "build",
-        "dist",
-        "site",
-    }
-)
-
-# Bounds a single `add_directory` batch so pointing it at a virtualenv or a data dump
-# cannot embed an unbounded tree.
-MAX_INDEXED_FILES = 2000
-MAX_RAG_FILE_SIZE = 10 * 1024 * 1024
-_EMBEDDING_BATCH_SIZE = 100
-
-_REQUIRED_PAYLOAD_KEYS: frozenset[str] = frozenset({"content", "filename", "source"})
-
-
-def _is_supported_rag_file(path: Path) -> bool:
-    """Return whether *path* is an indexable text file by extension or filename."""
-    return path.suffix.lower() in SUPPORTED_RAG_EXTENSIONS or path.name.lower() in SUPPORTED_RAG_FILENAMES
-
-
-def _walk_files(root: Path) -> list[Path]:
-    """Walk *root* deterministically while pruning build/VCS/virtualenv directories."""
-    collected: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in _EXCLUDED_RAG_DIRS)
-        base = Path(dirpath)
-        for filename in sorted(filenames):
-            file_path = base / filename
-            if not file_path.is_symlink() and file_path.is_file():
-                collected.append(file_path)
-    return collected
-
-
-class RAGError(RuntimeError):
-    """Base exception for RAG operations."""
+def _is_transport_error(exc: BaseException) -> bool:
+    """Return whether *exc* was caused by an underlying network or timeout failure."""
+    cause = exc.__cause__
+    while cause is not None:
+        if isinstance(cause, _TRANSPORT_ERRORS):
+            return True
+        cause = cause.__cause__
+    return False
 
 
 class RAGManager:
     """Manages RAG databases with Qdrant vector storage."""
 
-    __slots__ = ("_client", "_client_lock", "_current_db", "_ollama_client", "_rag_dir", "settings")
+    __slots__ = (
+        "_client",
+        "_client_lock",
+        "_collection_metadata",
+        "_collection_vector_size",
+        "_current_db",
+        "_embedding_spec",
+        "_manifest_cache",
+        "_model_mismatch_warning",
+        "_ollama_client",
+        "_prefixes",
+        "_rag_dir",
+        "settings",
+    )
 
     COLLECTION_NAME = "documents"
 
@@ -172,20 +145,55 @@ class RAGManager:
         # Created on first use: a manager that only lists or deletes databases must not
         # hold an httpx connection pool open.
         self._ollama_client: ollama.AsyncClient | None = None
+        self._prefixes: EmbeddingPrefixes = resolve_embedding_prefixes(
+            settings.embedder_model,
+            query_prefix=settings.query_prefix,
+            document_prefix=settings.document_prefix,
+        )
+        self._embedding_spec: ResolvedEmbeddingSpec | None = None
+        self._collection_metadata: dict[str, Any] = {}
+        self._collection_vector_size: int | None = None
+        self._model_mismatch_warning: str | None = None
+        self._manifest_cache: list[dict[str, Any]] | None = None
 
-    def _run_locked(self, fn: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs) -> _T:
-        with self._client_lock:
-            return fn(*args, **kwargs)
+    @property
+    def _index_signature(self) -> str:
+        """Fingerprint the active embedding model, document prefix, and chunking settings."""
+        raw = (
+            f"{self.settings.embedder_model}|{self._prefixes.document_template}|"
+            f"{self.settings.chunk_size}|{self.settings.chunk_overlap}"
+        )
+        return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
     def _embedder(self) -> ollama.AsyncClient:
         if self._ollama_client is None:
             self._ollama_client = create_ollama_async_client(self.settings.embedder_base_url)
         return self._ollama_client
 
+    async def _get_embedding_spec(self) -> ResolvedEmbeddingSpec:
+        """Resolve and cache effective embedding dimensions and optional Matryoshka truncation."""
+        if self._embedding_spec is None:
+            self._embedding_spec = await resolve_embedding_spec(
+                self.settings.embedder_model,
+                self.settings.embedder_base_url,
+                self.settings.embedding_dims,
+            )
+        return self._embedding_spec
+
     @property
     def current_database(self) -> str | None:
         """Return the name of the currently loaded database."""
         return self._current_db
+
+    @property
+    def model_mismatch_warning(self) -> str | None:
+        """Return any embedder model mismatch warning for the loaded database."""
+        return self._model_mismatch_warning
+
+    @property
+    def collection_metadata(self) -> dict[str, Any]:
+        """Return a copy of the loaded database's persisted collection metadata."""
+        return dict(self._collection_metadata)
 
     def _db_path(self, name: str) -> Path:
         """Get the path for a database directory."""
@@ -196,6 +204,61 @@ class RAGManager:
         if self._client is None:
             raise RAGError(_("No RAG database loaded. Use /rag load <name> first."))
         return self._client
+
+    def _ensure_active_client(self, client: QdrantClient) -> None:
+        """Ensure *client* is still the active Qdrant client (must be called under ``_client_lock``)."""
+        if self._client is not client:
+            raise RAGError(_("Active RAG database changed during operation."))
+
+    def _supports_prefix_pushdown(self) -> bool:
+        """Return whether the loaded collection stores ``source_prefixes`` for Qdrant filter pushdown."""
+        schema_version = self._collection_metadata.get("schema_version", 1)
+        return is_int(schema_version) and schema_version >= _SCHEMA_VERSION
+
+    def _build_collection_metadata(self, dims: int) -> dict[str, Any]:
+        """Build persisted collection metadata for a newly created database."""
+        return {
+            "schema_version": _SCHEMA_VERSION,
+            "embedder_model": self.settings.embedder_model,
+            "embedding_dims": dims,
+            "chunk_size": self.settings.chunk_size,
+            "chunk_overlap": self.settings.chunk_overlap,
+            "query_prefix": self._prefixes.query_template,
+            "document_prefix": self._prefixes.document_template,
+        }
+
+    def _metadata_needs_refresh(self) -> bool:
+        """Return whether persisted collection metadata diverges from current indexing settings."""
+        meta = self._collection_metadata
+        if not meta or self._collection_vector_size is None:
+            return False
+        return (
+            meta.get("embedder_model") != self.settings.embedder_model
+            or meta.get("chunk_size") != self.settings.chunk_size
+            or meta.get("chunk_overlap") != self.settings.chunk_overlap
+            or meta.get("query_prefix") != self._prefixes.query_template
+            or meta.get("document_prefix") != self._prefixes.document_template
+        )
+
+    def _maybe_refresh_collection_metadata(self, client: QdrantClient) -> None:
+        """Refresh collection metadata only when every remaining point matches the active index signature."""
+        with self._client_lock:
+            self._ensure_active_client(client)
+            if not self._metadata_needs_refresh() or self._collection_vector_size is None:
+                return
+            records = self._scroll_points(client, with_payload=["index_sig"])
+            expected_sig = self._index_signature
+            if not records or not all(
+                isinstance(rec.payload, dict) and rec.payload.get("index_sig") == expected_sig for rec in records
+            ):
+                return
+            updated = self._build_collection_metadata(self._collection_vector_size)
+            try:
+                client.update_collection(self.COLLECTION_NAME, metadata=updated)
+            except Exception as e:
+                raise RAGError(_("Failed to update collection metadata: {e}", e=e)) from e
+            self._collection_metadata = updated
+            self._model_mismatch_warning = None
 
     def list_database_names(self) -> list[str]:
         """List the names of all available RAG database directories."""
@@ -230,9 +293,15 @@ class RAGManager:
         """List all available RAG databases without blocking the event loop."""
         return await asyncio.to_thread(self.list_databases)
 
-    def create_database(self, name: str) -> str:
+    def create_database(self, name: str, *, embedding_dims: int | None = None) -> str:
         """Create a new RAG database."""
         name = _validate_name(name)
+        if embedding_dims is not None:
+            dims = embedding_dims
+        elif isinstance(self.settings.embedding_dims, int):
+            dims = self.settings.embedding_dims
+        else:
+            raise RAGError(_("Cannot create database synchronously with embedding_dims='auto'; use acreate_database."))
         db_path = self._db_path(name)
 
         with self._client_lock:
@@ -246,10 +315,16 @@ class RAGManager:
                 client = QdrantClient(path=str(db_path), force_disable_check_same_thread=True)
                 client.create_collection(
                     collection_name=self.COLLECTION_NAME,
-                    vectors_config=VectorParams(
-                        size=self.settings.embedding_dims,
-                        distance=Distance.COSINE,
-                    ),
+                    vectors_config=VectorParams(size=dims, distance=Distance.COSINE),
+                )
+                client.create_payload_index(
+                    collection_name=self.COLLECTION_NAME,
+                    field_name="content",
+                    field_schema=TEXT_INDEX_SCHEMA,
+                )
+                client.update_collection(
+                    self.COLLECTION_NAME,
+                    metadata=self._build_collection_metadata(dims),
                 )
             except BaseException as e:
                 # The client must be closed before the storage directory is removed: Qdrant
@@ -268,7 +343,14 @@ class RAGManager:
 
     async def acreate_database(self, name: str) -> str:
         """Create a new RAG database without blocking the event loop."""
-        return await asyncio.to_thread(self.create_database, name)
+        name = _validate_name(name)
+        if self._db_path(name).exists():
+            raise RAGError(_("Database '{name}' already exists", name=name))
+        if self.settings.embedding_dims == "auto":
+            dims = (await self._get_embedding_spec()).effective_dims
+        else:
+            dims = self.settings.embedding_dims
+        return await asyncio.to_thread(self.create_database, name, embedding_dims=dims)
 
     def delete_database(self, name: str) -> None:
         """Delete a RAG database."""
@@ -279,11 +361,9 @@ class RAGManager:
             if not db_path.exists():
                 raise RAGError(_("Database '{name}' not found", name=name))
 
-            # Unload if currently active
             if self._current_db == name:
                 self.unload()
 
-            # Remove directory
             shutil.rmtree(db_path)
 
         logger.info("Deleted RAG database: %s", name)
@@ -291,6 +371,54 @@ class RAGManager:
     async def adelete_database(self, name: str) -> None:
         """Delete a RAG database without blocking the event loop."""
         await asyncio.to_thread(self.delete_database, name)
+
+    def _prepare_loaded_client(self, client: QdrantClient, name: str) -> tuple[dict[str, Any], str | None, int | None]:
+        """Ensure BM25 text index exists and validate collection dimensions and metadata."""
+        try:
+            client.create_payload_index(
+                collection_name=self.COLLECTION_NAME,
+                field_name="content",
+                field_schema=TEXT_INDEX_SCHEMA,
+            )
+            info = client.get_collection(self.COLLECTION_NAME)
+        except Exception as e:
+            raise RAGError(_("Failed to load database '{name}': {e}", name=name, e=e)) from e
+
+        vectors = info.config.params.vectors
+        vector_size: int | None = vectors.size if isinstance(vectors, VectorParams) else None
+        if (
+            vector_size is not None
+            and isinstance(self.settings.embedding_dims, int)
+            and vector_size != self.settings.embedding_dims
+        ):
+            raise RAGError(
+                _(
+                    "Database '{name}' expects {stored}-dimensional vectors, but rag.embedding_dims is {configured}.",
+                    name=name,
+                    stored=vector_size,
+                    configured=self.settings.embedding_dims,
+                )
+            )
+
+        raw_meta = info.config.metadata
+        metadata: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+        warning: str | None = None
+        stored_model = metadata.get("embedder_model")
+        if isinstance(stored_model, str) and stored_model and stored_model != self.settings.embedder_model:
+            warning = _(
+                "Database '{name}' was created with '{stored}', but current embedder_model is '{configured}'. "
+                "Search quality may degrade; consider re-indexing.",
+                name=name,
+                stored=stored_model,
+                configured=self.settings.embedder_model,
+            )
+            logger.warning(
+                "RAG database '%s' model mismatch: stored=%s configured=%s",
+                name,
+                stored_model,
+                self.settings.embedder_model,
+            )
+        return metadata, warning, vector_size
 
     def load_database(self, name: str) -> None:
         """Load a RAG database for use."""
@@ -309,9 +437,19 @@ class RAGManager:
             except Exception as e:
                 raise RAGError(_("Failed to load database '{name}': {e}", name=name, e=e)) from e
 
+            try:
+                metadata, warning, vector_size = self._prepare_loaded_client(new_client, name)
+            except BaseException:
+                new_client.close()
+                raise
+
             previous_client = self._client
             self._client = new_client
             self._current_db = name
+            self._collection_metadata = metadata
+            self._collection_vector_size = vector_size
+            self._model_mismatch_warning = warning
+            self._manifest_cache = None
             if previous_client is not None:
                 previous_client.close()
 
@@ -324,7 +462,13 @@ class RAGManager:
     def unload(self) -> None:
         """Unload the current database."""
         with self._client_lock:
-            client, self._client, self._current_db = self._client, None, None
+            client = self._client
+            self._client = None
+            self._current_db = None
+            self._collection_metadata = {}
+            self._collection_vector_size = None
+            self._model_mismatch_warning = None
+            self._manifest_cache = None
             if client is not None:
                 client.close()
 
@@ -341,80 +485,298 @@ class RAGManager:
             if ollama_client is not None:
                 await ollama_client.close()  # type: ignore[no-untyped-call]
 
-    async def _index_chunks(self, client: QdrantClient, path: Path, chunks: list[str]) -> None:
-        """Generate embeddings and upsert points for chunks of a file."""
-        embeddings = await self._get_embeddings(chunks)
-        source = str(path)
-        point_ids = [_generate_point_id(source, i) for i in range(len(chunks))]
-        points = [
-            PointStruct(
-                id=point_id,
-                vector=embedding,
-                payload={
-                    "content": chunk,
-                    "source": source,
-                    "filename": path.name,
-                },
-            )
-            for point_id, chunk, embedding in zip(point_ids, chunks, embeddings, strict=True)
-        ]
-        try:
-            await asyncio.to_thread(
-                self._run_locked,
-                client.upsert,
-                collection_name=self.COLLECTION_NAME,
-                points=points,
-            )
-        except Exception as e:
-            raise RAGError(_("Failed to upsert points into vector database: {e}", e=e)) from e
-        await self._delete_source_points(client, source, exclude_ids=point_ids)
+    def _scroll_points(
+        self,
+        client: QdrantClient,
+        *,
+        with_payload: list[str],
+        scroll_filter: Filter | None = None,
+    ) -> list[Record]:
+        """Scroll through all matching points in the active collection."""
+        records: list[Record] = []
+        offset: Any = None
+        with self._client_lock:
+            self._ensure_active_client(client)
+            while True:
+                try:
+                    batch, offset = client.scroll(
+                        collection_name=self.COLLECTION_NAME,
+                        scroll_filter=scroll_filter,
+                        limit=_SCROLL_BATCH_SIZE,
+                        offset=offset,
+                        with_payload=with_payload,
+                        with_vectors=False,
+                    )
+                except Exception as e:
+                    raise RAGError(_("Failed to read points from vector database: {e}", e=e)) from e
+                records.extend(batch)
+                if offset is None:
+                    break
+        return records
 
-    async def add_file(self, file_path: str) -> dict[str, Any]:
-        """Add a file to the current RAG database."""
-        client = self._ensure_loaded()
-        path = Path(file_path).expanduser().resolve()
+    def _get_source_state(self, client: QdrantClient, source: str) -> tuple[str | None, int]:
+        """Return ``(clean_file_hash, chunk_count)`` for an indexed source, or ``(None, 0)``."""
+        records = self._scroll_points(
+            client,
+            with_payload=["file_hash", "index_sig", "total_chunks"],
+            scroll_filter=build_source_filter(source),
+        )
+        if not records:
+            return None, 0
+        payloads = [rec.payload for rec in records if isinstance(rec.payload, dict)]
+        if len(payloads) != len(records):
+            return None, len(records)
+        return resolve_clean_source_hash(payloads, self._index_signature), len(records)
+
+    def _scan_indexed_hashes(self, client: QdrantClient) -> dict[str, str | None]:
+        """Return a mapping of indexed source paths to their clean file hashes (or None if stale)."""
+        records = self._scroll_points(client, with_payload=["source", "file_hash", "index_sig", "total_chunks"])
+        return aggregate_indexed_hashes(records, self._index_signature)
+
+    def _collect_sources(self, client: QdrantClient) -> list[dict[str, Any]]:
+        """Aggregate sorted source file summaries with chunk counts."""
+        records = self._scroll_points(client, with_payload=["source", "filename"])
+        return aggregate_sources(records)
+
+    def list_sources(self) -> list[dict[str, Any]]:
+        """List all indexed source files in the active RAG database with chunk counts."""
+        with self._client_lock:
+            client = self._ensure_loaded()
+            return self._collect_sources(client)
+
+    async def alist_sources(self) -> list[dict[str, Any]]:
+        """List all indexed source files without blocking the event loop."""
+        return await asyncio.to_thread(self.list_sources)
+
+    def remove_source(self, source_path: str) -> int:
+        """Remove all indexed chunks for *source_path* from the active RAG database."""
+        with self._client_lock:
+            client = self._ensure_loaded()
+            candidates = [source_path]
+            resolved = str(_resolve_user_path(source_path))
+            if resolved != source_path:
+                candidates.append(resolved)
+
+            matched_source: str | None = None
+            chunk_count = 0
+            for candidate in candidates:
+                _existing_hash, count = self._get_source_state(client, candidate)
+                if count > 0:
+                    matched_source = candidate
+                    chunk_count = count
+                    break
+
+            if matched_source is None:
+                raise RAGError(_("Source not found in active RAG database: {source}", source=source_path))
+
+            self._delete_source_points_sync(client, matched_source)
+            self._maybe_refresh_collection_metadata(client)
+
+        logger.info("Removed source from RAG: %s (%d chunks)", matched_source, chunk_count)
+        return chunk_count
+
+    async def aremove_source(self, source_path: str) -> int:
+        """Remove all indexed chunks for *source_path* without blocking the event loop."""
+        return await asyncio.to_thread(self.remove_source, source_path)
+
+    def get_active_corpus_manifest(self, max_entries: int = 20) -> dict[str, Any] | None:
+        """Return a cached summary of the active RAG database, or ``None`` if no database is loaded."""
+        with self._client_lock:
+            if self._client is None or self._current_db is None:
+                return None
+            if self._manifest_cache is None:
+                self._manifest_cache = self._collect_sources(self._client)
+            return format_corpus_manifest(self._current_db, self._manifest_cache, max_entries)
+
+    async def aget_active_corpus_manifest(self, max_entries: int = 20) -> dict[str, Any] | None:
+        """Return a cached active corpus summary without blocking the event loop."""
+        return await asyncio.to_thread(self.get_active_corpus_manifest, max_entries)
+
+    def get_corpus_manifest(self, max_entries: int = 20) -> dict[str, Any]:
+        """Return a cached summary of the loaded RAG database's indexed sources."""
+        manifest = self.get_active_corpus_manifest(max_entries)
+        if manifest is None:
+            raise RAGError(_("No RAG database loaded. Use /rag load <name> first."))
+        return manifest
+
+    async def aget_corpus_manifest(self, max_entries: int = 20) -> dict[str, Any]:
+        """Return a cached corpus summary without blocking the event loop."""
+        return await asyncio.to_thread(self.get_corpus_manifest, max_entries)
+
+    def _upsert_points_sync(self, client: QdrantClient, points: list[PointStruct]) -> None:
+        """Synchronously upsert *points* under the client lock and invalidate the manifest cache."""
+        with self._client_lock:
+            self._ensure_active_client(client)
+            try:
+                client.upsert(collection_name=self.COLLECTION_NAME, points=points)
+            except Exception as e:
+                raise RAGError(_("Failed to upsert points into vector database: {e}", e=e)) from e
+            self._manifest_cache = None
+
+    async def _upsert_file_points(
+        self,
+        client: QdrantClient,
+        doc: LoadedDocument,
+        chunks: list[DocumentChunk],
+        embeddings: list[list[float]],
+    ) -> None:
+        """Upsert points for *doc* and delete stale trailing chunks."""
+        point_ids, points = build_file_points(doc, chunks, embeddings, self._index_signature)
+        await asyncio.to_thread(self._upsert_points_sync, client, points)
+        await self._delete_source_points(client, str(doc.path), exclude_ids=point_ids)
+
+    async def add_file(self, file_path: str, *, force: bool = False) -> dict[str, Any]:
+        """Add or incrementally update a single file in the active RAG database."""
+        with self._client_lock:
+            client = self._ensure_loaded()
+        path = _resolve_user_path(file_path)
 
         if not path.exists():
             raise RAGError(_("File not found: {file_path}", file_path=file_path))
-
         if not path.is_file():
             raise RAGError(_("Not a file: {file_path}", file_path=file_path))
 
-        # Read file content and chunk off the event loop
-        content = await asyncio.to_thread(self._read_file, path)
-        if not content.strip():
+        doc = await asyncio.to_thread(load_document, path)
+        source = str(path)
+
+        if not force:
+            existing_hash, existing_count = await asyncio.to_thread(self._get_source_state, client, source)
+            if existing_hash == doc.file_hash:
+                logger.debug("Skipped unchanged RAG file: %s (%d chunks)", path.name, existing_count)
+                return {"file": source, "chunks": existing_count, "unchanged": True}
+
+        chunks = await asyncio.to_thread(
+            split_document,
+            doc,
+            chunk_size=self.settings.chunk_size,
+            chunk_overlap=self.settings.chunk_overlap,
+        )
+        if not chunks:
             raise RAGError(_("File is empty: {file_path}", file_path=file_path))
 
-        chunks = await asyncio.to_thread(self._chunk_text, content)
-
-        await self._index_chunks(client, path, chunks)
+        embeddings = await self._embed_documents([(chunk, doc.path.name) for chunk in chunks])
+        await self._upsert_file_points(client, doc, chunks, embeddings)
+        await asyncio.to_thread(self._maybe_refresh_collection_metadata, client)
 
         logger.info("Added file to RAG: %s (%d chunks)", path.name, len(chunks))
-        return {
-            "file": str(path),
-            "chunks": len(chunks),
-        }
+        return {"file": source, "chunks": len(chunks), "unchanged": False}
 
-    async def add_directory(self, dir_path: str) -> dict[str, Any]:
-        """Add all files from a directory to the current RAG database."""
-        client = self._ensure_loaded()
-        path = Path(dir_path).expanduser().resolve()
+    async def _flush_single_file(
+        self,
+        client: QdrantClient,
+        doc: LoadedDocument,
+        chunks: list[DocumentChunk],
+        results: dict[str, Any],
+    ) -> None:
+        """Embed and upsert one file, isolating per-file failures."""
+        try:
+            embeddings = await self._embed_documents([(chunk, doc.path.name) for chunk in chunks])
+            await self._upsert_file_points(client, doc, chunks, embeddings)
+        except RAGError as e:
+            if self._client is not client:
+                raise
+            logger.warning("Failed to index %s: %s", doc.path, e)
+            results["failed"] += 1
+            return
+        results["added"] += 1
+        logger.info("Added file to RAG: %s (%d chunks)", doc.path.name, len(chunks))
 
-        if not path.exists():
-            raise RAGError(_("Directory not found: {dir_path}", dir_path=dir_path))
+    async def _flush_pending_files(
+        self,
+        client: QdrantClient,
+        pending_files: list[tuple[LoadedDocument, list[DocumentChunk]]],
+        results: dict[str, Any],
+    ) -> None:
+        """Embed and upsert a batch of prepared files with per-file error isolation."""
+        embed_items = [(chunk, doc.path.name) for doc, chunks in pending_files for chunk in chunks]
+        try:
+            embeddings = await self._embed_documents(embed_items)
+        except RAGError as e:
+            if len(pending_files) > 1 and not _is_transport_error(e):
+                logger.warning(
+                    "Batch embedding of %d files failed (%s); retrying each file individually",
+                    len(pending_files),
+                    e,
+                )
+                for doc, chunks in pending_files:
+                    await self._flush_single_file(client, doc, chunks, results)
+                return
+            logger.warning("Failed to embed batch of %d files: %s", len(pending_files), e)
+            results["failed"] += len(pending_files)
+            return
 
-        if not path.is_dir():
-            raise RAGError(_("Not a directory: {dir_path}", dir_path=dir_path))
+        offset = 0
+        for doc, chunks in pending_files:
+            file_embeddings = embeddings[offset : offset + len(chunks)]
+            offset += len(chunks)
+            try:
+                await self._upsert_file_points(client, doc, chunks, file_embeddings)
+            except RAGError as e:
+                if self._client is not client:
+                    raise
+                logger.warning("Failed to index %s: %s", doc.path, e)
+                results["failed"] += 1
+                continue
+            results["added"] += 1
+            logger.info("Added file to RAG from batch: %s (%d chunks)", doc.path.name, len(chunks))
 
-        results: dict[str, Any] = {"added": 0, "failed": 0, "skipped": 0, "truncated": False}
-        files = await asyncio.to_thread(_walk_files, path)
+    async def _prepare_directory_file(
+        self,
+        file_path: Path,
+        existing_hashes: dict[str, str | None],
+        *,
+        force: bool,
+        seen_sources: set[str],
+        results: dict[str, Any],
+    ) -> tuple[LoadedDocument, list[DocumentChunk]] | None:
+        """Load, hash-check, and split one directory file, or return None if unchanged/skipped/failed."""
+        source = str(file_path)
+        try:
+            doc = await asyncio.to_thread(load_document, file_path)
+            if not force and existing_hashes.get(source) == doc.file_hash:
+                results["unchanged"] += 1
+                seen_sources.add(source)
+                return None
+            chunks = await asyncio.to_thread(
+                split_document,
+                doc,
+                chunk_size=self.settings.chunk_size,
+                chunk_overlap=self.settings.chunk_overlap,
+            )
+        except RAGError as e:
+            logger.warning("Failed to index %s: %s", file_path, e)
+            results["failed"] += 1
+            seen_sources.add(source)
+            return None
+
+        if not chunks:
+            results["skipped"] += 1
+            return None
+
+        seen_sources.add(source)
+        return (doc, chunks)
+
+    async def _ingest_directory_files(
+        self,
+        client: QdrantClient,
+        root: Path,
+        files: list[Path],
+        existing_hashes: dict[str, str | None],
+        results: dict[str, Any],
+        *,
+        force: bool,
+    ) -> set[str]:
+        """Walk, batch-embed, and upsert supported files up to ``MAX_INDEXED_FILES``."""
+        seen_sources: set[str] = set()
+        pending_files: list[tuple[LoadedDocument, list[DocumentChunk]]] = []
+        pending_chunks = 0
 
         for idx, file_path in enumerate(files):
-            if not _is_supported_rag_file(file_path):
+            if not is_supported_rag_file(file_path):
                 results["skipped"] += 1
                 continue
 
-            if results["added"] >= MAX_INDEXED_FILES:
+            if results["added"] + results["unchanged"] + results["failed"] + len(pending_files) >= MAX_INDEXED_FILES:
                 remaining = len(files) - idx
                 results["skipped"] += remaining
                 results["truncated"] = True
@@ -422,121 +784,322 @@ class RAGManager:
                     "Reached the %d file cap; skipping %d remaining files in %s",
                     MAX_INDEXED_FILES,
                     remaining,
-                    path,
+                    root,
                 )
                 break
 
-            # Isolate per-file failures: one bad file (or a transient embedder error)
-            # must not abort the whole batch after a partial ingest.
-            try:
-                content = await asyncio.to_thread(self._read_file, file_path)
-                if not content.strip():
-                    results["skipped"] += 1
-                    continue
-                chunks = await asyncio.to_thread(self._chunk_text, content)
-                await self._index_chunks(client, file_path, chunks)
-            except RAGError as e:
-                logger.warning("Failed to index %s: %s", file_path, e)
-                results["failed"] += 1
+            prepared = await self._prepare_directory_file(
+                file_path,
+                existing_hashes,
+                force=force,
+                seen_sources=seen_sources,
+                results=results,
+            )
+            if prepared is None:
                 continue
 
-            results["added"] += 1
-            logger.info("Added file to RAG from batch: %s (%d chunks)", file_path.name, len(chunks))
+            doc, chunks = prepared
+            if pending_files and pending_chunks + len(chunks) > _EMBEDDING_BATCH_SIZE:
+                await self._flush_pending_files(client, pending_files, results)
+                pending_files = []
+                pending_chunks = 0
+
+            pending_files.append((doc, chunks))
+            pending_chunks += len(chunks)
+
+            if pending_chunks >= _EMBEDDING_BATCH_SIZE:
+                await self._flush_pending_files(client, pending_files, results)
+                pending_files = []
+                pending_chunks = 0
+
+        if pending_files:
+            await self._flush_pending_files(client, pending_files, results)
+
+        return seen_sources
+
+    async def _prune_removed_sources(
+        self,
+        client: QdrantClient,
+        root: Path,
+        existing_hashes: dict[str, str | None],
+        seen_sources: set[str],
+    ) -> int:
+        """Delete indexed points for files under *root* that no longer exist on disk."""
+        pruned = 0
+        for source in sorted(existing_hashes):
+            if source in seen_sources or not Path(source).is_relative_to(root):
+                continue
+            await self._delete_source_points(client, source)
+            pruned += 1
+            logger.info("Pruned removed source from RAG: %s", source)
+        return pruned
+
+    async def add_directory(
+        self,
+        dir_path: str,
+        *,
+        prune: bool = False,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Add or incrementally update all supported files from a directory."""
+        with self._client_lock:
+            client = self._ensure_loaded()
+        path = _resolve_user_path(dir_path)
+
+        if not path.exists():
+            raise RAGError(_("Directory not found: {dir_path}", dir_path=dir_path))
+        if not path.is_dir():
+            raise RAGError(_("Not a directory: {dir_path}", dir_path=dir_path))
+
+        existing_hashes = await asyncio.to_thread(self._scan_indexed_hashes, client)
+        files = await asyncio.to_thread(walk_files, path)
+        results: dict[str, Any] = {
+            "added": 0,
+            "unchanged": 0,
+            "failed": 0,
+            "skipped": 0,
+            "pruned": 0,
+            "truncated": False,
+        }
+
+        seen_sources = await self._ingest_directory_files(
+            client,
+            path,
+            files,
+            existing_hashes,
+            results,
+            force=force,
+        )
+
+        if prune and not results["truncated"]:
+            results["pruned"] = await self._prune_removed_sources(client, path, existing_hashes, seen_sources)
+
+        if not results["truncated"] and (results["added"] > 0 or results["pruned"] > 0):
+            await asyncio.to_thread(self._maybe_refresh_collection_metadata, client)
 
         return results
 
-    def _query_points(self, query_embedding: list[float], limit: int) -> list[ScoredPoint]:
+    def _build_dense_query(self, query_embedding: list[float], fetch_k: int) -> list[float] | NearestQuery:
+        """Build a plain vector query or an MMR-diversified nearest query."""
+        return build_dense_query(query_embedding, fetch_k, self.settings.mmr_diversity)
+
+    def _query_points(
+        self,
+        *,
+        query: str,
+        query_embedding: list[float] | None,
+        mode: Literal["hybrid", "dense", "lexical"],
+        fetch_k: int,
+        query_filter: Filter | None,
+    ) -> list[ScoredPoint]:
+        """Execute a hybrid, dense, or lexical query against Qdrant under the client lock."""
         with self._client_lock:
             client = self._ensure_loaded()
             score_threshold = None if self.settings.score_threshold is None else float(self.settings.score_threshold)
             try:
-                response = client.query_points(
-                    collection_name=self.COLLECTION_NAME,
-                    query=query_embedding,
-                    limit=limit,
-                    with_payload=True,
-                    score_threshold=score_threshold,
-                )
+                if mode == "hybrid" and query_embedding is not None:
+                    response = client.query_points(
+                        collection_name=self.COLLECTION_NAME,
+                        prefetch=[
+                            Prefetch(
+                                query=self._build_dense_query(query_embedding, fetch_k),
+                                limit=fetch_k,
+                                score_threshold=score_threshold,
+                            ),
+                            Prefetch(query=TextQuery(text=query), using="content", limit=fetch_k),
+                        ],
+                        query=RrfQuery(rrf=Rrf(k=60, weights=[1.0, 1.0])),
+                        query_filter=query_filter,
+                        limit=fetch_k,
+                        with_payload=True,
+                    )
+                elif mode == "dense" and query_embedding is not None:
+                    response = client.query_points(
+                        collection_name=self.COLLECTION_NAME,
+                        query=self._build_dense_query(query_embedding, fetch_k),
+                        query_filter=query_filter,
+                        limit=fetch_k,
+                        with_payload=True,
+                        score_threshold=score_threshold,
+                    )
+                else:
+                    response = client.query_points(
+                        collection_name=self.COLLECTION_NAME,
+                        query=TextQuery(text=query),
+                        using="content",
+                        query_filter=query_filter,
+                        limit=fetch_k,
+                        with_payload=True,
+                    )
             except Exception as e:
                 raise RAGError(_("Failed to query vector database: {e}", e=e)) from e
             return response.points
 
-    async def search(self, query: str, top_k: int | None = None) -> list[dict[str, Any]]:
-        """Search the RAG database for relevant documents."""
+    def _retrieve_points(self, point_ids: list[str]) -> list[Record]:
+        """Retrieve points by deterministic ID under the client lock."""
+        with self._client_lock:
+            client = self._ensure_loaded()
+            try:
+                return client.retrieve(
+                    collection_name=self.COLLECTION_NAME,
+                    ids=point_ids,
+                    with_payload=True,
+                    with_vectors=False,
+                )
+            except Exception as e:
+                raise RAGError(_("Failed to retrieve points from vector database: {e}", e=e)) from e
+
+    async def _expand_hits_with_neighbors(
+        self,
+        selected: list[tuple[ScoredPoint, dict[str, Any]]],
+        results: list[dict[str, Any]],
+        window: int,
+    ) -> None:
+        """Fetch neighboring chunks in a single batch retrieve and merge them into *results*."""
+        spans = [neighbor_span(payload, window) for _hit, payload in selected]
+        neighbor_ids = collect_neighbor_ids(spans)
+        if not neighbor_ids:
+            return
+        records = await asyncio.to_thread(self._retrieve_points, neighbor_ids)
+        neighbors_by_id = {str(rec.id): rec.payload for rec in records if isinstance(rec.payload, dict)}
+        max_overlap = self.settings.chunk_overlap + 64
+        for result, (_hit, payload), span in zip(results, selected, spans, strict=True):
+            if span is not None:
+                merge_neighbors(result, payload, span, neighbors_by_id, max_overlap=max_overlap)
+
+    async def search(
+        self,
+        query: str,
+        top_k: int | None = None,
+        *,
+        filename: str | None = None,
+        extensions: Sequence[str] | None = None,
+        path_prefix: str | None = None,
+        retrieval_mode: Literal["hybrid", "dense", "lexical"] | None = None,
+        expand_neighbors: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Search the active RAG database using hybrid, dense, or lexical retrieval."""
         if not query.strip():
             raise RAGError(_("Search query cannot be empty."))
         limit = self.settings.default_top_k if top_k is None else top_k
         if limit <= 0:
             raise RAGError(_("Limit must be greater than 0"))
 
-        self._ensure_loaded()
+        with self._client_lock:
+            self._ensure_loaded()
+            pushdown_supported = self._supports_prefix_pushdown()
 
-        # Get query embedding outside the Qdrant lock so concurrent embeddings aren't serialized.
-        query_embedding = (await self._get_embeddings([query]))[0]
+        mode = retrieval_mode or self.settings.retrieval_mode
+        norm_prefix = normalize_path_prefix(path_prefix) if path_prefix and path_prefix.strip() else None
+        pushdown_prefix = norm_prefix if pushdown_supported else None
+        query_embedding = await self._embed_query(query) if mode in ("hybrid", "dense") else None
+        query_filter = build_search_filter(filename, extensions, pushdown_prefix)
+        fetch_k = max(limit * 4, 20)
+        if norm_prefix is not None and pushdown_prefix is None:
+            fetch_k = max(fetch_k * 2, 50)
 
-        # Qdrant local mode is blocking, so it must not run on the event loop.
-        points = await asyncio.to_thread(self._query_points, query_embedding, limit)
+        points = await asyncio.to_thread(
+            self._query_points,
+            query=query,
+            query_embedding=query_embedding,
+            mode=mode,
+            fetch_k=fetch_k,
+            query_filter=query_filter,
+        )
 
-        results: list[dict[str, Any]] = []
-        for hit in points:
-            payload = hit.payload
-            if not isinstance(payload, dict):
-                raise RAGError(_("Malformed payload in search result for point {id}", id=hit.id))
-            missing = _REQUIRED_PAYLOAD_KEYS - payload.keys()
-            if missing:
-                raise RAGError(
-                    _(
-                        "Malformed payload in search result for point {id}: missing {keys}",
-                        id=hit.id,
-                        keys=", ".join(sorted(missing)),
-                    )
-                )
-            results.append(
-                {
-                    "content": payload["content"],
-                    "filename": payload["filename"],
-                    "source": payload["source"],
-                    "score": float(hit.score),
-                }
-            )
+        selected = select_hits(
+            points,
+            limit,
+            max_per_source=self.settings.max_chunks_per_source,
+            norm_prefix=norm_prefix,
+        )
+        results = [format_hit(hit, payload) for hit, payload in selected]
+
+        window = max(1, self.settings.neighbor_window) if expand_neighbors else self.settings.neighbor_window
+        if window > 0 and results:
+            await self._expand_hits_with_neighbors(selected, results, window)
+
         return results
 
-    async def _get_embeddings(self, texts: list[str]) -> list[list[float]]:
-        """Generate embeddings for a batch of texts using Ollama."""
-        all_embeddings: list[list[float]] = []
-        expected_dim = self.settings.embedding_dims
-        for i in range(0, len(texts), _EMBEDDING_BATCH_SIZE):
-            batch_texts = texts[i : i + _EMBEDDING_BATCH_SIZE]
-            try:
-                response = await self._embedder().embed(
+    async def _embed_documents(self, items: Sequence[tuple[DocumentChunk, str]]) -> list[list[float]]:
+        """Format document chunks with model prefixes and generate embeddings."""
+        texts = [
+            format_document_text(
+                chunk.content,
+                f"{filename} ({chunk.section})" if chunk.section else filename,
+                self._prefixes,
+            )
+            for chunk, filename in items
+        ]
+        return await self._embed_texts(texts)
+
+    async def _embed_query(self, query: str) -> list[float]:
+        """Format a search query with model prefixes and generate its embedding."""
+        formatted = format_query_text(query, self._prefixes)
+        return (await self._embed_texts([formatted]))[0]
+
+    async def _embed_texts(self, texts: list[str]) -> list[list[float]]:
+        """Generate and validate embeddings for *texts* in batches using Ollama."""
+        if not texts:
+            return []
+        spec = await self._get_embedding_spec()
+        if self._collection_vector_size is not None and spec.effective_dims != self._collection_vector_size:
+            raise RAGError(
+                _(
+                    "Database '{name}' expects {stored}-dimensional vectors, "
+                    "but model '{model}' produces {actual}-dimensional vectors.",
+                    name=self._current_db or "",
+                    stored=self._collection_vector_size,
                     model=self.settings.embedder_model,
-                    input=batch_texts,
+                    actual=spec.effective_dims,
                 )
+            )
+        all_embeddings: list[list[float]] = []
+
+        for offset in range(0, len(texts), _EMBEDDING_BATCH_SIZE):
+            batch_texts = texts[offset : offset + _EMBEDDING_BATCH_SIZE]
+            try:
+                if spec.request_dimensions is not None:
+                    response = await self._embedder().embed(
+                        model=self.settings.embedder_model,
+                        input=batch_texts,
+                        dimensions=spec.request_dimensions,
+                    )
+                else:
+                    response = await self._embedder().embed(
+                        model=self.settings.embedder_model,
+                        input=batch_texts,
+                    )
             except Exception as e:
                 raise RAGError(_("Failed to generate embeddings: {e}", e=e)) from e
+
             embeddings: list[list[float]] = [list(vec) for vec in response.embeddings]
-
-            if len(embeddings) != len(batch_texts):
-                raise RAGError(
-                    _(
-                        "Embedding generation returned {actual} vectors for {expected} inputs",
-                        actual=len(embeddings),
-                        expected=len(batch_texts),
-                    )
-                )
-
-            for idx, vec in enumerate(embeddings):
-                if len(vec) != expected_dim:
-                    raise RAGError(
-                        _(
-                            "Embedding dimension mismatch for text {idx}: got {actual}, expected {expected}",
-                            idx=i + idx,
-                            actual=len(vec),
-                            expected=expected_dim,
-                        )
-                    )
+            validate_embeddings_batch(embeddings, len(batch_texts), spec.effective_dims, offset)
             all_embeddings.extend(embeddings)
+
         return all_embeddings
+
+    def _delete_source_points_sync(
+        self,
+        client: QdrantClient,
+        source: str,
+        exclude_ids: Sequence[str] = (),
+    ) -> None:
+        """Synchronously delete points for *source*, optionally preserving *exclude_ids*."""
+        filt = build_source_filter(source, exclude_ids=exclude_ids)
+        with self._client_lock:
+            self._ensure_active_client(client)
+            try:
+                client.delete(
+                    collection_name=self.COLLECTION_NAME,
+                    points_selector=filt,
+                    wait=True,
+                )
+            except Exception as e:
+                raise RAGError(
+                    _("Failed to delete existing points for source '{source}': {e}", source=source, e=e)
+                ) from e
+            self._manifest_cache = None
 
     async def _delete_source_points(
         self,
@@ -545,46 +1108,14 @@ class RAGManager:
         exclude_ids: Sequence[str] = (),
     ) -> None:
         """Delete points previously indexed for a given source path, keeping *exclude_ids*."""
-        filt = Filter(
-            must=[FieldCondition(key="source", match=MatchValue(value=source))],
-            must_not=[HasIdCondition(has_id=list(exclude_ids))] if exclude_ids else None,
-        )
-        try:
-            await asyncio.to_thread(
-                self._run_locked,
-                client.delete,
-                collection_name=self.COLLECTION_NAME,
-                points_selector=filt,
-                wait=True,
-            )
-        except Exception as e:
-            raise RAGError(_("Failed to delete existing points for source '{source}': {e}", source=source, e=e)) from e
+        await asyncio.to_thread(self._delete_source_points_sync, client, source, exclude_ids)
 
-    def _chunk_text(self, text: str) -> list[str]:
-        """Split text into chunks with overlap."""
-        splitter = RecursiveCharacterTextSplitter(
-            chunk_size=self.settings.chunk_size,
-            chunk_overlap=self.settings.chunk_overlap,
-        )
-        return splitter.split_text(text)
 
-    def _read_file(self, path: Path) -> str:
-        """Read file content as UTF-8, enforcing supported types and file size limits."""
-        if not _is_supported_rag_file(path):
-            raise RAGError(_("Unsupported file type: {file_path}", file_path=path))
-        try:
-            file_size = path.stat().st_size
-            if file_size > MAX_RAG_FILE_SIZE:
-                raise RAGError(
-                    _(
-                        "File too large: {file_path} ({file_size} bytes, limit is {max_file_size} bytes)",
-                        file_path=path,
-                        file_size=file_size,
-                        max_file_size=MAX_RAG_FILE_SIZE,
-                    )
-                )
-            return path.read_text(encoding="utf-8")
-        except UnicodeDecodeError as e:
-            raise RAGError(_("Could not decode file: {path}", path=path)) from e
-        except OSError as e:
-            raise RAGError(_("Failed to read file {file_path}: {e}", file_path=path, e=e)) from e
+__all__ = [
+    "MAX_INDEXED_FILES",
+    "MAX_RAG_FILE_SIZE",
+    "SUPPORTED_RAG_EXTENSIONS",
+    "SUPPORTED_RAG_FILENAMES",
+    "RAGError",
+    "RAGManager",
+]

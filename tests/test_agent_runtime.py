@@ -21,9 +21,15 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
 from ollama_agent.agent.agent import AgentRuntime, _prepare_instructions
-from ollama_agent.agent.builtin_tools import ask_user, rag_search, set_rag_manager
+from ollama_agent.agent.builtin_tools import (
+    ask_user,
+    get_effective_context_window,
+    is_stealth_mode,
+    rag_search,
+    set_rag_manager,
+)
 from ollama_agent.agent.hitl import DEFAULT_ALLOWED_DECISIONS
-from ollama_agent.agent.middleware import LiveMemoryMiddleware, stream_tool_events_mw
+from ollama_agent.agent.middleware import LiveMemoryMiddleware, RAGMiddleware, stream_tool_events_mw
 from ollama_agent.core import ModelCapabilityError, ModelContextWindowError, OllamaChatModel, PromptProcessingError
 from ollama_agent.mcp.loader import MCPConfigError
 from ollama_agent.settings.config import (
@@ -157,6 +163,7 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
 
     async def test_agent_runtime_rag_active_instructions_and_tools(self) -> None:
         settings = Settings()
+        settings.rag.default_top_k = 8
         runtime = AgentRuntime(settings=settings)
 
         mock_mgr = MagicMock()
@@ -166,10 +173,16 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
         with patch_build_graph_deps(instructions=_DEFAULT_INSTRUCTIONS) as deps:
             await runtime._build_graph()
             kwargs = deps.create_deep_agent.call_args.kwargs
-            assert "# RAG POLICY" in kwargs["system_prompt"]
-            assert "('active_docs')" in kwargs["system_prompt"]
+            # Base system_prompt must not bake in stale RAG DB state; RAGMiddleware injects live context per turn.
+            assert "# RAG POLICY" not in kwargs["system_prompt"]
+            assert "active_docs" not in kwargs["system_prompt"]
             assert "operate on a virtual root" in kwargs["system_prompt"]
             assert rag_search in kwargs["tools"]
+            rag_mws = [m for m in kwargs["middleware"] if isinstance(m, RAGMiddleware)]
+            assert len(rag_mws) == 1
+            assert rag_mws[0].default_top_k == 8
+            gp_spec = next(sa for sa in kwargs["subagents"] if sa["name"] == "general-purpose")
+            assert any(isinstance(m, RAGMiddleware) for m in gp_spec["middleware"])
             assert kwargs["skills"] == (("/system_skills/", "Built-in"), ("/skills/", "User"))
 
         mock_mgr.current_database = None
@@ -178,7 +191,8 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
             kwargs = deps.create_deep_agent.call_args.kwargs
             assert "# RAG POLICY" not in kwargs["system_prompt"]
             assert "active_docs" not in kwargs["system_prompt"]
-            assert rag_search not in kwargs["tools"]
+            assert rag_search in kwargs["tools"]
+            assert any(isinstance(m, RAGMiddleware) for m in kwargs["middleware"])
 
         await runtime.aclose()
 
@@ -231,15 +245,21 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
             instructions = _prepare_instructions(settings)
         assert "# RAG POLICY" not in instructions
 
-    def test_prepare_instructions_rag_active(self) -> None:
+    def test_prepare_instructions_rag_active_does_not_bake_static_rag_policy(self) -> None:
         settings = Settings()
         mock_mgr = MagicMock()
         mock_mgr.current_database = "knowledge_base"
         set_rag_manager(mock_mgr)
         with patch("ollama_agent.agent.agent.load_instructions", return_value=_DEFAULT_INSTRUCTIONS):
             instructions = _prepare_instructions(settings)
-        assert "# RAG POLICY" in instructions
-        assert "('knowledge_base')" in instructions
+        assert "# RAG POLICY" not in instructions
+        assert "knowledge_base" not in instructions
+
+        # Legacy v1 templates referencing rag_active/rag_database still render cleanly
+        legacy_template = "{% if rag_active %}ACTIVE:{{ rag_database }}{% else %}INACTIVE{% endif %}"
+        with patch("ollama_agent.agent.agent.load_instructions", return_value=legacy_template):
+            rendered_legacy = _prepare_instructions(settings)
+        assert "INACTIVE" in rendered_legacy
 
     async def test_agent_runtime_run_streamed_and_context_tokens(self) -> None:
         settings = Settings()
@@ -665,9 +685,9 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
             subagents = kwargs["subagents"]
             assert len(subagents) == 2
             sub_spec = subagents[0]
-            assert len(sub_spec["middleware"]) == 2
             assert sub_spec["middleware"][0] is stream_tool_events_mw
-            assert isinstance(sub_spec["middleware"][1], LiveMemoryMiddleware)
+            assert [type(m) for m in sub_spec["middleware"][1:]] == [LiveMemoryMiddleware]
+            assert rag_search not in sub_spec["tools"]
             sub_interrupt_on = sub_spec["interrupt_on"]
             expected_sub = {"git_diff", "execute", "write_file", "edit_file", "delete", "ask_user"}
             assert expected_sub <= set(sub_interrupt_on)
@@ -675,9 +695,8 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
 
             gp_spec = subagents[1]
             assert gp_spec["name"] == "general-purpose"
-            assert len(gp_spec["middleware"]) == 2
             assert gp_spec["middleware"][0] is stream_tool_events_mw
-            assert isinstance(gp_spec["middleware"][1], LiveMemoryMiddleware)
+            assert [type(m) for m in gp_spec["middleware"][1:]] == [RAGMiddleware, LiveMemoryMiddleware]
             assert "tools" not in gp_spec
             assert "interrupt_on" not in gp_spec
 
@@ -1011,3 +1030,28 @@ class TestAgentRuntime(unittest.IsolatedAsyncioTestCase):
         assert persisted.subagents is not runtime.settings.subagents
         assert runtime.settings.model.name == "override:32b"
         assert runtime.settings.runtime.allow_traversal is True
+
+    async def test_run_streamed_propagates_effective_context_window_and_stealth_mode(self) -> None:
+        runtime = AgentRuntime(settings=Settings(), stealth_mode=True)
+        runtime.effective_context_window = 24_576
+        observed: list[tuple[int, bool]] = []
+
+        async def mock_astream(*_args: object, **_kwargs: object) -> AsyncIterator[tuple[tuple[str, ...], str, object]]:
+            observed.append((get_effective_context_window(), is_stealth_mode()))
+            ai_chunk = MagicMock(type="ai", content="Done", additional_kwargs={}, response_metadata={})
+            yield (), "messages", (ai_chunk, {})
+
+        mock_graph = MagicMock()
+        mock_graph.astream = mock_astream
+        runtime.graph = mock_graph
+
+        events = [e async for e in runtime.run_streamed("Check ctx")]
+        assert events == [{"type": "text_delta", "content": "Done"}]
+        assert observed == [(24_576, True)]
+        assert get_effective_context_window() == 24_576
+        assert is_stealth_mode() is True
+
+        runtime.stealth_mode = False
+        _ = [e async for e in runtime.run_streamed("Check non-stealth")]
+        assert observed == [(24_576, True), (24_576, False)]
+        assert is_stealth_mode() is False

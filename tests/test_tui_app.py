@@ -883,6 +883,29 @@ class TestOllamaAgentAppIntegration(unittest.IsolatedAsyncioTestCase):
                 mock_stream.assert_awaited_once()
                 assert mock_stream.call_args.kwargs["pinned_skills"] == ("skill-creator",)
 
+    async def test_startup_rag_model_mismatch_warning_displayed_on_mount(self) -> None:
+        repl_no_warn = OllamaREPL(runtime=make_mock_runtime())
+        assert repl_no_warn.active_rag_warning is None
+        app_no_warn = OllamaAgentApp(repl_no_warn)
+        async with app_no_warn.run_test() as pilot:
+            await pilot.pause()
+            assert not app_no_warn.query_one(SystemOutputWidget).display
+
+        repl_warn = OllamaREPL(runtime=make_mock_runtime())
+        warning_text = "Database 'docs' was indexed with 'old-embed', current model is 'new-embed'."
+        repl_warn._rag_ctx = MagicMock(
+            rag_manager=MagicMock(current_database="docs", model_mismatch_warning=warning_text)
+        )
+        assert repl_warn.active_rag_warning == warning_text
+        app_warn = OllamaAgentApp(repl_warn)
+        async with app_warn.run_test() as pilot:
+            await pilot.pause()
+            sys_out = app_warn.query_one(SystemOutputWidget)
+            assert sys_out.display
+            rendered = str(sys_out.render())
+            assert "⚠" in rendered
+            assert warning_text in rendered
+
 
 class TestOllamaREPLUnit(unittest.IsolatedAsyncioTestCase):
     """Unit tests for OllamaREPL lifecycle, cleanup, YOLO handler, and Windows command splitting."""

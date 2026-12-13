@@ -155,6 +155,10 @@ class TestCompletionUnit(unittest.TestCase):
         ctx_subs = [cmd for cmd, _ in slash_completions("/context ", repl, ())]
         assert ctx_subs == ["/context list", "/context set"]
 
+        rag_subs = [cmd for cmd, _ in slash_completions("/rag ", repl, ())]
+        assert "/rag files" in rag_subs
+        assert "/rag remove" in rag_subs
+
         effort_comps = {cmd: text.plain for cmd, text in slash_completions("/effort ", repl, ())}
         assert "/effort list" in effort_comps
         assert "/effort set" in effort_comps

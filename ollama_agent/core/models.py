@@ -127,6 +127,11 @@ async def _show_model(model: str, base_url: str) -> ExtendedShowResponse:
         raise ModelCapabilityError(_("Failed to fetch metadata for '{model}': {exc}", model=model, exc=exc)) from exc
 
 
+async def fetch_model_show_info(model: str, base_url: str) -> ExtendedShowResponse:
+    """Fetch Ollama /api/show metadata for a model."""
+    return await _show_model(model, base_url)
+
+
 def _parse_modelfile_param(text: str, param_name: str, *, require_prefix: bool = False) -> str | None:
     prefix = r"PARAMETER\s+" if require_prefix else r"(?:PARAMETER\s+)?"
     pattern = rf"^\s*{prefix}{re.escape(param_name)}\s+([^\s\n]+)"
@@ -139,17 +144,34 @@ def _parse_num_ctx(text: str, *, require_prefix: bool = False) -> int | None:
     return int(val) if val and val.isascii() and val.isdigit() and int(val) > 0 else None
 
 
-def _model_context_length(model_info: dict[str, Any]) -> int | None:
+def _parse_positive_model_info_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    s = str(value)
+    return int(s) if s.isascii() and s.isdigit() and int(s) > 0 else None
+
+
+def _max_positive_model_info_int(model_info: dict[str, Any], suffix: str) -> int | None:
     values = [
-        int(s)
+        parsed
         for k, v in model_info.items()
-        if str(k).endswith("context_length")
-        and not isinstance(v, bool)
-        and (s := str(v)).isascii()
-        and s.isdigit()
-        and int(s) > 0
+        if str(k).endswith(suffix) and (parsed := _parse_positive_model_info_int(v)) is not None
     ]
     return max(values, default=None)
+
+
+def _model_context_length(model_info: dict[str, Any]) -> int | None:
+    return _max_positive_model_info_int(model_info, "context_length")
+
+
+def extract_embedding_length(model_info: dict[str, Any]) -> int | None:
+    """Extract embedding vector length from Ollama model_info metadata."""
+    arch = model_info.get("general.architecture")
+    if isinstance(arch, str) and arch:
+        arch_len = _parse_positive_model_info_int(model_info.get(f"{arch}.embedding_length"))
+        if arch_len is not None:
+            return arch_len
+    return _max_positive_model_info_int(model_info, "embedding_length")
 
 
 def _extract_capabilities(model: str, show_info: ExtendedShowResponse) -> set[str]:

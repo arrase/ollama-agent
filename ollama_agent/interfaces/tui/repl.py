@@ -103,6 +103,11 @@ class OllamaREPL:
         """Return the currently loaded RAG database name, if any."""
         return self._rag_ctx.rag_manager.current_database if self._rag_ctx else None
 
+    @property
+    def active_rag_warning(self) -> str | None:
+        """Return the active RAG embedding model mismatch warning, if any."""
+        return self._rag_ctx.rag_manager.model_mismatch_warning if self._rag_ctx else None
+
     def list_rag_database_names(self) -> list[str]:
         """List existing RAG database directories without creating directories or registering global state."""
         if self._rag_ctx is not None:

@@ -11,7 +11,15 @@ import pytest
 from rich.console import Console
 
 from ollama_agent.agent.builtin_tools import get_rag_manager, set_rag_manager
-from ollama_agent.rag import open_rag_session
+from ollama_agent.rag import (
+    list_rag_files as exported_list_rag_files,
+)
+from ollama_agent.rag import (
+    open_rag_session,
+)
+from ollama_agent.rag import (
+    remove_rag_source as exported_remove_rag_source,
+)
 from ollama_agent.rag.commands import (
     RAGContext,
     add_rag_directory,
@@ -19,7 +27,9 @@ from ollama_agent.rag.commands import (
     create_rag_database,
     delete_rag_database,
     list_rag_databases,
+    list_rag_files,
     load_rag_database,
+    remove_rag_source,
     show_rag_status,
     unload_rag_database,
 )
@@ -112,50 +122,151 @@ class TestRAGCommands(unittest.IsolatedAsyncioTestCase):
         await unload_rag_database(self.ctx)
         assert "No RAG database is currently loaded" in self.console.export_text()
 
-    async def test_add_rag_file_escapes_rich_markup(self) -> None:
+    async def test_add_rag_file_added_unchanged_and_escapes_rich_markup(self) -> None:
         mock_mgr = MagicMock()
-        mock_mgr.add_file = AsyncMock(return_value={"file": "src/routes/[id]/page.ts", "chunks": 3})
+        mock_mgr.add_file = AsyncMock(return_value={"file": "src/routes/[id]/page.ts", "chunks": 3, "unchanged": False})
         ctx = RAGContext(rag_manager=mock_mgr, console=self.console)
         await add_rag_file(ctx, "src/routes/[id]/page.ts")
-        assert "Added to RAG: src/routes/[id]/page.ts (3 chunks)" in self.console.export_text()
+        out_added = self.console.export_text()
+        assert "✓" in out_added
+        assert "Added to RAG: src/routes/[id]/page.ts (3 chunks)" in out_added
 
-    async def test_add_rag_directory_styling(self) -> None:
+        mock_mgr.add_file = AsyncMock(return_value={"file": "src/routes/[id]/page.ts", "chunks": 3, "unchanged": True})
+        await add_rag_file(ctx, "src/routes/[id]/page.ts")
+        out_unchanged = self.console.export_text()
+        assert "•" in out_unchanged
+        assert "Unchanged in RAG: src/routes/[id]/page.ts (3 chunks)" in out_unchanged
+
+    async def test_add_rag_directory_styling_unchanged_and_prune(self) -> None:
         mock_mgr = MagicMock()
         console = Console(file=io.StringIO(), record=True)
         ctx = RAGContext(rag_manager=mock_mgr, console=console)
 
-        # 1. All succeeded -> green checkmark, returns True
-        mock_mgr.add_directory = AsyncMock(return_value={"added": 3, "skipped": 0, "failed": 0, "truncated": False})
+        # 1. All succeeded -> green checkmark, returns True, omits pruned when prune=False and pruned=0
+        mock_mgr.add_directory = AsyncMock(
+            return_value={"added": 3, "unchanged": 1, "skipped": 0, "failed": 0, "pruned": 0, "truncated": False}
+        )
         added = await add_rag_directory(ctx, "dir")
+        mock_mgr.add_directory.assert_awaited_once_with("dir", prune=False)
         assert added is True
-        assert "✓" in console.export_text()
+        out = console.export_text()
+        assert "✓" in out
+        assert "unchanged: 1" in out
+        assert "pruned:" not in out
 
         # 2. Partial failures -> yellow warning, returns True
         console = Console(file=io.StringIO(), record=True)
         ctx = RAGContext(rag_manager=mock_mgr, console=console)
-        mock_mgr.add_directory = AsyncMock(return_value={"added": 2, "skipped": 0, "failed": 1, "truncated": False})
+        mock_mgr.add_directory = AsyncMock(
+            return_value={"added": 2, "unchanged": 0, "skipped": 0, "failed": 1, "pruned": 0, "truncated": False}
+        )
         added = await add_rag_directory(ctx, "dir")
         assert added is True
         assert "⚠" in console.export_text()
 
-        # 3. Total failure -> red cross, returns False
+        # 3. Failures with unchanged files present -> NOT total failure (yellow warning, returns True)
         console = Console(file=io.StringIO(), record=True)
         ctx = RAGContext(rag_manager=mock_mgr, console=console)
-        mock_mgr.add_directory = AsyncMock(return_value={"added": 0, "skipped": 0, "failed": 2, "truncated": False})
+        mock_mgr.add_directory = AsyncMock(
+            return_value={"added": 0, "unchanged": 2, "skipped": 0, "failed": 1, "pruned": 0, "truncated": False}
+        )
+        added = await add_rag_directory(ctx, "dir")
+        assert added is True
+        assert "⚠" in console.export_text()
+
+        # 4. Total failure (added == 0 and unchanged == 0 and failed > 0) -> red cross, returns False
+        console = Console(file=io.StringIO(), record=True)
+        ctx = RAGContext(rag_manager=mock_mgr, console=console)
+        mock_mgr.add_directory = AsyncMock(
+            return_value={"added": 0, "unchanged": 0, "skipped": 0, "failed": 2, "pruned": 0, "truncated": False}
+        )
         added = await add_rag_directory(ctx, "dir")
         assert added is False
         assert "✕" in console.export_text()
 
-        # 4. Truncated at cap with zero failures -> yellow warning + limit notice, returns True
+        # 5. Truncated at cap with zero failures -> yellow warning + limit notice, returns True
         console = Console(file=io.StringIO(), record=True)
         ctx = RAGContext(rag_manager=mock_mgr, console=console)
-        mock_mgr.add_directory = AsyncMock(return_value={"added": 2000, "skipped": 50, "failed": 0, "truncated": True})
+        mock_mgr.add_directory = AsyncMock(
+            return_value={"added": 2000, "unchanged": 0, "skipped": 50, "failed": 0, "pruned": 0, "truncated": True}
+        )
         added = await add_rag_directory(ctx, "dir")
         assert added is True
         out = console.export_text()
         assert "⚠" in out
         assert "✓" not in out
         assert "2000" in out
+
+        # 6. Prune enabled -> forwards prune=True and shows pruned count in summary
+        console = Console(file=io.StringIO(), record=True)
+        ctx = RAGContext(rag_manager=mock_mgr, console=console)
+        mock_mgr.add_directory = AsyncMock(
+            return_value={"added": 1, "unchanged": 4, "skipped": 0, "failed": 0, "pruned": 2, "truncated": False}
+        )
+        added = await add_rag_directory(ctx, "dir", prune=True)
+        mock_mgr.add_directory.assert_awaited_once_with("dir", prune=True)
+        assert added is True
+        out = console.export_text()
+        assert "✓" in out
+        assert "unchanged: 4" in out
+        assert "pruned: 2" in out
+
+    async def test_model_mismatch_warning_on_load_and_status(self) -> None:
+        mock_mgr = MagicMock()
+        mock_mgr.list_database_names.return_value = ["docs_db"]
+        mock_mgr.aload_database = AsyncMock()
+        mock_mgr.current_database = "docs_db"
+        mock_mgr.model_mismatch_warning = "Database 'docs_db' uses [old-embed], current is [new-embed]."
+        ctx = RAGContext(rag_manager=mock_mgr, console=self.console)
+
+        await load_rag_database(ctx, "docs_db")
+        load_out = self.console.export_text()
+        assert "Loaded RAG database: docs_db" in load_out
+        assert "⚠" in load_out
+        assert "[old-embed]" in load_out
+
+        show_rag_status(ctx)
+        status_out = self.console.export_text()
+        assert "Active RAG database: docs_db" in status_out
+        assert "⚠" in status_out
+        assert "[new-embed]" in status_out
+
+        mock_mgr.model_mismatch_warning = None
+        show_rag_status(ctx)
+        clean_out = self.console.export_text()
+        assert "Active RAG database: docs_db" in clean_out
+        assert "⚠" not in clean_out
+
+    async def test_list_rag_files_and_remove_rag_source(self) -> None:
+        assert exported_list_rag_files is list_rag_files
+        assert exported_remove_rag_source is remove_rag_source
+
+        mock_mgr = MagicMock()
+        mock_mgr.alist_sources = AsyncMock(return_value=[])
+        ctx = RAGContext(rag_manager=mock_mgr, console=self.console)
+
+        await list_rag_files(ctx)
+        assert "No indexed files in active RAG database." in self.console.export_text()
+
+        mock_mgr.alist_sources = AsyncMock(
+            return_value=[
+                {"source": "/repo/docs/guide.md", "filename": "guide.md", "chunks": 7},
+                {"source": "/repo/src/[id]/page.ts", "filename": "page.ts", "chunks": 2},
+            ]
+        )
+        await list_rag_files(ctx)
+        table_out = self.console.export_text()
+        assert "/repo/docs/guide.md" in table_out
+        assert "/repo/src/[id]/page.ts" in table_out
+        assert "7" in table_out
+        assert "2" in table_out
+
+        mock_mgr.aremove_source = AsyncMock(return_value=5)
+        await remove_rag_source(ctx, "/repo/src/[id]/page.ts")
+        mock_mgr.aremove_source.assert_awaited_once_with("/repo/src/[id]/page.ts")
+        rm_out = self.console.export_text()
+        assert "✓" in rm_out
+        assert "Removed from RAG: /repo/src/[id]/page.ts (5 chunks)" in rm_out
 
     async def test_open_rag_session_registers_and_cleans_up(self) -> None:
         app_settings = Settings(rag=self.settings)

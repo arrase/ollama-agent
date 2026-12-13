@@ -411,7 +411,34 @@ class TestMainAndCLIDispatch(unittest.TestCase):
             handle_subcommand(parser.parse_args(["rag", "add", "docs_db", "./docs", "--dir"]), Settings())
             mock_load_dir.assert_awaited_once_with(ANY, "docs_db")
             af2.assert_not_awaited()
-            ad2.assert_awaited_once_with(ANY, "./docs")
+            ad2.assert_awaited_once_with(ANY, "./docs", prune=False)
+
+        with (
+            patch("ollama_agent.interfaces.commands.dispatch.RAGManager", return_value=mock_mgr),
+            patch("ollama_agent.interfaces.commands.dispatch.load_rag_database", AsyncMock()) as mock_load_prune,
+            patch(
+                "ollama_agent.interfaces.commands.dispatch.add_rag_directory", AsyncMock(return_value=True)
+            ) as ad_prune,
+        ):
+            handle_subcommand(parser.parse_args(["rag", "add", "docs_db", "./docs", "--dir", "--prune"]), Settings())
+            mock_load_prune.assert_awaited_once_with(ANY, "docs_db")
+            ad_prune.assert_awaited_once_with(ANY, "./docs", prune=True)
+
+        # --prune without --dir raises RAGError -> CLI exits 1 after closing RAGManager.
+        mock_mgr.aclose.reset_mock()
+        args_bad_prune = parser.parse_args(["rag", "add", "docs_db", "file.md", "--prune"])
+        with (
+            patch("ollama_agent.interfaces.commands.dispatch.RAGManager", return_value=mock_mgr),
+            patch("ollama_agent.interfaces.commands.dispatch.load_rag_database", AsyncMock()) as mock_load_bad,
+            patch("ollama_agent.interfaces.commands.dispatch.add_rag_file", AsyncMock()) as af_bad,
+            patch("sys.stdout", new_callable=io.StringIO),
+            pytest.raises(SystemExit) as cm_prune,
+        ):
+            handle_subcommand(args_bad_prune, Settings())
+        assert cm_prune.value.code == 1
+        mock_load_bad.assert_not_awaited()
+        af_bad.assert_not_awaited()
+        mock_mgr.aclose.assert_awaited_once()
 
         # Total directory indexing failure returns False -> CLI exits 1 after closing RAGManager.
         mock_mgr.aclose.reset_mock()
@@ -428,7 +455,7 @@ class TestMainAndCLIDispatch(unittest.TestCase):
         mock_load_fail.assert_awaited_once_with(ANY, "docs_db")
         mock_mgr.aclose.assert_awaited_once()
 
-    def test_cli_rag_list_create_delete_await_async_handlers(self) -> None:
+    def test_cli_rag_list_create_delete_files_remove_await_async_handlers(self) -> None:
         parser = create_argument_parser()
         mock_mgr = MagicMock()
         mock_mgr.aclose = AsyncMock()
@@ -438,6 +465,9 @@ class TestMainAndCLIDispatch(unittest.TestCase):
             patch("ollama_agent.interfaces.commands.dispatch.list_rag_databases", AsyncMock()) as mock_list,
             patch("ollama_agent.interfaces.commands.dispatch.create_rag_database", AsyncMock()) as mock_create,
             patch("ollama_agent.interfaces.commands.dispatch.delete_rag_database", AsyncMock()) as mock_delete,
+            patch("ollama_agent.interfaces.commands.dispatch.load_rag_database", AsyncMock()) as mock_load,
+            patch("ollama_agent.interfaces.commands.dispatch.list_rag_files", AsyncMock()) as mock_files,
+            patch("ollama_agent.interfaces.commands.dispatch.remove_rag_source", AsyncMock()) as mock_remove,
         ):
             handle_subcommand(parser.parse_args(["rag", "list"]), Settings())
             mock_list.assert_awaited_once_with(ANY)
@@ -448,7 +478,16 @@ class TestMainAndCLIDispatch(unittest.TestCase):
             handle_subcommand(parser.parse_args(["rag", "delete", "kb"]), Settings())
             mock_delete.assert_awaited_once_with(ANY, "kb")
 
-        assert mock_mgr.aclose.await_count == 3
+            handle_subcommand(parser.parse_args(["rag", "files", "kb"]), Settings())
+            mock_load.assert_awaited_once_with(ANY, "kb")
+            mock_files.assert_awaited_once_with(ANY)
+
+            mock_load.reset_mock()
+            handle_subcommand(parser.parse_args(["rag", "remove", "kb", "src/app.py"]), Settings())
+            mock_load.assert_awaited_once_with(ANY, "kb")
+            mock_remove.assert_awaited_once_with(ANY, "src/app.py")
+
+        assert mock_mgr.aclose.await_count == 5
 
     def test_cli_session_export_is_offline_and_exits_nonzero_on_failure(self) -> None:
         parser = create_argument_parser()

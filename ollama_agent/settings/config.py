@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from importlib import resources
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import (
@@ -41,6 +41,7 @@ from .paths import (
 
 _FORBID_EXTRA = ConfigDict(extra="forbid")
 _VALID_DECISIONS = frozenset({"approve", "edit", "reject", "respond"})
+_VALID_RETRIEVAL_MODES: tuple[str, ...] = ("hybrid", "dense", "lexical")
 _MOUNTED_ROUTE_PREFIXES = ("/agent/", "/skills/", "/tasks/", "/system_skills/", "/project/")
 
 SAMPLING_PARAM_BOUNDS: dict[str, tuple[float, float]] = {
@@ -100,6 +101,20 @@ def validate_sampling_param(param: str, value: float | int | str) -> tuple[str, 
 def _require_positive(value: int, field_name: str) -> None:
     if value <= 0:
         raise ValueError(_("Setting '{field}' must be greater than 0, got {value}", field=field_name, value=value))
+
+
+def _validate_embedding_dims(value: object) -> None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        _require_positive(value, "rag.embedding_dims")
+        return
+    if value != "auto":
+        raise ValueError(
+            _(
+                "Setting '{field}' must be a positive integer or 'auto', got {value}",
+                field="rag.embedding_dims",
+                value=value,
+            )
+        )
 
 
 def _validate_range(value: float, name: str, low: float, high: float) -> None:
@@ -185,16 +200,22 @@ class RAGSettings:
     rag_dir: StrictStr = str(RAG_DIR)
     embedder_model: StrictStr = "embeddinggemma-2:740m"
     embedder_base_url: StrictStr = "http://localhost:11434"
-    embedding_dims: StrictInt = 768
+    embedding_dims: StrictInt | Literal["auto"] = "auto"
     default_top_k: StrictInt = 5
-    chunk_size: StrictInt = 500
-    chunk_overlap: StrictInt = 50
+    chunk_size: StrictInt = 1000
+    chunk_overlap: StrictInt = 200
     score_threshold: StrictFloat | StrictInt | None = None
+    retrieval_mode: Literal["hybrid", "dense", "lexical"] = "hybrid"
+    max_chunks_per_source: StrictInt = 3
+    mmr_diversity: StrictFloat | StrictInt | None = None
+    neighbor_window: StrictInt = 0
+    query_prefix: StrictStr = ""
+    document_prefix: StrictStr = ""
 
     def __post_init__(self) -> None:
         if not self.rag_dir.strip():
             raise ValueError(_("Setting 'rag.rag_dir' must be a non-empty string"))
-        _require_positive(self.embedding_dims, "rag.embedding_dims")
+        _validate_embedding_dims(self.embedding_dims)
         _require_positive(self.default_top_k, "rag.default_top_k")
         if self.chunk_size <= 0 or self.chunk_overlap < 0 or self.chunk_overlap >= self.chunk_size:
             raise ValueError(
@@ -206,6 +227,26 @@ class RAGSettings:
             )
         if self.score_threshold is not None:
             _validate_range(self.score_threshold, "rag.score_threshold", 0.0, 1.0)
+        if self.retrieval_mode not in _VALID_RETRIEVAL_MODES:
+            raise ValueError(
+                _(
+                    "Setting '{field}' must be one of {valid}, got '{value}'",
+                    field="rag.retrieval_mode",
+                    valid=", ".join(_VALID_RETRIEVAL_MODES),
+                    value=self.retrieval_mode,
+                )
+            )
+        _require_positive(self.max_chunks_per_source, "rag.max_chunks_per_source")
+        if self.mmr_diversity is not None:
+            _validate_range(self.mmr_diversity, "rag.mmr_diversity", 0.0, 1.0)
+        if self.neighbor_window < 0:
+            raise ValueError(
+                _(
+                    "Setting '{field}' must be greater than or equal to 0, got {value}",
+                    field="rag.neighbor_window",
+                    value=self.neighbor_window,
+                )
+            )
 
 
 @with_config(_FORBID_EXTRA)
@@ -275,6 +316,7 @@ class SubAgentSettings:
     context_window: StrictInt | StrictStr = 0
     mcp_servers: list[SubAgentMCPServer] = field(default_factory=list)
     interrupt_on: dict[StrictStr, StrictBool | list[StrictStr]] = field(default_factory=dict)
+    use_rag: StrictBool = False
 
     def __post_init__(self) -> None:
         label = f"subagents[{self.name}].interrupt_on" if self.name else "subagents[].interrupt_on"

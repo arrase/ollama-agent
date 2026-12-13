@@ -22,6 +22,7 @@ dependencies = [
     "ollama==0.6.5",
     "textual==8.2.8",
     "qdrant-client==1.20.0",
+    "pypdf==7.3.1",
     "rich==15.0.0",
     "jinja2==3.1.6",
     "httpx>=0.29.0",

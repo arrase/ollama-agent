@@ -57,6 +57,7 @@ IMMEDIATE_COMMANDS: frozenset[tuple[str, str]] = frozenset(
         (CMD_RAG, "status"),
         (CMD_RAG, "list"),
         (CMD_RAG, "create"),
+        (CMD_RAG, "files"),
         (CMD_MCP, ""),
         (CMD_MCP, "list"),
         (CMD_MCP, "status"),
@@ -150,6 +151,8 @@ def _build_subcommands(_locale: str) -> Mapping[str, tuple[tuple[str, str], ...]
                 ("load", _("Load a RAG database")),
                 ("unload", _("Unload active RAG database")),
                 ("add", _("Add file or directory to RAG")),
+                ("files", _("List indexed files in active RAG database")),
+                ("remove", _("Remove an indexed file from active RAG database")),
             ),
             CMD_MCP: (
                 ("list", mcp_list_desc),

@@ -211,6 +211,18 @@ def _add_rag_subcommands(subparsers: argparse._SubParsersAction[argparse.Argumen
         action="store_true",
         help=_("Treat path as directory and add all files recursively"),
     )
+    rag_add.add_argument(
+        "--prune",
+        action="store_true",
+        help=_("Remove indexed files that no longer exist under the directory (requires --dir)"),
+    )
+
+    rag_files = rag_sub.add_parser("files", help=_("List indexed files in a RAG database"))
+    rag_files.add_argument("database", type=str, help=_("Name of the RAG database"))
+
+    rag_remove = rag_sub.add_parser("remove", help=_("Remove an indexed file from a RAG database"))
+    rag_remove.add_argument("database", type=str, help=_("Name of the RAG database"))
+    rag_remove.add_argument("path", type=str, help=_("Indexed file path to remove"))
 
 
 def _add_skill_subcommands(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
