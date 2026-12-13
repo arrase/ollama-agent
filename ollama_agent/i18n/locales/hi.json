@@ -517,7 +517,6 @@
   "--prune requires --dir.": "--prune के लिए --dir आवश्यक है।",
   "Added {added} files (unchanged: {unchanged}, skipped: {skipped}, failed: {failed}, pruned: {pruned})": "{added} फ़ाइलें जोड़ी गईं (अपरिवर्तित: {unchanged}, छोड़ी गईं: {skipped}, विफल: {failed}, हटाई गईं: {pruned})",
   "Cannot create database synchronously with embedding_dims='auto'; use acreate_database.": "embedding_dims='auto' के साथ डेटाबेस को सिंक्रोनस रूप से नहीं बनाया जा सकता; acreate_database का उपयोग करें।",
-  "Configured embedding_dims ({configured}) exceeds native dimensions ({native}) for model '{model}'.": "कॉन्फ़िगर किया गया embedding_dims ({configured}) मॉडल '{model}' के मूल आयामों ({native}) से अधिक है।",
   "Could not detect embedding dimensions for model '{model}'. Set rag.embedding_dims explicitly.": "मॉडल '{model}' के लिए एम्बेडिंग आयाम का पता नहीं लगाया जा सका। rag.embedding_dims को स्पष्ट रूप से सेट करें।",
   "Database '{name}' expects {stored}-dimensional vectors, but rag.embedding_dims is {configured}.": "डेटाबेस '{name}' को {stored}-आयामी वेक्टर की अपेक्षा है, लेकिन rag.embedding_dims {configured} है।",
   "Database '{name}' was created with '{stored}', but current embedder_model is '{configured}'. Search quality may degrade; consider re-indexing.": "डेटाबेस '{name}' को '{stored}' के साथ बनाया गया था, लेकिन वर्तमान embedder_model '{configured}' है। खोज की गुणवत्ता घट सकती है; पुनः इंडेक्स करने पर विचार करें।",
@@ -551,5 +550,6 @@
   "PDF has too many pages: {path} ({pages} pages, limit is {max_pages})": "PDF में बहुत अधिक पृष्ठ हैं: {path} ({pages} पृष्ठ, सीमा {max_pages} है)",
   "RAG": "RAG",
   "top_k must be between 1 and {max_top_k}, got {top_k}": "top_k 1 और {max_top_k} के बीच होना चाहिए, प्राप्त {top_k}",
-  "yes": "हाँ"
+  "yes": "हाँ",
+  "Database '{name}' was created with different embedding prefixes than the current configuration. Search quality may degrade; consider re-indexing.": "डेटाबेस '{name}' वर्तमान कॉन्फ़िगरेशन से भिन्न एम्बेडिंग उपसर्गों के साथ बनाया गया था। खोज की गुणवत्ता घट सकती है; पुनः इंडेक्स करने पर विचार करें।"
 }

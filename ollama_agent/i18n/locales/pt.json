@@ -517,7 +517,6 @@
   "--prune requires --dir.": "--prune requer --dir.",
   "Added {added} files (unchanged: {unchanged}, skipped: {skipped}, failed: {failed}, pruned: {pruned})": "Adicionados {added} arquivos (inalterados: {unchanged}, ignorados: {skipped}, falharam: {failed}, removidos: {pruned})",
   "Cannot create database synchronously with embedding_dims='auto'; use acreate_database.": "Não é possível criar o banco de dados de forma síncrona com embedding_dims='auto'; use acreate_database.",
-  "Configured embedding_dims ({configured}) exceeds native dimensions ({native}) for model '{model}'.": "O embedding_dims configurado ({configured}) excede as dimensões nativas ({native}) do modelo '{model}'.",
   "Could not detect embedding dimensions for model '{model}'. Set rag.embedding_dims explicitly.": "Não foi possível detectar as dimensões de embedding para o modelo '{model}'. Defina rag.embedding_dims explicitamente.",
   "Database '{name}' expects {stored}-dimensional vectors, but rag.embedding_dims is {configured}.": "O banco de dados '{name}' espera vetores de {stored} dimensões, mas rag.embedding_dims é {configured}.",
   "Database '{name}' was created with '{stored}', but current embedder_model is '{configured}'. Search quality may degrade; consider re-indexing.": "O banco de dados '{name}' foi criado com '{stored}', mas o embedder_model atual é '{configured}'. A qualidade da busca pode diminuir; considere reindexar.",
@@ -551,5 +550,6 @@
   "PDF has too many pages: {path} ({pages} pages, limit is {max_pages})": "O PDF tem páginas demais: {path} ({pages} páginas, o limite é {max_pages})",
   "RAG": "RAG",
   "top_k must be between 1 and {max_top_k}, got {top_k}": "top_k deve estar entre 1 e {max_top_k}, obtido {top_k}",
-  "yes": "sim"
+  "yes": "sim",
+  "Database '{name}' was created with different embedding prefixes than the current configuration. Search quality may degrade; consider re-indexing.": "O banco de dados '{name}' foi criado com prefixos de embedding diferentes da configuração atual. A qualidade da busca pode diminuir; considere reindexar."
 }

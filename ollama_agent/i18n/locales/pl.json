@@ -517,7 +517,6 @@
   "--prune requires --dir.": "--prune wymaga --dir.",
   "Added {added} files (unchanged: {unchanged}, skipped: {skipped}, failed: {failed}, pruned: {pruned})": "Dodano {added} plików (bez zmian: {unchanged}, pominięto: {skipped}, nieudane: {failed}, usunięto: {pruned})",
   "Cannot create database synchronously with embedding_dims='auto'; use acreate_database.": "Nie można utworzyć bazy danych synchronicznie z embedding_dims='auto'; użyj acreate_database.",
-  "Configured embedding_dims ({configured}) exceeds native dimensions ({native}) for model '{model}'.": "Skonfigurowane embedding_dims ({configured}) przekracza natywną liczbę wymiarów ({native}) modelu '{model}'.",
   "Could not detect embedding dimensions for model '{model}'. Set rag.embedding_dims explicitly.": "Nie udało się wykryć wymiarów embeddingu dla modelu '{model}'. Ustaw rag.embedding_dims jawnie.",
   "Database '{name}' expects {stored}-dimensional vectors, but rag.embedding_dims is {configured}.": "Baza danych '{name}' oczekuje wektorów {stored}-wymiarowych, ale rag.embedding_dims wynosi {configured}.",
   "Database '{name}' was created with '{stored}', but current embedder_model is '{configured}'. Search quality may degrade; consider re-indexing.": "Baza danych '{name}' została utworzona za pomocą '{stored}', ale bieżący embedder_model to '{configured}'. Jakość wyszukiwania może się pogorszyć; rozważ ponowne indeksowanie.",
@@ -551,5 +550,6 @@
   "PDF has too many pages: {path} ({pages} pages, limit is {max_pages})": "Plik PDF ma zbyt wiele stron: {path} ({pages} stron, limit wynosi {max_pages})",
   "RAG": "RAG",
   "top_k must be between 1 and {max_top_k}, got {top_k}": "top_k musi mieścić się między 1 a {max_top_k}, otrzymano {top_k}",
-  "yes": "tak"
+  "yes": "tak",
+  "Database '{name}' was created with different embedding prefixes than the current configuration. Search quality may degrade; consider re-indexing.": "Baza danych '{name}' została utworzona z innymi prefiksami embeddingu niż w bieżącej konfiguracji. Jakość wyszukiwania może się pogorszyć; rozważ ponowne indeksowanie."
 }

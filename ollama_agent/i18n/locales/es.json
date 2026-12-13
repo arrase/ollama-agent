@@ -517,7 +517,6 @@
   "--prune requires --dir.": "--prune requiere --dir.",
   "Added {added} files (unchanged: {unchanged}, skipped: {skipped}, failed: {failed}, pruned: {pruned})": "Añadidos {added} archivos (sin cambios: {unchanged}, omitidos: {skipped}, fallidos: {failed}, depurados: {pruned})",
   "Cannot create database synchronously with embedding_dims='auto'; use acreate_database.": "No se puede crear la base de datos de forma síncrona con embedding_dims='auto'; usa acreate_database.",
-  "Configured embedding_dims ({configured}) exceeds native dimensions ({native}) for model '{model}'.": "El valor configurado de embedding_dims ({configured}) supera las dimensiones nativas ({native}) del modelo '{model}'.",
   "Could not detect embedding dimensions for model '{model}'. Set rag.embedding_dims explicitly.": "No se pudieron detectar las dimensiones de embedding para el modelo '{model}'. Configura rag.embedding_dims explícitamente.",
   "Database '{name}' expects {stored}-dimensional vectors, but rag.embedding_dims is {configured}.": "La base de datos '{name}' espera vectores de {stored} dimensiones, pero rag.embedding_dims es {configured}.",
   "Database '{name}' was created with '{stored}', but current embedder_model is '{configured}'. Search quality may degrade; consider re-indexing.": "La base de datos '{name}' se creó con '{stored}', pero el embedder_model actual es '{configured}'. La calidad de búsqueda puede degradarse; considera reindexar.",
@@ -551,5 +550,6 @@
   "PDF has too many pages: {path} ({pages} pages, limit is {max_pages})": "El PDF tiene demasiadas páginas: {path} ({pages} páginas, el límite es {max_pages})",
   "RAG": "RAG",
   "top_k must be between 1 and {max_top_k}, got {top_k}": "top_k debe estar entre 1 y {max_top_k}, obtenido {top_k}",
-  "yes": "sí"
+  "yes": "sí",
+  "Database '{name}' was created with different embedding prefixes than the current configuration. Search quality may degrade; consider re-indexing.": "La base de datos '{name}' se creó con prefijos de embedding diferentes a la configuración actual. La calidad de búsqueda puede degradarse; considera reindexar."
 }

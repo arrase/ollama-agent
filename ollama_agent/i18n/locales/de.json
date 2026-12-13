@@ -517,7 +517,6 @@
   "--prune requires --dir.": "--prune erfordert --dir.",
   "Added {added} files (unchanged: {unchanged}, skipped: {skipped}, failed: {failed}, pruned: {pruned})": "{added} Dateien hinzugefügt (unverändert: {unchanged}, übersprungen: {skipped}, fehlgeschlagen: {failed}, bereinigt: {pruned})",
   "Cannot create database synchronously with embedding_dims='auto'; use acreate_database.": "Datenbank kann mit embedding_dims='auto' nicht synchron erstellt werden; verwenden Sie acreate_database.",
-  "Configured embedding_dims ({configured}) exceeds native dimensions ({native}) for model '{model}'.": "Konfiguriertes embedding_dims ({configured}) überschreitet die nativen Dimensionen ({native}) für Modell '{model}'.",
   "Could not detect embedding dimensions for model '{model}'. Set rag.embedding_dims explicitly.": "Einbettungsdimensionen für Modell '{model}' konnten nicht ermittelt werden. Legen Sie rag.embedding_dims explizit fest.",
   "Database '{name}' expects {stored}-dimensional vectors, but rag.embedding_dims is {configured}.": "Datenbank '{name}' erwartet {stored}-dimensionale Vektoren, aber rag.embedding_dims ist {configured}.",
   "Database '{name}' was created with '{stored}', but current embedder_model is '{configured}'. Search quality may degrade; consider re-indexing.": "Datenbank '{name}' wurde mit '{stored}' erstellt, aber das aktuelle embedder_model ist '{configured}'. Die Suchqualität kann abnehmen; erwägen Sie eine Neuindexierung.",
@@ -551,5 +550,6 @@
   "PDF has too many pages: {path} ({pages} pages, limit is {max_pages})": "PDF hat zu viele Seiten: {path} ({pages} Seiten, Limit ist {max_pages})",
   "RAG": "RAG",
   "top_k must be between 1 and {max_top_k}, got {top_k}": "top_k muss zwischen 1 und {max_top_k} liegen, erhalten {top_k}",
-  "yes": "ja"
+  "yes": "ja",
+  "Database '{name}' was created with different embedding prefixes than the current configuration. Search quality may degrade; consider re-indexing.": "Datenbank '{name}' wurde mit anderen Einbettungspräfixen als in der aktuellen Konfiguration erstellt. Die Suchqualität kann abnehmen; erwägen Sie eine Neuindexierung."
 }

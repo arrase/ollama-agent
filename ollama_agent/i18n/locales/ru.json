@@ -517,7 +517,6 @@
   "--prune requires --dir.": "--prune требует --dir.",
   "Added {added} files (unchanged: {unchanged}, skipped: {skipped}, failed: {failed}, pruned: {pruned})": "Добавлено файлов: {added} (без изменений: {unchanged}, пропущено: {skipped}, с ошибкой: {failed}, удалено: {pruned})",
   "Cannot create database synchronously with embedding_dims='auto'; use acreate_database.": "Невозможно создать базу данных синхронно при embedding_dims='auto'; используйте acreate_database.",
-  "Configured embedding_dims ({configured}) exceeds native dimensions ({native}) for model '{model}'.": "Заданное значение embedding_dims ({configured}) превышает исходную размерность ({native}) для модели '{model}'.",
   "Could not detect embedding dimensions for model '{model}'. Set rag.embedding_dims explicitly.": "Не удалось определить размерность эмбеддинга для модели '{model}'. Задайте rag.embedding_dims явно.",
   "Database '{name}' expects {stored}-dimensional vectors, but rag.embedding_dims is {configured}.": "База данных '{name}' ожидает {stored}-мерные векторы, но rag.embedding_dims равно {configured}.",
   "Database '{name}' was created with '{stored}', but current embedder_model is '{configured}'. Search quality may degrade; consider re-indexing.": "База данных '{name}' была создана с помощью '{stored}', но текущая модель embedder_model — '{configured}'. Качество поиска может снизиться; рекомендуется переиндексация.",
@@ -551,5 +550,6 @@
   "PDF has too many pages: {path} ({pages} pages, limit is {max_pages})": "В PDF слишком много страниц: {path} ({pages} стр., лимит {max_pages})",
   "RAG": "RAG",
   "top_k must be between 1 and {max_top_k}, got {top_k}": "top_k должно быть между 1 и {max_top_k}, получено {top_k}",
-  "yes": "да"
+  "yes": "да",
+  "Database '{name}' was created with different embedding prefixes than the current configuration. Search quality may degrade; consider re-indexing.": "База данных '{name}' была создана с префиксами эмбеддингов, отличными от текущей конфигурации. Качество поиска может снизиться; рекомендуется переиндексация."
 }

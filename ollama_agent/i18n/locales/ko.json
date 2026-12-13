@@ -517,7 +517,6 @@
   "--prune requires --dir.": "--prune은 --dir과 함께 사용해야 합니다.",
   "Added {added} files (unchanged: {unchanged}, skipped: {skipped}, failed: {failed}, pruned: {pruned})": "{added}개 파일 추가됨 (변경 없음: {unchanged}, 건너뜀: {skipped}, 실패: {failed}, 정리됨: {pruned})",
   "Cannot create database synchronously with embedding_dims='auto'; use acreate_database.": "embedding_dims='auto'로 데이터베이스를 동기적으로 생성할 수 없습니다. acreate_database를 사용하세요.",
-  "Configured embedding_dims ({configured}) exceeds native dimensions ({native}) for model '{model}'.": "설정된 embedding_dims({configured})가 모델 '{model}'의 기본 차원({native})을 초과합니다.",
   "Could not detect embedding dimensions for model '{model}'. Set rag.embedding_dims explicitly.": "모델 '{model}'의 임베딩 차원을 감지하지 못했습니다. rag.embedding_dims를 명시적으로 설정하세요.",
   "Database '{name}' expects {stored}-dimensional vectors, but rag.embedding_dims is {configured}.": "데이터베이스 '{name}'은(는) {stored}차원 벡터를 예상하지만 rag.embedding_dims는 {configured}입니다.",
   "Database '{name}' was created with '{stored}', but current embedder_model is '{configured}'. Search quality may degrade; consider re-indexing.": "데이터베이스 '{name}'은(는) '{stored}'로 생성되었지만 현재 embedder_model은 '{configured}'입니다. 검색 품질이 저하될 수 있으므로 재인덱싱을 고려하세요.",
@@ -551,5 +550,6 @@
   "PDF has too many pages: {path} ({pages} pages, limit is {max_pages})": "PDF 페이지가 너무 많습니다: {path} ({pages}페이지, 제한은 {max_pages})",
   "RAG": "RAG",
   "top_k must be between 1 and {max_top_k}, got {top_k}": "top_k는 1에서 {max_top_k} 사이여야 합니다. 입력값: {top_k}",
-  "yes": "예"
+  "yes": "예",
+  "Database '{name}' was created with different embedding prefixes than the current configuration. Search quality may degrade; consider re-indexing.": "데이터베이스 '{name}'은(는) 현재 설정과 다른 임베딩 접두사로 생성되었습니다. 검색 품질이 저하될 수 있으므로 재인덱싱을 고려하세요."
 }

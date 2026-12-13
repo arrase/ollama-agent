@@ -20,7 +20,6 @@ import pytest
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
-from ollama_agent.rag.embeddings import ResolvedEmbeddingSpec
 from ollama_agent.rag.manager import RAGManager
 from ollama_agent.settings import RAGSettings
 
@@ -1016,14 +1015,11 @@ def eval_env(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_EvalEnv]:
         retrieval_mode="hybrid",
         max_chunks_per_source=2,
         neighbor_window=0,
+        query_prefix="task: search result | query: {text}",
+        document_prefix="title: {title} | text: {text}",
     )
     manager = RAGManager(settings)
     embedder = _SyntheticOllamaClient()
-    manager._embedding_spec = ResolvedEmbeddingSpec(
-        effective_dims=_EMBEDDING_DIMS,
-        native_dims=_EMBEDDING_DIMS,
-        request_dimensions=None,
-    )
     manager._ollama_client = cast(ollama.AsyncClient, embedder)
 
     async def _setup() -> dict[str, Any]:

@@ -517,7 +517,6 @@
   "--prune requires --dir.": "--prune richiede --dir.",
   "Added {added} files (unchanged: {unchanged}, skipped: {skipped}, failed: {failed}, pruned: {pruned})": "Aggiunti {added} file (invariati: {unchanged}, ignorati: {skipped}, non riusciti: {failed}, rimossi: {pruned})",
   "Cannot create database synchronously with embedding_dims='auto'; use acreate_database.": "Impossibile creare il database in modo sincrono con embedding_dims='auto'; usare acreate_database.",
-  "Configured embedding_dims ({configured}) exceeds native dimensions ({native}) for model '{model}'.": "Il valore configurato embedding_dims ({configured}) supera le dimensioni native ({native}) del modello '{model}'.",
   "Could not detect embedding dimensions for model '{model}'. Set rag.embedding_dims explicitly.": "Impossibile rilevare le dimensioni dell'embedding per il modello '{model}'. Impostare rag.embedding_dims esplicitamente.",
   "Database '{name}' expects {stored}-dimensional vectors, but rag.embedding_dims is {configured}.": "Il database '{name}' prevede vettori a {stored} dimensioni, ma rag.embedding_dims è {configured}.",
   "Database '{name}' was created with '{stored}', but current embedder_model is '{configured}'. Search quality may degrade; consider re-indexing.": "Il database '{name}' è stato creato con '{stored}', ma l'embedder_model attuale è '{configured}'. La qualità della ricerca potrebbe peggiorare; valutare la reindicizzazione.",
@@ -551,5 +550,6 @@
   "PDF has too many pages: {path} ({pages} pages, limit is {max_pages})": "Il PDF ha troppe pagine: {path} ({pages} pagine, il limite è {max_pages})",
   "RAG": "RAG",
   "top_k must be between 1 and {max_top_k}, got {top_k}": "top_k deve essere compreso tra 1 e {max_top_k}, ottenuto {top_k}",
-  "yes": "sì"
+  "yes": "sì",
+  "Database '{name}' was created with different embedding prefixes than the current configuration. Search quality may degrade; consider re-indexing.": "Il database '{name}' è stato creato con prefissi di embedding diversi dalla configurazione attuale. La qualità della ricerca potrebbe peggiorare; valutare la reindicizzazione."
 }

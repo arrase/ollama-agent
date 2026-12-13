@@ -45,11 +45,9 @@ from .documents import (
 )
 from .embeddings import (
     EmbeddingPrefixes,
-    ResolvedEmbeddingSpec,
     format_document_text,
     format_query_text,
     resolve_embedding_prefixes,
-    resolve_embedding_spec,
 )
 from .errors import RAGError
 from .retrieval import (
@@ -79,6 +77,11 @@ _EMBEDDING_BATCH_SIZE = 100
 _SCROLL_BATCH_SIZE = 256
 _SCHEMA_VERSION = 2
 _LOG_FAILED_INDEX = "Failed to index %s: %s"
+_EMBED_ERR_MSG = "Failed to generate embeddings: {e}"
+_DETECT_DIMS_ERR_MSG = "Could not detect embedding dimensions for model '{model}'. Set rag.embedding_dims explicitly."
+_META_EMBEDDER_MODEL = "embedder_model"
+_META_QUERY_PREFIX = "query_prefix"
+_META_DOCUMENT_PREFIX = "document_prefix"
 _TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
     httpx.ConnectError,
     httpx.TimeoutException,
@@ -113,6 +116,10 @@ def _is_transport_error(exc: BaseException) -> bool:
     return False
 
 
+class _DimensionMismatchError(RAGError):
+    """Raised when an embedding model's vector dimensionality mismatches the loaded collection."""
+
+
 class RAGManager:
     """Manages RAG databases with Qdrant vector storage."""
 
@@ -122,7 +129,6 @@ class RAGManager:
         "_collection_metadata",
         "_collection_vector_size",
         "_current_db",
-        "_embedding_spec",
         "_manifest_cache",
         "_model_mismatch_warning",
         "_ollama_client",
@@ -144,11 +150,9 @@ class RAGManager:
         # hold an httpx connection pool open.
         self._ollama_client: ollama.AsyncClient | None = None
         self._prefixes: EmbeddingPrefixes = resolve_embedding_prefixes(
-            settings.embedder_model,
-            query_prefix=settings.query_prefix,
-            document_prefix=settings.document_prefix,
+            settings.query_prefix,
+            settings.document_prefix,
         )
-        self._embedding_spec: ResolvedEmbeddingSpec | None = None
         self._collection_metadata: dict[str, Any] = {}
         self._collection_vector_size: int | None = None
         self._model_mismatch_warning: str | None = None
@@ -168,15 +172,23 @@ class RAGManager:
             self._ollama_client = create_ollama_async_client(self.settings.embedder_base_url)
         return self._ollama_client
 
-    async def _get_embedding_spec(self) -> ResolvedEmbeddingSpec:
-        """Resolve and cache effective embedding dimensions and optional Matryoshka truncation."""
-        if self._embedding_spec is None:
-            self._embedding_spec = await resolve_embedding_spec(
-                self.settings.embedder_model,
-                self.settings.embedder_base_url,
-                self.settings.embedding_dims,
+    @property
+    def _request_dimensions(self) -> int | None:
+        """Return explicit embedding dimensions for Matryoshka truncation, or ``None`` for ``auto``."""
+        return self.settings.embedding_dims if isinstance(self.settings.embedding_dims, int) else None
+
+    async def _probe_embedding_dims(self) -> int:
+        """Probe Ollama /api/embed once to detect the model's native output vector dimensions."""
+        try:
+            response = await self._embedder().embed(
+                model=self.settings.embedder_model,
+                input="probe",
             )
-        return self._embedding_spec
+        except Exception as e:
+            raise RAGError(_(_EMBED_ERR_MSG, e=e)) from e
+        if not response.embeddings or not response.embeddings[0]:
+            raise RAGError(_(_DETECT_DIMS_ERR_MSG, model=self.settings.embedder_model))
+        return len(response.embeddings[0])
 
     @property
     def current_database(self) -> str | None:
@@ -185,7 +197,7 @@ class RAGManager:
 
     @property
     def model_mismatch_warning(self) -> str | None:
-        """Return any embedder model mismatch warning for the loaded database."""
+        """Return any embedder model or prefix mismatch warning for the loaded database."""
         return self._model_mismatch_warning
 
     @property
@@ -217,12 +229,12 @@ class RAGManager:
         """Build persisted collection metadata for a newly created database."""
         return {
             "schema_version": _SCHEMA_VERSION,
-            "embedder_model": self.settings.embedder_model,
+            _META_EMBEDDER_MODEL: self.settings.embedder_model,
             "embedding_dims": dims,
             "chunk_size": self.settings.chunk_size,
             "chunk_overlap": self.settings.chunk_overlap,
-            "query_prefix": self._prefixes.query_template,
-            "document_prefix": self._prefixes.document_template,
+            _META_QUERY_PREFIX: self._prefixes.query_template,
+            _META_DOCUMENT_PREFIX: self._prefixes.document_template,
         }
 
     def _metadata_needs_refresh(self) -> bool:
@@ -231,11 +243,11 @@ class RAGManager:
         if not meta or self._collection_vector_size is None:
             return False
         return (
-            meta.get("embedder_model") != self.settings.embedder_model
+            meta.get(_META_EMBEDDER_MODEL) != self.settings.embedder_model
             or meta.get("chunk_size") != self.settings.chunk_size
             or meta.get("chunk_overlap") != self.settings.chunk_overlap
-            or meta.get("query_prefix") != self._prefixes.query_template
-            or meta.get("document_prefix") != self._prefixes.document_template
+            or meta.get(_META_QUERY_PREFIX) != self._prefixes.query_template
+            or meta.get(_META_DOCUMENT_PREFIX) != self._prefixes.document_template
         )
 
     def _maybe_refresh_collection_metadata(self, client: QdrantClient) -> None:
@@ -345,7 +357,7 @@ class RAGManager:
         if self._db_path(name).exists():
             raise RAGError(_("Database '{name}' already exists", name=name))
         if self.settings.embedding_dims == "auto":
-            dims = (await self._get_embedding_spec()).effective_dims
+            dims = await self._probe_embedding_dims()
         else:
             dims = self.settings.embedding_dims
         return await asyncio.to_thread(self.create_database, name, embedding_dims=dims)
@@ -369,6 +381,44 @@ class RAGManager:
     async def adelete_database(self, name: str) -> None:
         """Delete a RAG database without blocking the event loop."""
         await asyncio.to_thread(self.delete_database, name)
+
+    def _check_metadata_mismatch(self, metadata: dict[str, Any], name: str) -> str | None:
+        """Return a localized warning if persisted embedder model or prefixes diverge from config."""
+        stored_model = metadata.get(_META_EMBEDDER_MODEL)
+        if isinstance(stored_model, str) and stored_model and stored_model != self.settings.embedder_model:
+            logger.warning(
+                "RAG database '%s' model mismatch: stored=%s configured=%s",
+                name,
+                stored_model,
+                self.settings.embedder_model,
+            )
+            return _(
+                "Database '{name}' was created with '{stored}', but current embedder_model is '{configured}'. "
+                "Search quality may degrade; consider re-indexing.",
+                name=name,
+                stored=stored_model,
+                configured=self.settings.embedder_model,
+            )
+
+        stored_query = metadata.get(_META_QUERY_PREFIX)
+        stored_doc = metadata.get(_META_DOCUMENT_PREFIX)
+        query_mismatch = isinstance(stored_query, str) and stored_query != self._prefixes.query_template
+        doc_mismatch = isinstance(stored_doc, str) and stored_doc != self._prefixes.document_template
+        if query_mismatch or doc_mismatch:
+            logger.warning(
+                "RAG database '%s' prefix mismatch: stored=(%r, %r) configured=(%r, %r)",
+                name,
+                stored_query,
+                stored_doc,
+                self._prefixes.query_template,
+                self._prefixes.document_template,
+            )
+            return _(
+                "Database '{name}' was created with different embedding prefixes than the current configuration. "
+                "Search quality may degrade; consider re-indexing.",
+                name=name,
+            )
+        return None
 
     def _prepare_loaded_client(self, client: QdrantClient, name: str) -> tuple[dict[str, Any], str | None, int | None]:
         """Ensure BM25 text index exists and validate collection dimensions and metadata."""
@@ -400,22 +450,7 @@ class RAGManager:
 
         raw_meta = info.config.metadata
         metadata: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, dict) else {}
-        warning: str | None = None
-        stored_model = metadata.get("embedder_model")
-        if isinstance(stored_model, str) and stored_model and stored_model != self.settings.embedder_model:
-            warning = _(
-                "Database '{name}' was created with '{stored}', but current embedder_model is '{configured}'. "
-                "Search quality may degrade; consider re-indexing.",
-                name=name,
-                stored=stored_model,
-                configured=self.settings.embedder_model,
-            )
-            logger.warning(
-                "RAG database '%s' model mismatch: stored=%s configured=%s",
-                name,
-                stored_model,
-                self.settings.embedder_model,
-            )
+        warning = self._check_metadata_mismatch(metadata, name)
         return metadata, warning, vector_size
 
     def load_database(self, name: str) -> None:
@@ -640,6 +675,7 @@ class RAGManager:
         if not force:
             existing_hash, existing_count = await asyncio.to_thread(self._get_source_state, client, source)
             if existing_hash == doc.file_hash:
+                await asyncio.to_thread(self._maybe_refresh_collection_metadata, client)
                 logger.debug("Skipped unchanged RAG file: %s (%d chunks)", path.name, existing_count)
                 return {"file": source, "chunks": existing_count, "unchanged": True}
 
@@ -690,7 +726,7 @@ class RAGManager:
         try:
             embeddings = await self._embed_documents(embed_items)
         except RAGError as e:
-            if len(pending_files) > 1 and not _is_transport_error(e):
+            if len(pending_files) > 1 and not _is_transport_error(e) and not isinstance(e, _DimensionMismatchError):
                 logger.warning(
                     "Batch embedding of %d files failed (%s); retrying each file individually",
                     len(pending_files),
@@ -872,7 +908,7 @@ class RAGManager:
         if prune and not results["truncated"]:
             results["pruned"] = await self._prune_removed_sources(client, path, existing_hashes, seen_sources)
 
-        if not results["truncated"] and (results["added"] > 0 or results["pruned"] > 0):
+        if not results["truncated"]:
             await asyncio.to_thread(self._maybe_refresh_collection_metadata, client)
 
         return results
@@ -1036,43 +1072,62 @@ class RAGManager:
         formatted = format_query_text(query, self._prefixes)
         return (await self._embed_texts([formatted]))[0]
 
+    def _validate_embed_batch(
+        self,
+        embeddings: list[list[float]],
+        expected_count: int,
+        expected_dim: int | None,
+        offset: int,
+    ) -> int:
+        """Validate a batch of embedding vectors and return the expected dimensionality."""
+        if len(embeddings) != expected_count:
+            validate_embeddings_batch(embeddings, expected_count, 0, offset)
+
+        collection_size = self._collection_vector_size
+        if collection_size is not None:
+            if len(embeddings[0]) != collection_size:
+                raise _DimensionMismatchError(
+                    _(
+                        "Database '{name}' expects {stored}-dimensional vectors, "
+                        "but model '{model}' produces {actual}-dimensional vectors.",
+                        name=self._current_db or "",
+                        stored=collection_size,
+                        model=self.settings.embedder_model,
+                        actual=len(embeddings[0]),
+                    )
+                )
+            resolved_dim = collection_size
+        elif expected_dim is None:
+            if not embeddings[0]:
+                raise RAGError(_(_DETECT_DIMS_ERR_MSG, model=self.settings.embedder_model))
+            resolved_dim = len(embeddings[0])
+        else:
+            resolved_dim = expected_dim
+
+        validate_embeddings_batch(embeddings, expected_count, resolved_dim, offset)
+        return resolved_dim
+
     async def _embed_texts(self, texts: list[str]) -> list[list[float]]:
         """Generate and validate embeddings for *texts* in batches using Ollama."""
         if not texts:
             return []
-        spec = await self._get_embedding_spec()
-        if self._collection_vector_size is not None and spec.effective_dims != self._collection_vector_size:
-            raise RAGError(
-                _(
-                    "Database '{name}' expects {stored}-dimensional vectors, "
-                    "but model '{model}' produces {actual}-dimensional vectors.",
-                    name=self._current_db or "",
-                    stored=self._collection_vector_size,
-                    model=self.settings.embedder_model,
-                    actual=spec.effective_dims,
-                )
-            )
+        request_dims = self._request_dimensions
+        expected_dim: int | None = request_dims
         all_embeddings: list[list[float]] = []
 
         for offset in range(0, len(texts), _EMBEDDING_BATCH_SIZE):
             batch_texts = texts[offset : offset + _EMBEDDING_BATCH_SIZE]
             try:
-                if spec.request_dimensions is not None:
-                    response = await self._embedder().embed(
-                        model=self.settings.embedder_model,
-                        input=batch_texts,
-                        dimensions=spec.request_dimensions,
-                    )
-                else:
-                    response = await self._embedder().embed(
-                        model=self.settings.embedder_model,
-                        input=batch_texts,
-                    )
+                response = await self._embedder().embed(
+                    model=self.settings.embedder_model,
+                    input=batch_texts,
+                    dimensions=request_dims,
+                )
             except Exception as e:
-                raise RAGError(_("Failed to generate embeddings: {e}", e=e)) from e
+                raise RAGError(_(_EMBED_ERR_MSG, e=e)) from e
 
             embeddings: list[list[float]] = [list(vec) for vec in response.embeddings]
-            validate_embeddings_batch(embeddings, len(batch_texts), spec.effective_dims, offset)
+            expected_dim = self._validate_embed_batch(embeddings, len(batch_texts), expected_dim, offset)
             all_embeddings.extend(embeddings)
 
         return all_embeddings

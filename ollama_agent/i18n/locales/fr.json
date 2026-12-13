@@ -517,7 +517,6 @@
   "--prune requires --dir.": "--prune nécessite --dir.",
   "Added {added} files (unchanged: {unchanged}, skipped: {skipped}, failed: {failed}, pruned: {pruned})": "{added} fichiers ajoutés (inchangés : {unchanged}, ignorés : {skipped}, échoués : {failed}, nettoyés : {pruned})",
   "Cannot create database synchronously with embedding_dims='auto'; use acreate_database.": "Impossible de créer la base de données de manière synchrone avec embedding_dims='auto' ; utilisez acreate_database.",
-  "Configured embedding_dims ({configured}) exceeds native dimensions ({native}) for model '{model}'.": "La valeur configurée embedding_dims ({configured}) dépasse les dimensions natives ({native}) du modèle '{model}'.",
   "Could not detect embedding dimensions for model '{model}'. Set rag.embedding_dims explicitly.": "Impossible de détecter les dimensions d'embedding pour le modèle '{model}'. Définissez rag.embedding_dims explicitement.",
   "Database '{name}' expects {stored}-dimensional vectors, but rag.embedding_dims is {configured}.": "La base de données '{name}' attend des vecteurs à {stored} dimensions, mais rag.embedding_dims vaut {configured}.",
   "Database '{name}' was created with '{stored}', but current embedder_model is '{configured}'. Search quality may degrade; consider re-indexing.": "La base de données '{name}' a été créée avec '{stored}', mais l'embedder_model actuel est '{configured}'. La qualité de recherche peut se dégrader ; envisagez une réindexation.",
@@ -551,5 +550,6 @@
   "PDF has too many pages: {path} ({pages} pages, limit is {max_pages})": "Le PDF contient trop de pages : {path} ({pages} pages, la limite est {max_pages})",
   "RAG": "RAG",
   "top_k must be between 1 and {max_top_k}, got {top_k}": "top_k doit être compris entre 1 et {max_top_k}, obtenu {top_k}",
-  "yes": "oui"
+  "yes": "oui",
+  "Database '{name}' was created with different embedding prefixes than the current configuration. Search quality may degrade; consider re-indexing.": "La base de données '{name}' a été créée avec des préfixes d'embedding différents de la configuration actuelle. La qualité de recherche peut se dégrader ; envisagez une réindexation."
 }

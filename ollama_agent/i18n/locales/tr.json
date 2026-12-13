@@ -517,7 +517,6 @@
   "--prune requires --dir.": "--prune için --dir gereklidir.",
   "Added {added} files (unchanged: {unchanged}, skipped: {skipped}, failed: {failed}, pruned: {pruned})": "{added} dosya eklendi (değişmeyen: {unchanged}, atlanan: {skipped}, başarısız: {failed}, temizlenen: {pruned})",
   "Cannot create database synchronously with embedding_dims='auto'; use acreate_database.": "embedding_dims='auto' ile veritabanı eşzamanlı olarak oluşturulamaz; acreate_database kullanın.",
-  "Configured embedding_dims ({configured}) exceeds native dimensions ({native}) for model '{model}'.": "Yapılandırılan embedding_dims ({configured}), '{model}' modelinin yerel boyutlarını ({native}) aşıyor.",
   "Could not detect embedding dimensions for model '{model}'. Set rag.embedding_dims explicitly.": "'{model}' modeli için gömme boyutları algılanamadı. rag.embedding_dims değerini açıkça ayarlayın.",
   "Database '{name}' expects {stored}-dimensional vectors, but rag.embedding_dims is {configured}.": "'{name}' veritabanı {stored} boyutlu vektörler bekliyor, ancak rag.embedding_dims değeri {configured}.",
   "Database '{name}' was created with '{stored}', but current embedder_model is '{configured}'. Search quality may degrade; consider re-indexing.": "'{name}' veritabanı '{stored}' ile oluşturuldu, ancak geçerli embedder_model '{configured}'. Arama kalitesi düşebilir; yeniden dizinlemeyi düşünün.",
@@ -551,5 +550,6 @@
   "PDF has too many pages: {path} ({pages} pages, limit is {max_pages})": "PDF çok fazla sayfa içeriyor: {path} ({pages} sayfa, sınır {max_pages})",
   "RAG": "RAG",
   "top_k must be between 1 and {max_top_k}, got {top_k}": "top_k değeri 1 ile {max_top_k} arasında olmalıdır, alınan {top_k}",
-  "yes": "evet"
+  "yes": "evet",
+  "Database '{name}' was created with different embedding prefixes than the current configuration. Search quality may degrade; consider re-indexing.": "'{name}' veritabanı geçerli yapılandırmadan farklı gömme önekleriyle oluşturuldu. Arama kalitesi düşebilir; yeniden dizinlemeyi düşünün."
 }

@@ -15,8 +15,6 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, NearestQuery, PointStruct, VectorParams
 
-from ollama_agent.core.models import ExtendedShowResponse
-from ollama_agent.rag.embeddings import ResolvedEmbeddingSpec
 from ollama_agent.rag.manager import (
     MAX_INDEXED_FILES,
     MAX_RAG_FILE_SIZE,
@@ -464,7 +462,6 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
         texts = [f"Text chunk {i}" for i in range(250)]
         mock_response = MagicMock(embeddings=[[0.1, 0.2, 0.3, 0.4]] * 100)
         mock_response_rem = MagicMock(embeddings=[[0.1, 0.2, 0.3, 0.4]] * 50)
-        self.manager._embedding_spec = ResolvedEmbeddingSpec(effective_dims=4, native_dims=4, request_dimensions=None)
         self.manager._ollama_client = AsyncMock()
         self.manager._ollama_client.embed.side_effect = [
             mock_response,
@@ -476,7 +473,7 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
         assert len(embeddings) == 250
         assert self.manager._ollama_client.embed.call_count == 3
         for call in self.manager._ollama_client.embed.call_args_list:
-            assert "dimensions" not in call.kwargs
+            assert call.kwargs["dimensions"] == 4
 
         # Empty list returns immediately without touching Ollama
         assert await self.manager._embed_texts([]) == []
@@ -492,6 +489,50 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
         self.manager._ollama_client.embed.return_value = MagicMock(embeddings=[[0.1, 0.2]])
         with pytest.raises(RAGError, match="dimension mismatch"):
             await self.manager._embed_texts(["a"])
+
+        # Auto dims without loaded DB passes dimensions=None, infers dims, and rejects empty/inconsistent vectors
+        auto_mgr = RAGManager(RAGSettings(rag_dir=str(self.rag_dir), embedding_dims="auto"))
+        auto_mgr._ollama_client = AsyncMock()
+        auto_mgr._ollama_client.embed.return_value = MagicMock(embeddings=[[0.1, 0.2, 0.3]])
+        inferred = await auto_mgr._embed_texts(["hello"])
+        assert inferred == [[0.1, 0.2, 0.3]]
+        assert auto_mgr._ollama_client.embed.call_args.kwargs["dimensions"] is None
+
+        auto_mgr._ollama_client.embed.return_value = MagicMock(embeddings=[[]])
+        with pytest.raises(RAGError, match="Could not detect embedding dimensions"):
+            await auto_mgr._embed_texts(["hello"])
+
+        auto_mgr._ollama_client.embed.return_value = MagicMock(embeddings=[[0.1, 0.2], [0.1, 0.2, 0.3]])
+        with pytest.raises(RAGError, match="dimension mismatch"):
+            await auto_mgr._embed_texts(["a", "b"])
+
+        # Auto dims + no loaded DB + wrong vector count
+        auto_mgr._ollama_client.embed.return_value = MagicMock(embeddings=[[0.1, 0.2, 0.3]])
+        with pytest.raises(RAGError, match="returned 1 vectors for 2 inputs"):
+            await auto_mgr._embed_texts(["a", "b"])
+
+        # Auto dims + multi-batch (>100 texts) where batch 2 changes dimensionality
+        auto_mgr._ollama_client.embed.side_effect = [
+            MagicMock(embeddings=[[0.1, 0.2, 0.3]] * 100),
+            MagicMock(embeddings=[[0.1, 0.2]] * 5),
+        ]
+        with pytest.raises(RAGError, match=r"text 100: got 2, expected 3"):
+            await auto_mgr._embed_texts([f"chunk {i}" for i in range(105)])
+
+        # Auto dims + loaded DB + wrong vector count and heterogeneous lengths within a batch
+        await self.manager.acreate_database("auto_batch_err_db")
+        try:
+            await auto_mgr.aload_database("auto_batch_err_db")
+            auto_mgr._ollama_client.embed.side_effect = None
+            auto_mgr._ollama_client.embed.return_value = MagicMock(embeddings=[[0.1] * 4])
+            with pytest.raises(RAGError, match="returned 1 vectors for 2 inputs"):
+                await auto_mgr._embed_texts(["a", "b"])
+
+            auto_mgr._ollama_client.embed.return_value = MagicMock(embeddings=[[0.1] * 4, [0.1] * 2])
+            with pytest.raises(RAGError, match=r"text 1: got 2, expected 4"):
+                await auto_mgr._embed_texts(["a", "b"])
+        finally:
+            await auto_mgr.aclose()
 
     async def test_add_directory_cap_counts_remaining_skipped_and_sets_truncated(self) -> None:
         sub_dir = self.rag_dir / "cap_dir"
@@ -620,8 +661,8 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
             await self.manager.aclose()
 
     async def test_auto_dims_acreate_database_and_matryoshka_passthrough(self) -> None:
-        """Real QdrantLocal test for embedding_dims='auto' detection and Matryoshka dimensions= pass-through."""
-        # 1. Auto-detect native dimensions (6) during acreate_database
+        """Real QdrantLocal test for embedding_dims='auto' probe and Matryoshka dimensions= pass-through."""
+        # 1. Auto-detect native dimensions (6) by probing /api/embed during acreate_database
         auto_mgr = RAGManager(
             RAGSettings(
                 rag_dir=str(self.rag_dir),
@@ -630,52 +671,60 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
             )
         )
         try:
-            with patch(
-                "ollama_agent.rag.embeddings.fetch_model_show_info",
-                AsyncMock(return_value=ExtendedShowResponse(model_info={"gemma3.embedding_length": 6})),
-            ) as mock_show:
-                await auto_mgr.acreate_database("auto_db")
-                mock_show.assert_awaited_once()
-                await auto_mgr.aload_database("auto_db")
-                assert auto_mgr.collection_metadata["embedding_dims"] == 6
-                assert auto_mgr.collection_metadata["schema_version"] == 2
+            mock_probe = AsyncMock()
+            mock_probe.embed.return_value = MagicMock(embeddings=[[0.1] * 6])
+            auto_mgr._ollama_client = mock_probe
+
+            await auto_mgr.acreate_database("auto_db")
+            mock_probe.embed.assert_awaited_once_with(model="embeddinggemma-2:740m", input="probe")
+            await auto_mgr.aload_database("auto_db")
+            assert auto_mgr.collection_metadata["embedding_dims"] == 6
+            assert auto_mgr.collection_metadata["schema_version"] == 2
+
+            # Empty probe response raises a clear RAGError without creating the directory.
+            for empty_vecs in ([], [[]]):
+                mock_probe.embed.return_value = MagicMock(embeddings=empty_vecs)
+                with pytest.raises(RAGError, match="Could not detect embedding dimensions"):
+                    await auto_mgr.acreate_database("empty_probe_db")
+                assert not (self.rag_dir / "empty_probe_db").exists()
+
+            # Transport/API error during probe translates to RAGError.
+            mock_probe.embed.side_effect = httpx.ConnectError("refused")
+            with pytest.raises(RAGError, match="Failed to generate embeddings"):
+                await auto_mgr.acreate_database("err_probe_db")
+            assert not (self.rag_dir / "err_probe_db").exists()
         finally:
             await auto_mgr.aclose()
 
-        # 2. Matryoshka truncation: explicit embedding_dims=4 on an 8-dim native model
+        # 2. Matryoshka truncation: explicit embedding_dims=256 passed directly to /api/embed
         mrl_mgr = RAGManager(
             RAGSettings(
                 rag_dir=str(self.rag_dir),
                 embedder_model="embeddinggemma-2:740m",
-                embedding_dims=4,
+                embedding_dims=256,
             )
         )
         doc = self.rag_dir / "mrl.txt"
         doc.write_text("Matryoshka truncated embeddings work cleanly.", encoding="utf-8")
         try:
-            with patch(
-                "ollama_agent.rag.embeddings.fetch_model_show_info",
-                AsyncMock(return_value=ExtendedShowResponse(model_info={"gemma3.embedding_length": 8})),
-            ) as mock_show:
-                # Creating an empty DB with explicit int dims must NOT call Ollama /api/show.
-                await mrl_mgr.acreate_database("mrl_db")
-                mock_show.assert_not_awaited()
-                await mrl_mgr.aload_database("mrl_db")
+            mock_ollama = AsyncMock()
+            mock_ollama.embed.side_effect = lambda **kw: MagicMock(
+                embeddings=[[0.25] * kw["dimensions"]] * len(kw["input"])
+            )
+            mrl_mgr._ollama_client = mock_ollama
 
-                mock_ollama = AsyncMock()
-                mock_ollama.embed.side_effect = lambda **kw: MagicMock(
-                    embeddings=[[0.25, 0.25, 0.25, 0.25]] * len(kw["input"])
-                )
-                mrl_mgr._ollama_client = mock_ollama
+            # Creating an empty DB with explicit int dims must NOT probe Ollama.
+            await mrl_mgr.acreate_database("mrl_db")
+            mock_ollama.embed.assert_not_awaited()
+            await mrl_mgr.aload_database("mrl_db")
 
-                await mrl_mgr.add_file(str(doc))
-                await mrl_mgr.search("Matryoshka")
+            await mrl_mgr.add_file(str(doc))
+            await mrl_mgr.search("Matryoshka")
 
-                # Spec resolved once and cached across add_file + search; dimensions=4 passed to both embed calls.
-                mock_show.assert_awaited_once()
-                assert mock_ollama.embed.await_count == 2
-                for call in mock_ollama.embed.call_args_list:
-                    assert call.kwargs["dimensions"] == 4
+            # dimensions=256 passed directly to both embed calls.
+            assert mock_ollama.embed.await_count == 2
+            for call in mock_ollama.embed.call_args_list:
+                assert call.kwargs["dimensions"] == 256
         finally:
             await mrl_mgr.aclose()
 
@@ -690,8 +739,8 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
         assert meta["embedding_dims"] == 4
         assert meta["chunk_size"] == 100
         assert meta["chunk_overlap"] == 20
-        assert meta["query_prefix"] == "task: search result | query: {text}"
-        assert meta["document_prefix"] == "title: {title} | text: {text}"
+        assert meta["query_prefix"] == "{text}"
+        assert meta["document_prefix"] == "{text}"
         assert self.manager.model_mismatch_warning is None
         await self.manager.aunload()
 
@@ -763,45 +812,211 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
         assert hits[0]["filename"] == "doc.txt"
         assert hits[0]["source"] == "/legacy/doc.txt"
 
+    async def test_query_prefix_mismatch_clears_without_force(self) -> None:
+        """A query_prefix-only mismatch warning clears via add_file or add_directory without force=True."""
+        with tempfile.TemporaryDirectory() as docs_tmp:
+            doc = Path(docs_tmp).resolve() / "guide.txt"
+            doc.write_text("Prefix mismatch test document.", encoding="utf-8")
+
+            await self.manager.acreate_database("query_prefix_warn_db")
+            await self.manager.aload_database("query_prefix_warn_db")
+            with patch.object(
+                RAGManager, "_embed_texts", AsyncMock(side_effect=lambda texts: [[1.0, 0.0, 0.0, 0.0]] * len(texts))
+            ):
+                await self.manager.add_file(str(doc))
+            await self.manager.aunload()
+
+            # 1. Clears via add_file() without force=True and with zero embed calls
+            diff_query_mgr = RAGManager(
+                RAGSettings(
+                    rag_dir=str(self.rag_dir),
+                    embedding_dims=4,
+                    chunk_size=100,
+                    chunk_overlap=20,
+                    query_prefix="search_query: ",
+                )
+            )
+            try:
+                with patch("ollama_agent.rag.manager.logger.warning") as mock_warn:
+                    await diff_query_mgr.aload_database("query_prefix_warn_db")
+                assert diff_query_mgr.model_mismatch_warning is not None
+                assert "different embedding prefixes" in diff_query_mgr.model_mismatch_warning
+                assert "query_prefix_warn_db" in diff_query_mgr.model_mismatch_warning
+                mock_warn.assert_called_once()
+
+                mock_ollama = AsyncMock()
+                diff_query_mgr._ollama_client = mock_ollama
+                unchanged_res = await diff_query_mgr.add_file(str(doc))
+                assert unchanged_res["unchanged"] is True
+                mock_ollama.embed.assert_not_awaited()
+                assert diff_query_mgr.model_mismatch_warning is None
+                assert diff_query_mgr.collection_metadata["query_prefix"] == "search_query: {text}"
+            finally:
+                await diff_query_mgr.aclose()
+
+            # 2. Clears via add_directory() without force=True and with zero embed calls
+            diff_query_dir_mgr = RAGManager(
+                RAGSettings(
+                    rag_dir=str(self.rag_dir),
+                    embedding_dims=4,
+                    chunk_size=100,
+                    chunk_overlap=20,
+                    query_prefix="query: ",
+                )
+            )
+            try:
+                await diff_query_dir_mgr.aload_database("query_prefix_warn_db")
+                assert diff_query_dir_mgr.model_mismatch_warning is not None
+                mock_ollama = AsyncMock()
+                diff_query_dir_mgr._ollama_client = mock_ollama
+                dir_res = await diff_query_dir_mgr.add_directory(docs_tmp)
+                assert dir_res["added"] == 0
+                assert dir_res["unchanged"] == 1
+                mock_ollama.embed.assert_not_awaited()
+                assert diff_query_dir_mgr.model_mismatch_warning is None
+                assert diff_query_dir_mgr.collection_metadata["query_prefix"] == "query: {text}"
+            finally:
+                await diff_query_dir_mgr.aclose()
+
+    async def test_document_prefix_mismatch_and_legacy_v1_silence(self) -> None:
+        """Verify document_prefix divergence warns and clears on re-index, while legacy v1 DBs stay silent."""
+        with tempfile.TemporaryDirectory() as docs_tmp:
+            doc = Path(docs_tmp).resolve() / "guide.txt"
+            doc.write_text("Prefix mismatch test document.", encoding="utf-8")
+
+            await self.manager.acreate_database("doc_prefix_warn_db")
+            await self.manager.aload_database("doc_prefix_warn_db")
+            with patch.object(
+                RAGManager, "_embed_texts", AsyncMock(side_effect=lambda texts: [[1.0, 0.0, 0.0, 0.0]] * len(texts))
+            ):
+                await self.manager.add_file(str(doc))
+            await self.manager.aunload()
+
+            diff_doc_mgr = RAGManager(
+                RAGSettings(
+                    rag_dir=str(self.rag_dir),
+                    embedding_dims=4,
+                    chunk_size=100,
+                    chunk_overlap=20,
+                    document_prefix="search_document: ",
+                )
+            )
+            try:
+                with patch("ollama_agent.rag.manager.logger.warning") as mock_warn:
+                    await diff_doc_mgr.aload_database("doc_prefix_warn_db")
+                assert diff_doc_mgr.model_mismatch_warning is not None
+                assert "different embedding prefixes" in diff_doc_mgr.model_mismatch_warning
+                mock_warn.assert_called_once()
+
+                with patch.object(
+                    RAGManager,
+                    "_embed_texts",
+                    AsyncMock(side_effect=lambda texts: [[1.0, 0.0, 0.0, 0.0]] * len(texts)),
+                ):
+                    res = await diff_doc_mgr.add_file(str(doc))
+                assert res["unchanged"] is False
+                assert diff_doc_mgr.model_mismatch_warning is None
+                assert diff_doc_mgr.collection_metadata["document_prefix"] == "search_document: {text}"
+            finally:
+                await diff_doc_mgr.aclose()
+
+        # Legacy v1 DB without metadata never triggers a prefix mismatch warning even with custom prefixes.
+        v1_path = self.rag_dir / "legacy_v1_prefix"
+        v1_path.mkdir()
+        raw_client = QdrantClient(path=str(v1_path), force_disable_check_same_thread=True)
+        try:
+            raw_client.create_collection(
+                collection_name=RAGManager.COLLECTION_NAME,
+                vectors_config=VectorParams(size=4, distance=Distance.COSINE),
+            )
+        finally:
+            raw_client.close()
+
+        custom_mgr = RAGManager(
+            RAGSettings(
+                rag_dir=str(self.rag_dir),
+                embedding_dims=4,
+                query_prefix="query: ",
+                document_prefix="passage: ",
+            )
+        )
+        try:
+            await custom_mgr.aload_database("legacy_v1_prefix")
+            assert custom_mgr.model_mismatch_warning is None
+        finally:
+            await custom_mgr.aclose()
+
     async def test_asymmetric_prefixes_sent_to_ollama_while_stored_content_stays_unprefixed(self) -> None:
-        """Verify document & query prefixes are applied only to Ollama embed inputs, never stored in Qdrant."""
+        """Verify explicit prefixes reach Ollama while Qdrant stays unprefixed, and default sends raw text."""
         with tempfile.TemporaryDirectory() as docs_tmp:
             md_file = Path(docs_tmp) / "guide.md"
             md_file.write_text("# Auth\nUse short-lived JWT bearer tokens.", encoding="utf-8")
             txt_file = Path(docs_tmp) / "notes.txt"
             txt_file.write_text("Plain deployment checklist.", encoding="utf-8")
 
-            await self.manager.acreate_database("prefix_db")
-            await self.manager.aload_database("prefix_db")
-            self.manager._embedding_spec = ResolvedEmbeddingSpec(
-                effective_dims=4, native_dims=4, request_dimensions=None
+            # 1. Explicit asymmetric prefixes configured via RAGSettings
+            prefixed_mgr = RAGManager(
+                RAGSettings(
+                    rag_dir=str(self.rag_dir),
+                    chunk_size=100,
+                    chunk_overlap=20,
+                    embedding_dims=4,
+                    query_prefix="task: search result | query: {text}",
+                    document_prefix="title: {title} | text: {text}",
+                )
             )
-
             recorded_inputs: list[list[str]] = []
 
-            async def fake_embed(*, model: str, input: list[str]) -> MagicMock:  # noqa: A002
+            async def fake_embed(
+                *,
+                model: str,
+                input: list[str],  # noqa: A002
+                dimensions: int | None = None,
+            ) -> MagicMock:
                 assert model == "embeddinggemma-2:740m"
+                assert dimensions == 4
                 recorded_inputs.append(list(input))
                 return MagicMock(embeddings=[[1.0, 0.0, 0.0, 0.0]] * len(input))
 
-            mock_ollama = AsyncMock()
-            mock_ollama.embed.side_effect = fake_embed
-            self.manager._ollama_client = mock_ollama
+            try:
+                await prefixed_mgr.acreate_database("prefix_db")
+                await prefixed_mgr.aload_database("prefix_db")
+                mock_ollama = AsyncMock()
+                mock_ollama.embed.side_effect = fake_embed
+                prefixed_mgr._ollama_client = mock_ollama
+
+                await prefixed_mgr.add_file(str(md_file))
+                await prefixed_mgr.add_file(str(txt_file))
+                hits = await prefixed_mgr.search("JWT bearer tokens", top_k=2, retrieval_mode="dense")
+
+                assert recorded_inputs == [
+                    ["title: guide.md (Auth) | text: # Auth\nUse short-lived JWT bearer tokens."],
+                    ["title: notes.txt | text: Plain deployment checklist."],
+                    ["task: search result | query: JWT bearer tokens"],
+                ]
+                by_file = {hit["filename"]: hit for hit in hits}
+                assert by_file["guide.md"]["content"] == "# Auth\nUse short-lived JWT bearer tokens."
+                assert by_file["guide.md"]["section"] == "Auth"
+                assert by_file["notes.txt"]["content"] == "Plain deployment checklist."
+                assert "title:" not in by_file["guide.md"]["content"]
+            finally:
+                await prefixed_mgr.aclose()
+
+            # 2. Default (empty prefixes) sends raw text without any model-family preset
+            recorded_inputs.clear()
+            await self.manager.acreate_database("raw_prefix_db")
+            await self.manager.aload_database("raw_prefix_db")
+            raw_ollama = AsyncMock()
+            raw_ollama.embed.side_effect = fake_embed
+            self.manager._ollama_client = raw_ollama
 
             await self.manager.add_file(str(md_file))
-            await self.manager.add_file(str(txt_file))
-            hits = await self.manager.search("JWT bearer tokens", top_k=2, retrieval_mode="dense")
+            await self.manager.search("JWT bearer tokens", top_k=2, retrieval_mode="dense")
 
             assert recorded_inputs == [
-                ["title: guide.md (Auth) | text: # Auth\nUse short-lived JWT bearer tokens."],
-                ["title: notes.txt | text: Plain deployment checklist."],
-                ["task: search result | query: JWT bearer tokens"],
+                ["# Auth\nUse short-lived JWT bearer tokens."],
+                ["JWT bearer tokens"],
             ]
-            by_file = {hit["filename"]: hit for hit in hits}
-            assert by_file["guide.md"]["content"] == "# Auth\nUse short-lived JWT bearer tokens."
-            assert by_file["guide.md"]["section"] == "Auth"
-            assert by_file["notes.txt"]["content"] == "Plain deployment checklist."
-            assert "title:" not in by_file["guide.md"]["content"]
 
     async def test_hybrid_dense_mmr_and_lexical_retrieval_modes(self) -> None:
         """Real QdrantLocal tests for hybrid BM25+dense fusion, dense MMR diversity, and zero-Ollama lexical search."""
@@ -819,12 +1034,9 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
 
             await self.manager.acreate_database("modes_db")
             await self.manager.aload_database("modes_db")
-            self.manager._embedding_spec = ResolvedEmbeddingSpec(
-                effective_dims=4, native_dims=4, request_dimensions=None
-            )
 
             def vector_for(text: str) -> list[float]:
-                if "x_k9_parse_jwt_header" in text and "query:" not in text:
+                if "def x_k9_parse_jwt_header" in text:
                     return [0.0, 0.0, 1.0, 0.0]  # orthogonal to query vector [1, 0, 0, 0]!
                 if "Primary vector cluster" in text:
                     return [1.0, 0.0, 0.0, 0.0]
@@ -1015,9 +1227,6 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
 
             await self.manager.acreate_database("hash_db")
             await self.manager.aload_database("hash_db")
-            self.manager._embedding_spec = ResolvedEmbeddingSpec(
-                effective_dims=4, native_dims=4, request_dimensions=None
-            )
 
             mock_ollama = AsyncMock()
             mock_ollama.embed.side_effect = lambda **kw: MagicMock(embeddings=[[1.0, 0.0, 0.0, 0.0]] * len(kw["input"]))
@@ -1067,9 +1276,6 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
 
             await self.manager.acreate_database("batch_db")
             await self.manager.aload_database("batch_db")
-            self.manager._embedding_spec = ResolvedEmbeddingSpec(
-                effective_dims=4, native_dims=4, request_dimensions=None
-            )
 
             mock_ollama = AsyncMock()
             mock_ollama.embed.side_effect = lambda **kw: MagicMock(embeddings=[[1.0, 0.0, 0.0, 0.0]] * len(kw["input"]))
@@ -1537,17 +1743,19 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
             (preflush_dir / "f2.txt").write_text(two_chunk_text, encoding="utf-8")
             batch_sizes: list[int] = []
 
-            async def record_embed(*, model: str, input: list[str]) -> MagicMock:  # noqa: A002
-                _ = model
+            async def record_embed(
+                *,
+                model: str,
+                input: list[str],  # noqa: A002
+                dimensions: int | None = None,
+            ) -> MagicMock:
+                _ = (model, dimensions)
                 batch_sizes.append(len(input))
                 return MagicMock(embeddings=[[1.0, 0.0, 0.0, 0.0]] * len(input))
 
             self.manager._client = None
             await self.manager.acreate_database("preflush_db")
             await self.manager.aload_database("preflush_db")
-            self.manager._embedding_spec = ResolvedEmbeddingSpec(
-                effective_dims=4, native_dims=4, request_dimensions=None
-            )
             mock_ollama = AsyncMock()
             mock_ollama.embed.side_effect = record_embed
             self.manager._ollama_client = mock_ollama
@@ -1568,12 +1776,14 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
 
             await self.manager.acreate_database("iso_db")
             await self.manager.aload_database("iso_db")
-            self.manager._embedding_spec = ResolvedEmbeddingSpec(
-                effective_dims=4, native_dims=4, request_dimensions=None
-            )
 
-            async def poison_embed(*, model: str, input: list[str]) -> MagicMock:  # noqa: A002
-                _ = model
+            async def poison_embed(
+                *,
+                model: str,
+                input: list[str],  # noqa: A002
+                dimensions: int | None = None,
+            ) -> MagicMock:
+                _ = (model, dimensions)
                 if any("POISON_TOKEN" in item for item in input):
                     raise ollama.ResponseError("input length exceeds context length")
                 return MagicMock(embeddings=[[1.0, 0.0, 0.0, 0.0]] * len(input))
@@ -1597,8 +1807,16 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
             assert down_res["added"] == 0
             assert mock_ollama.embed.await_count == 1
 
-    async def test_auto_dims_mismatch_raises_before_embed_and_acreate_checks_duplicate_first(self) -> None:
-        """embedding_dims='auto' validates against collection vector size; acreate_database checks duplicates first."""
+            # Collection/model dimension mismatch must NOT retry each file individually either.
+            mock_ollama.embed.reset_mock()
+            mock_ollama.embed.side_effect = lambda **kw: MagicMock(embeddings=[[0.1] * 8] * len(kw["input"]))
+            dim_res = await self.manager.add_directory(str(batch_dir), force=True)
+            assert dim_res["failed"] == 3
+            assert dim_res["added"] == 0
+            assert mock_ollama.embed.await_count == 1
+
+    async def test_auto_dims_mismatch_detected_on_embed_and_acreate_checks_duplicate_first(self) -> None:
+        """embedding_dims='auto' validates embed output against collection vector size; duplicates fail before probe."""
         await self.manager.acreate_database("dim4_db")
 
         auto_mgr = RAGManager(
@@ -1609,31 +1827,24 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
             )
         )
         try:
-            # Duplicate database name fails fast BEFORE querying Ollama /api/show.
-            with (
-                patch("ollama_agent.rag.embeddings.fetch_model_show_info", AsyncMock()) as mock_show,
-                pytest.raises(RAGError, match="already exists"),
-            ):
+            mock_ollama = AsyncMock()
+            auto_mgr._ollama_client = mock_ollama
+
+            # Duplicate database name fails fast BEFORE probing Ollama /api/embed.
+            with pytest.raises(RAGError, match="already exists"):
                 await auto_mgr.acreate_database("dim4_db")
-            mock_show.assert_not_awaited()
+            mock_ollama.embed.assert_not_awaited()
 
             # Loading a 4-dim DB with auto dims succeeds, then embedding with a 768-dim model raises clear RAGError.
             await auto_mgr.aload_database("dim4_db")
-            mock_ollama = AsyncMock()
-            auto_mgr._ollama_client = mock_ollama
-            with (
-                patch(
-                    "ollama_agent.rag.embeddings.fetch_model_show_info",
-                    AsyncMock(
-                        return_value=ExtendedShowResponse(
-                            model_info={"general.architecture": "nomic-bert", "nomic-bert.embedding_length": 768}
-                        )
-                    ),
-                ),
-                pytest.raises(RAGError, match=r"expects 4-dimensional vectors.*produces 768-dimensional vectors"),
-            ):
+            mock_ollama.embed.return_value = MagicMock(embeddings=[[0.1] * 768])
+            with pytest.raises(RAGError, match=r"expects 4-dimensional vectors.*produces 768-dimensional vectors"):
                 await auto_mgr.search("hello", retrieval_mode="dense")
-            mock_ollama.embed.assert_not_awaited()
+            mock_ollama.embed.assert_awaited_once_with(
+                model="nomic-embed-text:latest",
+                input=["hello"],
+                dimensions=None,
+            )
         finally:
             await auto_mgr.aclose()
 

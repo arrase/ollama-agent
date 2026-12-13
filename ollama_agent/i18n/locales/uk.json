@@ -517,7 +517,6 @@
   "--prune requires --dir.": "--prune вимагає --dir.",
   "Added {added} files (unchanged: {unchanged}, skipped: {skipped}, failed: {failed}, pruned: {pruned})": "Додано файлів: {added} (без змін: {unchanged}, пропущено: {skipped}, з помилками: {failed}, видалено: {pruned})",
   "Cannot create database synchronously with embedding_dims='auto'; use acreate_database.": "Неможливо створити базу даних синхронно з embedding_dims='auto'; використовуйте acreate_database.",
-  "Configured embedding_dims ({configured}) exceeds native dimensions ({native}) for model '{model}'.": "Налаштоване значення embedding_dims ({configured}) перевищує власну розмірність ({native}) моделі '{model}'.",
   "Could not detect embedding dimensions for model '{model}'. Set rag.embedding_dims explicitly.": "Не вдалося визначити розмірність ембедингу для моделі '{model}'. Вкажіть rag.embedding_dims явно.",
   "Database '{name}' expects {stored}-dimensional vectors, but rag.embedding_dims is {configured}.": "База даних '{name}' очікує {stored}-вимірні вектори, але rag.embedding_dims дорівнює {configured}.",
   "Database '{name}' was created with '{stored}', but current embedder_model is '{configured}'. Search quality may degrade; consider re-indexing.": "Базу даних '{name}' створено за допомогою '{stored}', але поточна модель embedder_model — '{configured}'. Якість пошуку може погіршитися; розгляньте переіндексацію.",
@@ -551,5 +550,6 @@
   "PDF has too many pages: {path} ({pages} pages, limit is {max_pages})": "PDF містить забагато сторінок: {path} ({pages} стор., обмеження — {max_pages})",
   "RAG": "RAG",
   "top_k must be between 1 and {max_top_k}, got {top_k}": "top_k має бути між 1 та {max_top_k}, отримано {top_k}",
-  "yes": "так"
+  "yes": "так",
+  "Database '{name}' was created with different embedding prefixes than the current configuration. Search quality may degrade; consider re-indexing.": "Базу даних '{name}' створено з префіксами ембедингів, відмінними від поточної конфігурації. Якість пошуку може погіршитися; розгляньте переіндексацію."
 }

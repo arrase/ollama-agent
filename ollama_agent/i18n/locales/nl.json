@@ -517,7 +517,6 @@
   "--prune requires --dir.": "--prune vereist --dir.",
   "Added {added} files (unchanged: {unchanged}, skipped: {skipped}, failed: {failed}, pruned: {pruned})": "{added} bestanden toegevoegd (ongewijzigd: {unchanged}, overgeslagen: {skipped}, mislukt: {failed}, opgeschoond: {pruned})",
   "Cannot create database synchronously with embedding_dims='auto'; use acreate_database.": "Kan database niet synchroon aanmaken met embedding_dims='auto'; gebruik acreate_database.",
-  "Configured embedding_dims ({configured}) exceeds native dimensions ({native}) for model '{model}'.": "Geconfigureerde embedding_dims ({configured}) overschrijdt de eigen dimensies ({native}) van model '{model}'.",
   "Could not detect embedding dimensions for model '{model}'. Set rag.embedding_dims explicitly.": "Kan embedding-dimensies voor model '{model}' niet detecteren. Stel rag.embedding_dims expliciet in.",
   "Database '{name}' expects {stored}-dimensional vectors, but rag.embedding_dims is {configured}.": "Database '{name}' verwacht {stored}-dimensionale vectoren, maar rag.embedding_dims is {configured}.",
   "Database '{name}' was created with '{stored}', but current embedder_model is '{configured}'. Search quality may degrade; consider re-indexing.": "Database '{name}' is aangemaakt met '{stored}', maar het huidige embedder_model is '{configured}'. De zoekkwaliteit kan verslechteren; overweeg opnieuw te indexeren.",
@@ -551,5 +550,6 @@
   "PDF has too many pages: {path} ({pages} pages, limit is {max_pages})": "PDF heeft te veel pagina's: {path} ({pages} pagina's, de limiet is {max_pages})",
   "RAG": "RAG",
   "top_k must be between 1 and {max_top_k}, got {top_k}": "top_k moet tussen 1 en {max_top_k} liggen, ontvangen {top_k}",
-  "yes": "ja"
+  "yes": "ja",
+  "Database '{name}' was created with different embedding prefixes than the current configuration. Search quality may degrade; consider re-indexing.": "Database '{name}' is aangemaakt met andere embedding-voorvoegsels dan de huidige configuratie. De zoekkwaliteit kan verslechteren; overweeg opnieuw te indexeren."
 }

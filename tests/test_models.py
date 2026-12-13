@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
-from ollama_agent.core import extract_embedding_length, fetch_model_show_info
 from ollama_agent.core.common import DEFAULT_REASONING_EFFORT
 from ollama_agent.core.models import (
     OLLAMA_CHAT_TIMEOUT,
@@ -67,64 +66,6 @@ class TestModelsLogic(unittest.IsolatedAsyncioTestCase):
 
     def test_model_context_length_empty(self) -> None:
         assert _model_context_length({}) is None
-
-    def test_extract_embedding_length(self) -> None:
-        # Prefers <general.architecture>.embedding_length over larger auxiliary/vision encoder keys.
-        multimodal_info = {
-            "general.architecture": "gemma3",
-            "gemma3.embedding_length": 768,
-            "gemma3.vision.embedding_length": 1152,
-            "nomic-bert.embedding_length": "1024",
-            "llama.context_length": 8192,
-        }
-        assert extract_embedding_length(multimodal_info) == 768
-
-        # Stringified positive int for the architecture key is also accepted.
-        assert (
-            extract_embedding_length(
-                {
-                    "general.architecture": "qwen3",
-                    "qwen3.embedding_length": "1024",
-                    "qwen3.vision.embedding_length": 2048,
-                }
-            )
-            == 1024
-        )
-
-        # Falls back to max positive *.embedding_length when architecture is absent or its key is missing/invalid.
-        fallback_info = {
-            "general.architecture": "gemma3",
-            "gemma3.embedding_length": True,
-            "nomic-bert.embedding_length": "1024",
-            "bert.embedding_length": 384,
-            "llama.context_length": 8192,
-            "bool.embedding_length": True,
-            "zero.embedding_length": 0,
-            "neg.embedding_length": -512,
-            "float.embedding_length": 768.5,
-            "unicode.embedding_length": "²",
-            "bad.embedding_length": "unknown",
-            "none.embedding_length": None,
-        }
-        assert extract_embedding_length(fallback_info) == 1024
-        assert extract_embedding_length({"general.architecture": "", "bert.embedding_length": 384}) == 384
-        assert extract_embedding_length({"general.architecture": 123, "bert.embedding_length": 384}) == 384
-        assert extract_embedding_length({"bert.embedding_length": 384}) == 384
-        assert extract_embedding_length({}) is None
-        assert extract_embedding_length({"llama.context_length": 8192, "bad.embedding_length": True}) is None
-
-    @patch("ollama_agent.core.models._show_model")
-    async def test_fetch_model_show_info_delegates_to_show_model(self, mock_show: AsyncMock) -> None:
-        expected = ExtendedShowResponse(model_info={"gemma3.embedding_length": 768}, capabilities=["embedding"])
-        mock_show.return_value = expected
-
-        result = await fetch_model_show_info("embeddinggemma-2:740m", "http://localhost:11434")
-        assert result is expected
-        mock_show.assert_awaited_once_with("embeddinggemma-2:740m", "http://localhost:11434")
-
-        mock_show.side_effect = ModelCapabilityError("Failed to fetch metadata")
-        with pytest.raises(ModelCapabilityError, match="Failed to fetch metadata"):
-            await fetch_model_show_info("missing:latest", "http://localhost:11434")
 
     def test_validate_reasoning_effort(self) -> None:
         assert validate_reasoning_effort("high") == "high"

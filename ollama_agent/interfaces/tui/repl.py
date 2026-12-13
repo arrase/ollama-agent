@@ -105,7 +105,7 @@ class OllamaREPL:
 
     @property
     def active_rag_warning(self) -> str | None:
-        """Return the active RAG embedding model mismatch warning, if any."""
+        """Return the active RAG embedder model or prefix mismatch warning, if any."""
         return self._rag_ctx.rag_manager.model_mismatch_warning if self._rag_ctx else None
 
     def list_rag_database_names(self) -> list[str]:

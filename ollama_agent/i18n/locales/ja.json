@@ -517,7 +517,6 @@
   "--prune requires --dir.": "--prune には --dir が必要です。",
   "Added {added} files (unchanged: {unchanged}, skipped: {skipped}, failed: {failed}, pruned: {pruned})": "{added} 個のファイルを追加しました (変更なし: {unchanged}, スキップ: {skipped}, 失敗: {failed}, 削除: {pruned})",
   "Cannot create database synchronously with embedding_dims='auto'; use acreate_database.": "embedding_dims='auto' ではデータベースを同期的に作成できません。acreate_database を使用してください。",
-  "Configured embedding_dims ({configured}) exceeds native dimensions ({native}) for model '{model}'.": "設定された embedding_dims ({configured}) がモデル '{model}' のネイティブ次元数 ({native}) を超えています。",
   "Could not detect embedding dimensions for model '{model}'. Set rag.embedding_dims explicitly.": "モデル '{model}' の埋め込み次元数を検出できませんでした。rag.embedding_dims を明示的に設定してください。",
   "Database '{name}' expects {stored}-dimensional vectors, but rag.embedding_dims is {configured}.": "データベース '{name}' は {stored} 次元ベクトルを想定していますが、rag.embedding_dims は {configured} です。",
   "Database '{name}' was created with '{stored}', but current embedder_model is '{configured}'. Search quality may degrade; consider re-indexing.": "データベース '{name}' は '{stored}' で作成されましたが、現在の embedder_model は '{configured}' です。検索品質が低下する可能性があるため、再インデックスをご検討ください。",
@@ -551,5 +550,6 @@
   "PDF has too many pages: {path} ({pages} pages, limit is {max_pages})": "PDFのページ数が多すぎます: {path} ({pages} ページ、上限は {max_pages})",
   "RAG": "RAG",
   "top_k must be between 1 and {max_top_k}, got {top_k}": "top_k は 1 から {max_top_k} の間である必要があります（指定値: {top_k}）",
-  "yes": "はい"
+  "yes": "はい",
+  "Database '{name}' was created with different embedding prefixes than the current configuration. Search quality may degrade; consider re-indexing.": "データベース '{name}' は現在の設定とは異なる埋め込みプレフィックスで作成されました。検索品質が低下する可能性があるため、再インデックスをご検討ください。"
 }

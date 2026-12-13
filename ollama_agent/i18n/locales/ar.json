@@ -517,7 +517,6 @@
   "--prune requires --dir.": "--prune يتطلب --dir.",
   "Added {added} files (unchanged: {unchanged}, skipped: {skipped}, failed: {failed}, pruned: {pruned})": "أُضيف {added} ملفًا (دون تغيير: {unchanged}، المتجاوز: {skipped}، الفاشل: {failed}، المحذوف: {pruned})",
   "Cannot create database synchronously with embedding_dims='auto'; use acreate_database.": "لا يمكن إنشاء قاعدة البيانات بشكل متزامن مع embedding_dims='auto'؛ استخدم acreate_database.",
-  "Configured embedding_dims ({configured}) exceeds native dimensions ({native}) for model '{model}'.": "قيمة embedding_dims المُعدَّة ({configured}) تتجاوز الأبعاد الأصلية ({native}) للنموذج '{model}'.",
   "Could not detect embedding dimensions for model '{model}'. Set rag.embedding_dims explicitly.": "تعذّر اكتشاف أبعاد التضمين للنموذج '{model}'. عيّن rag.embedding_dims صراحةً.",
   "Database '{name}' expects {stored}-dimensional vectors, but rag.embedding_dims is {configured}.": "تتوقع قاعدة البيانات '{name}' متجهات ذات {stored} بُعدًا، لكن قيمة rag.embedding_dims هي {configured}.",
   "Database '{name}' was created with '{stored}', but current embedder_model is '{configured}'. Search quality may degrade; consider re-indexing.": "أُنشئت قاعدة البيانات '{name}' باستخدام '{stored}'، لكن embedder_model الحالي هو '{configured}'. قد تتراجع جودة البحث؛ يُنصح بإعادة الفهرسة.",
@@ -551,5 +550,6 @@
   "PDF has too many pages: {path} ({pages} pages, limit is {max_pages})": "يحتوي ملف PDF على صفحات كثيرة جدًا: {path} ({pages} صفحة، الحد هو {max_pages})",
   "RAG": "RAG",
   "top_k must be between 1 and {max_top_k}, got {top_k}": "يجب أن يكون top_k بين 1 و{max_top_k}، القيمة المستلمة {top_k}",
-  "yes": "نعم"
+  "yes": "نعم",
+  "Database '{name}' was created with different embedding prefixes than the current configuration. Search quality may degrade; consider re-indexing.": "أُنشئت قاعدة البيانات '{name}' ببادئات تضمين مختلفة عن الإعداد الحالي. قد تتراجع جودة البحث؛ يُنصح بإعادة الفهرسة."
 }
