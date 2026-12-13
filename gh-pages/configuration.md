@@ -135,26 +135,48 @@ runtime:
 # RAG (Retrieval-Augmented Generation) Knowledge Base Settings
 # ------------------------------------------------------------------------------
 rag:
-  # Local directory for vector database storage and persistent indexes.
+  # Local directory for embedded Qdrant vector databases and persistent indexes.
   rag_dir: "~/.ollama-agent/rag"
 
   # Ollama model used to generate embeddings for document indexing and queries.
   embedder_model: "embeddinggemma-2:740m"
 
-  # Ollama endpoint used specifically for embeddings generation.
+  # Ollama endpoint used specifically for embeddings generation (/api/show & /api/embed).
   embedder_base_url: "http://localhost:11434"
 
-  # Embedding dimensionality (must match the embedder model, e.g. 768 for embeddinggemma-2:740m).
-  embedding_dims: 768
+  # Embedding dimensionality: "auto" detects native dimensions via /api/show,
+  # or set a positive integer (values < native dims enable Matryoshka MRL truncation).
+  embedding_dims: "auto"
 
-  # Default number of top relevant document chunks retrieved per search query.
+  # Default number of top relevant document chunks retrieved per search query (tool max: 50).
   default_top_k: 5
 
-  # Document chunk size in characters.
-  chunk_size: 500
+  # Target maximum document chunk size in characters.
+  chunk_size: 1000
 
-  # Character overlap between consecutive chunks to maintain semantic continuity.
-  chunk_overlap: 50
+  # Character overlap between consecutive chunks (must be >= 0 and < chunk_size).
+  chunk_overlap: 200
+
+  # Optional minimum cosine similarity cutoff (0.0 - 1.0) applied strictly to the dense branch
+  # (never applied to the outer RRF score in hybrid mode).
+  score_threshold: null
+
+  # Retrieval mode: "hybrid" (dense cosine + BM25 fused via RRF k=60), "dense", or "lexical" (BM25 only).
+  retrieval_mode: "hybrid"
+
+  # Maximum number of chunks returned from any single source file per query (diversity cap).
+  max_chunks_per_source: 3
+
+  # Optional Qdrant Maximal Marginal Relevance diversity factor (0.0 - 1.0) for dense / hybrid dense prefetch.
+  mmr_diversity: null
+
+  # Automatic adjacent chunk expansion window (>= 0). Keep 0 to expand on demand via expand_neighbors=True.
+  neighbor_window: 0
+
+  # Optional custom query/document prefix templates overriding built-in model presets
+  # (embeddinggemma, nomic-embed, mxbai-embed, snowflake-arctic-embed, e5, qwen3-embedding).
+  query_prefix: ""
+  document_prefix: ""
 
 # ------------------------------------------------------------------------------
 # Context Injection Limits (@-mentions)
@@ -228,6 +250,8 @@ subagents:
     interrupt_on: {}
     #   execute: ["approve", "reject"]
     #   git_status: false
+    # Opt in to dynamic RAG access (rag_search + RAGMiddleware) whenever a RAG database is loaded.
+    use_rag: false
 ```
 
 ---
@@ -253,13 +277,20 @@ The following table details every configuration key available in `settings.yaml`
 | **`runtime.builtin_tool_timeout`** | `int` | `30` | Maximum execution timeout in seconds for shell commands and built-in tools. |
 | **`runtime.collapse_thinking`** | `boolean` | `true` | When `true`, collapses reasoning blocks inside an expandable card in the REPL TUI. |
 | **`runtime.inherit_env`** | `boolean` | `true` | When `true`, child processes inherit the current host shell environment variables. |
-| **`rag.rag_dir`** | `string` | `~/.ollama-agent/rag` | Directory storing local vector database collections and indexes. |
+| **`rag.rag_dir`** | `string` | `~/.ollama-agent/rag` | Directory storing embedded Qdrant vector database collections and indexes. |
 | **`rag.embedder_model`** | `string` | `embeddinggemma-2:740m` | Ollama embeddings model tag. |
-| **`rag.embedder_base_url`** | `string` | `http://localhost:11434` | Ollama server endpoint used for embeddings inference. |
-| **`rag.embedding_dims`** | `int` | `768` | Vector embedding dimension size (must match the embedding model). |
-| **`rag.default_top_k`** | `int` | `5` | Number of document chunks retrieved per RAG query. |
-| **`rag.chunk_size`** | `int` | `500` | Text chunk size in characters for indexed documents. |
-| **`rag.chunk_overlap`** | `int` | `50` | Character overlap between adjacent document chunks. |
+| **`rag.embedder_base_url`** | `string` | `http://localhost:11434` | Ollama server endpoint used for embeddings inference and `/api/show` metadata inspection. |
+| **`rag.embedding_dims`** | `int \| "auto"` | `"auto"` | Auto-detects native vector dimensions via `/api/show`, or accepts an explicit positive integer (values below native dimensions trigger Matryoshka MRL truncation). |
+| **`rag.default_top_k`** | `int` | `5` | Default maximum document chunks retrieved per `rag_search` call (must be `> 0`; tool cap is `50`). |
+| **`rag.chunk_size`** | `int` | `1000` | Target maximum chunk size in characters for structure-aware document splitting (`> 0`). |
+| **`rag.chunk_overlap`** | `int` | `200` | Character overlap between adjacent chunks (`0 <= chunk_overlap < chunk_size`). |
+| **`rag.score_threshold`** | `float \| null` | `null` | Optional `0.0`–`1.0` minimum cosine similarity cutoff applied to the dense branch (never applied to outer RRF scores). |
+| **`rag.retrieval_mode`** | `string` | `"hybrid"` | Retrieval strategy: `"hybrid"` (dense cosine + BM25 fused via RRF `k=60`), `"dense"`, or `"lexical"` (pure BM25). |
+| **`rag.max_chunks_per_source`** | `int` | `3` | Maximum chunks returned from any single source file per query (`> 0`). |
+| **`rag.mmr_diversity`** | `float \| null` | `null` | Optional `0.0`–`1.0` Qdrant MMR diversity factor applied to dense retrieval and hybrid dense prefetch. |
+| **`rag.neighbor_window`** | `int` | `0` | Adjacent chunk window (`>= 0`) automatically merged around every hit (`0` relies on on-demand `expand_neighbors=True`). |
+| **`rag.query_prefix`** | `string` | `""` | Custom query prefix template overriding built-in asymmetric presets (`embeddinggemma`, `nomic-embed`, `mxbai-embed`, `snowflake-arctic-embed`, `e5`, `qwen3-embedding`). |
+| **`rag.document_prefix`** | `string` | `""` | Custom document prefix template overriding built-in asymmetric presets (supports `{title}` and `{text}` placeholders). |
 | **`mentions.max_file_size`** | `int` | `1048576` *(1 MB)* | Maximum file size allowed when using `@filename` context injection. |
 | **`mentions.max_files`** | `int` | `100` | Maximum number of files attached when using directory mentions (`@src/`). |
 | **`mentions.max_total_size`** | `int` | `10485760` *(10 MB)* | Maximum cumulative payload size across all attached files in a prompt. |
@@ -272,7 +303,7 @@ The following table details every configuration key available in `settings.yaml`
 | **`langsmith.tracing`** | `boolean` | `false` | Enable or disable LangSmith trace export. |
 | **`langsmith.project`** | `string` | `""` | Project name in LangSmith to group traces. |
 | **`langsmith.endpoint`** | `string` | `""` | Optional custom LangSmith API endpoint URL (defaults to official cloud endpoint). |
-| **`subagents`** | `list` | `[]` | List of specialized subagents with custom models, prompts, context limits, MCP servers, and per-subagent `interrupt_on` HITL overrides. |
+| **`subagents`** | `list` | `[]` | List of specialized subagents with custom models, prompts, context limits, MCP servers, `use_rag` opt-in, and per-subagent `interrupt_on` HITL overrides. |
 
 ---
 
@@ -591,10 +622,11 @@ If this file does not exist, Ollama Agent generates it automatically using bundl
 
 * `runtime`: Active runtime settings (`allow_traversal`, `builtin_tool_timeout`, `collapse_thinking`, `language`).
 * `model`: Model configuration (`name`, `context_window`, `reasoning_effort`, `temperature`).
-* `rag`: RAG settings and vector parameters.
-* `rag_active`: Boolean flag indicating whether a knowledge base is currently mounted.
-* `rag_database`: The name of the active RAG database.
+* `rag`: RAG settings and retrieval parameters (`RAGSettings`).
 * `interactive`: Boolean flag indicating whether the session is interactive (controls whether clarifying-question instructions for `ask_user` are included).
+
+!!! note "Dynamic RAG Context & Custom `# RAG POLICY`"
+    Active RAG status is injected dynamically on every model call by `RAGMiddleware` (not baked into the static prompt at startup), so `/rag load`, `/rag unload`, and `/rag delete` take effect instantaneously without rebuilding the agent graph. Whenever a database is loaded, `RAGMiddleware` appends an `# ACTIVE RAG KNOWLEDGE BASE` manifest plus a default `# RAG POLICY` block. If you author your own `# RAG POLICY` heading inside `~/.ollama-agent/prompts/instructions.md`, `RAGMiddleware` preserves your custom policy while still injecting the live corpus manifest. *(The legacy `rag_active` and `rag_database` template keys remain defined as `false` / `""` for backward compatibility with older custom templates.)*
 
 ### Sandboxing & Traversal Rules
 

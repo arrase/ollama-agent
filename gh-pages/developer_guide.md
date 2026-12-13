@@ -145,7 +145,7 @@ The test suite thoroughly verifies every layer of the application:
 | **Tool Execution & Streaming** | `test_streaming.py`, `test_streaming_parsers.py`, `test_mcp_loader.py` | Tool timeout middleware, thinking tag delta parsing, MCP multi-server client connectivity |
 | **Queue & Dispatch** | `test_prompt_queue.py`, `test_prompt_processor.py`, `test_dispatch_cli.py` | FIFO asynchronous prompt queue, multimodal @-mention resolution, CLI argument dispatch |
 | **Terminal UI (TUI)** | `test_tui.py`, `test_repl.py`, `test_clipboard.py` | Textual REPL widgets, header/footer state, autocomplete, prompt approvals, OS clipboard |
-| **Knowledge & RAG** | `test_rag_manager.py`, `test_rag_commands.py` | Local Qdrant vector database lifecycle, document chunking, batch Ollama embeddings |
+| **Knowledge & RAG** | `test_rag_manager.py`, `test_rag_commands.py`, `test_rag_documents.py`, `test_rag_embeddings.py`, `test_rag_eval.py` | Embedded Qdrant v2 lifecycle, hybrid BM25 + dense RRF retrieval, structure-aware splitting & PDF extraction, asymmetric prefixes & MRL dim resolution, incremental indexing & `--prune`, and `RAGMiddleware` / adaptive offloading |
 | **Memory Systems** | `test_episodic_memory.py`, `test_agents_md.py` | SQLite episodic conversation search (`tool_calls`, `ToolMessage` outputs, and full transcript retrieval via `get_past_conversation_transcript`), `LiveMemoryMiddleware` turn-boundary reloading, declarative `FilesystemPermission` enforcement, and recursive `AGENTS.md` project context discovery |
 | **Skills & Tasks** | `test_skills.py`, `test_skills_commands.py`, `test_tasks.py`, `test_tasks_commands.py`, `test_resource_manager.py` | `SKILL.md` frontmatter validation, YAML task persistence, CRUD file storage managers |
 | **Subagents** | `test_subagents.py` | Subagent graph compilation, tool inheritance, isolated prompt boundaries |
@@ -205,14 +205,15 @@ flowchart TD
 
     subgraph Agent ["agent/ & streaming/"]
         Runtime["AgentRuntime & Graph Construction (agent.py)"]
-        Middleware["Tool Streaming, Timeout & LiveMemoryMiddleware (middleware.py)"]
+        Middleware["Tool Streaming, Timeout, LiveMemory & RAGMiddleware (middleware.py)"]
+        RAGTools["RAG XML Framing & Adaptive Offloading (rag_tools.py)"]
         Episodic["Episodic Memory Engine (episodic_memory.py)"]
         Subagents["Subagent Graph Compiler (subagents.py)"]
         Streaming["Streaming Parsers & Renderers (streaming/)"]
     end
 
     subgraph Extensions ["rag/, skills/, tasks/, mcp/"]
-        RAG["Local Vector Store & Embeddings (rag/)"]
+        RAG["Local RAG v2 Engine (rag/)"]
         Skills["Skills Loader & System Skills (skills/)"]
         Tasks["Saved Task Manager (tasks/)"]
         MCP["MCP Client Adapter (mcp/)"]
@@ -226,10 +227,11 @@ flowchart TD
 ### Annotated Directory Map
 
 - **`ollama_agent/agent/`**: The orchestration core.
-  - `agent.py`: `AgentRuntime` lifecycle, checkpointer initialization, `_build_backends_and_memory` (`CompositeBackend(artifacts_root="/agent/artifacts")` virtual filesystem mounting and declarative `FilesystemPermission` rules), subagent `LiveMemoryMiddleware` injection, graph construction, and subgraph-aware streaming (`subgraphs=True` in `run_streamed` and `_handle_stream_event`, propagating `custom` tool events from all namespaces while restricting `messages` token streaming to the root namespace `not ns`).
-  - `builtin_tools.py`: Native agent tools (`rag_search`, `search_past_conversations` with keyword search and `session_id` transcript retrieval) and runtime context injection.
-  - `middleware.py`: Real-time enriched tool event streaming (`tool_call` / `tool_output` with `call_id`, `summary`, `output_len`, `duration_ms`, and `is_error`) and execution timeout guards (`stream_tool_events_mw`, attributing `agent_name` via `subagent_type` on `task` delegation or `lc_agent_name` when `lc_subagent_tool_call_id` is present in runtime config metadata), plus turn-boundary memory reloading (`LiveMemoryMiddleware`).
-  - `subagents.py`: Isolated subagent state graphs with delegated toolsets.
+  - `agent.py`: `AgentRuntime` lifecycle, checkpointer initialization, graph construction wiring `LiveMemoryMiddleware` and `RAGMiddleware` (on both the main agent and the built-in `general-purpose` subagent), and subgraph-aware streaming (`subgraphs=True` in `run_streamed` and `_handle_stream_event`, propagating `custom` tool events from all namespaces while restricting `messages` token streaming to the root namespace `not ns`).
+  - `builtin_tools.py`: Native agent tools (`rag_search` with `ToolRuntime`, `content_and_artifact`, metadata filters, and `expand_neighbors`; `search_past_conversations` with keyword search and `session_id` transcript retrieval; `ask_user`) and runtime `ContextVar` state.
+  - `rag_tools.py`: XML `<retrieved_chunks>` formatting with indirect prompt-injection tag escaping, adaptive `num_ctx` character budgeting, atomic offloading to `/agent/artifacts/rag/{batch_id}.md`, and stealth-mode inline truncation.
+  - `middleware.py`: Real-time enriched tool event streaming (`tool_call` / `tool_output` with `call_id`, `summary`, `output_len`, `duration_ms`, and `is_error`) and execution timeout guards (`stream_tool_events_mw`, attributing `agent_name` via `subagent_type` on `task` delegation or `lc_agent_name` when `lc_subagent_tool_call_id` is present in runtime config metadata), turn-boundary memory reloading (`LiveMemoryMiddleware`), and dynamic per-call RAG gating, `# ACTIVE RAG KNOWLEDGE BASE` manifest, and customizable `# RAG POLICY` injection (`RAGMiddleware`).
+  - `subagents.py`: Isolated subagent specifications with delegated toolsets, per-subagent `interrupt_on` HITL overrides, and opt-in RAG access (`use_rag: true` attaching `rag_search` + `RAGMiddleware`).
   - `episodic_memory.py`: Episodic search engine over stored SQLite conversation checkpoints (indexing user/assistant messages, `tool_calls`, and `ToolMessage` outputs, plus full transcript retrieval via `get_past_conversation_transcript` and prefix resolution via `resolve_session_id`).
 - **`ollama_agent/core/`**: Shared foundational primitives.
   - `common.py`: Shared type aliases, payload text extraction, identifier validation, and tool argument summarization (`summarize_tool_args`).
@@ -249,12 +251,18 @@ flowchart TD
     - `theme.py` & `repl.tcss`: Shared color palette tokens and Textual stylesheet definitions.
     - `screens.py`: `MainScreen` wrapper guarding against detached-widget text-selection crashes.
     - `widgets/`: Composable TUI widgets (`messages.py`, `header.py`, `footer.py`, `welcome.py`, `approval.py`, `input.py`, `system.py`).
-- **`ollama_agent/rag/`**: Local retrieval-augmented generation engine.
-  - `manager.py`: Embedded Qdrant client, chunking strategies, and Ollama embedding pipelines.
-  - `commands.py`: CLI and REPL commands for indexing, clearing, and querying RAG databases.
+- **`ollama_agent/rag/`**: Local retrieval-augmented generation engine (v2).
+  - `errors.py`: `RAGError` domain exception.
+  - `embeddings.py`: Built-in asymmetric query/document prefix presets (`embeddinggemma`, `nomic-embed`, `mxbai-embed`, `snowflake-arctic-embed`, `e5`, `qwen3-embedding`), custom prefix formatting, and `/api/show` dimension resolution with Matryoshka (MRL) truncation.
+  - `documents.py`: Extension/filename whitelists, deterministic directory walking (`EXCLUDED_RAG_DIRS`), SHA-256 hashing, `utf-8-sig` decoding, and pure-Python `pypdf` page-preserving PDF extraction (`MAX_INDEXED_FILES`, `MAX_PDF_PAGES`, `MAX_RAG_FILE_SIZE`).
+  - `splitter.py`: Structure-aware chunking for Python (including indented `def`/`async def`), JSX/TSX, multi-language code, fence-aware Markdown with heading breadcrumbs, JSON (`convert_lists=True`), header-repeating CSV, script/style-stripped HTML with headings, and page-preserving PDF.
+  - `retrieval.py`: Pure Qdrant payload/filter/query/selection helpers (`TEXT_INDEX_SCHEMA` BM25, UUID5 point IDs, `source_prefixes` pushdown, MMR `NearestQuery`, per-source capping, and overlap-deduplicated neighbor merging).
+  - `manager.py`: `RAGManager` managing embedded Qdrant v2 collections, in-place v1 BM25 upgrade, incremental `file_hash`/`index_sig` indexing with 100-chunk multi-file batching and safe `--prune`, hybrid RRF (`k=60`) / dense / lexical search, and batch neighbor retrieval.
+  - `commands.py`: Shared CLI and REPL commands (`list`, `create`, `delete`, `load`, `unload`, `status`, `add`, `files`, `remove`).
+  - `session.py`: Active process-level `RAGManager` registry and `open_rag_session` async context manager.
 - **`ollama_agent/skills/`**: Extensible agent capabilities following the Agent Skills specification.
   - `manager.py`: Frontmatter parsing and dynamic skill loading from built-in (`/system_skills/`) and user (`~/.ollama-agent/skills/`, `/skills/`) directories.
-  - `builtin/`: Bundled core skills (`mcp-configurator`, `memory-consolidator`, `skill-creator`, `task-creator`).
+  - `builtin/`: Bundled core skills (`mcp-configurator`, `memory-consolidator`, `rag-research`, `skill-creator`, `task-creator`).
   - `commands.py`: Skill management and execution commands.
 - **`ollama_agent/tasks/`**: Reusable task automation.
   - `manager.py`: YAML serialization and lifecycle management for automated prompt sequences.

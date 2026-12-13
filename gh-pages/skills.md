@@ -199,9 +199,10 @@ The agent scans its lightweight metadata index, identifies that the `rest-api-re
 
 1. **System Skills (`/system_skills/`)**:
    - Built directly into `ollama-agent` and always available out-of-the-box.
-   - Core administrative utilities:
+   - Core administrative and research utilities:
      - `mcp-configurator`: Guides connecting, configuring, and testing [Model Context Protocol (MCP)](mcp.md) servers.
      - `memory-consolidator`: Reviews recent conversation history via `search_past_conversations` (including full session transcripts via `session_id`), extracts durable preferences and architectural decisions, merges duplicates, and prunes outdated entries in `/agent/MEMORY.md` while strictly excluding secrets or credentials.
+     - `rag-research`: Conducts deep multi-document research and cross-file synthesis over an active [Local RAG](rag.md) knowledge base—inspecting `# ACTIVE RAG KNOWLEDGE BASE`, decomposing questions into targeted sub-queries with `filename`/`extensions`/`path_prefix` filters and `expand_neighbors=True`, quarantining broad exploration inside the `general-purpose` subagent, selectively inspecting offloaded `/agent/artifacts/rag/` files, and returning deduplicated citation-backed findings while enforcing the `<retrieved_chunks>` untrusted-data boundary.
      - `skill-creator`: Conversational assistant that interviews you and writes new skills interactively.
      - `task-creator`: Guides authoring and parameterizing reusable [Saved Tasks](tasks.md).
    - Protected as **Read-Only** at the tool level via `FilesystemPermission` (`/system_skills/**`) and cannot be modified or deleted.
@@ -452,4 +453,5 @@ A skill that attempts to handle Docker, Python, SQL, and CSS simultaneously beco
 Skills integrate seamlessly with other `ollama-agent` capabilities:
 - **[Specialized Subagents](subagents.md)**: Subagents inherit all registered system and user skills, allowing delegated workers to execute specialized tasks.
 - **[Saved Tasks](tasks.md)**: Parameterized prompt routines can invoke skills directly as part of routine automation scripts.
+- **[Local RAG Engine](rag.md)**: Skills like the built-in `rag-research` skill orchestrate filtered hybrid retrieval, neighbor expansion, and offloaded artifact inspection over active knowledge bases.
 - **[Model Context Protocol (MCP)](mcp.md)**: Skills can document workflows that orchestrate tools exposed by external MCP servers.

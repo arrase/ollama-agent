@@ -42,13 +42,13 @@ flowchart TD
     subgraph Tools ["Tool Adapters & Extensibility"]
         ShellFS["Local Shell & Filesystem Tools"]
         MCPClient["Model Context Protocol (MCP)\n(Stdio, SSE & HTTP Servers)"]
-        RAGEngine["Local RAG Search\n(Qdrant & Ollama Embeddings)"]
+        RAGEngine["Local RAG Engine v2\n(RAGMiddleware, Hybrid BM25+Dense RRF & rag_tools)"]
         EpisodicSearch["Episodic Memory Search"]
     end
 
     subgraph Storage ["Durable Local Storage"]
         SQLiteDB[("Session History\n~/.ollama-agent/history.db")]
-        QdrantDB[("Vector Collections\n~/.ollama-agent/rag/")]
+        QdrantDB[("Embedded Qdrant v2\n~/.ollama-agent/rag/")]
     end
 
     subgraph Backend ["Local LLM Inference"]
@@ -109,7 +109,7 @@ flowchart LR
 * **Exact Token Accounting**: Rather than guessing token usage with external approximation tools, the agent reads the exact evaluation metrics (`prompt_eval_count` and `eval_count`) returned by Ollama after each turn.
 * **Automatic Background Compaction**: When conversation tokens hit **85%** of the configured limit, the compaction engine summarizes older history while keeping recent messages and critical decisions intact.
 * **Autonomous & Natural Language Compaction**: The agent can autonomously trigger compaction when concluding large subtasks, or you can request it naturally (*"compact context before we write the tests"*).
-* **Short-Term Memory & Artifact Offloading (`artifacts_root="/agent/artifacts"`)**: `CompositeBackend` configures `artifacts_root="/agent/artifacts"`, routing `SummarizationMiddleware` offloaded conversation history (`/agent/artifacts/conversation_history/`) and `FilesystemMiddleware` oversized tool outputs (`/agent/artifacts/large_tool_results/`) into `~/.ollama-agent/artifacts/` rather than polluting the project working directory or attempting writes to the host root `/`.
+* **Short-Term Memory & Artifact Offloading (`artifacts_root="/agent/artifacts"`)**: `CompositeBackend` configures `artifacts_root="/agent/artifacts"`, routing `SummarizationMiddleware` offloaded conversation history (`/agent/artifacts/conversation_history/`), `FilesystemMiddleware` oversized tool outputs (`/agent/artifacts/large_tool_results/`), and `rag_search` oversized retrieval batches (`/agent/artifacts/rag/`, disabled in `--stealth` mode) into `~/.ollama-agent/artifacts/` rather than polluting the project working directory or attempting writes to the host root `/`.
 * **Live Visual Gauge**: The REPL header features a real-time visual meter displaying current context consumption against your model's ceiling.
 
 ---
@@ -175,13 +175,36 @@ flowchart TD
 
 * **`LiveMemoryMiddleware`**: Reloads `MEMORY.md` and `AGENTS.md` from disk at the start of every turn (`before_agent` / `abefore_agent`) across both the main agent and all subagents (`general-purpose` and custom subagents). This prevents stale memory in checkpointed SQLite threads while keeping the system prompt prefix stable within a turn for KV cache efficiency.
 * **Declarative `FilesystemPermission` (Read-Only vs. Read-Write)**: `CompositeBackend` mounts virtual routes (`/agent/`, `/system_skills/`, `/skills/`, `/tasks/`, and `/project/` when `AGENTS.md` resides in an ancestor directory) alongside a declarative `FilesystemPermission(operations=["write"], mode="deny")` rule. This protects `/system_skills/**`, `/agent/AGENTS.md`, and `/project/**` against write operations (`write_file`, `edit_file`, `delete`), while keeping `/agent/MEMORY.md`, `/skills/**`, and `/tasks/**` writable.
-* **Artifact Offloading Route (`artifacts_root="/agent/artifacts"`)**: Offloaded conversation history (`/agent/artifacts/conversation_history/`) from `SummarizationMiddleware` and oversized tool outputs (`/agent/artifacts/large_tool_results/`) from `FilesystemMiddleware` are transparently routed through `/agent/` to `~/.ollama-agent/artifacts/`.
+* **Artifact Offloading Route (`artifacts_root="/agent/artifacts"`)**: Offloaded conversation history (`/agent/artifacts/conversation_history/`) from `SummarizationMiddleware`, oversized tool outputs (`/agent/artifacts/large_tool_results/`) from `FilesystemMiddleware`, and oversized `rag_search` batches (`/agent/artifacts/rag/`) from `agent/rag_tools.py` are transparently routed through `/agent/` to `~/.ollama-agent/artifacts/` (while `--stealth` switches RAG offloading to zero-disk inline truncation).
 
 Learn more about managing agent memory in the [Memory Guide](memory.md).
 
 ---
 
-### 6. Streaming UI, Reasoning Traces & Prompt Queue
+### 6. Local RAG Engine v2 (`ollama_agent/rag/`, `agent/rag_tools.py`, `RAGMiddleware`)
+
+The local RAG subsystem is decomposed into focused modules separating document ingestion, embedding resolution, pure retrieval logic, Qdrant storage orchestration, and runtime tool middleware:
+
+| Module | Primary Responsibility |
+| :--- | :--- |
+| **`rag/errors.py`** | `RAGError` domain exception surfaced cleanly across CLI, REPL, and `rag_search`. |
+| **`rag/embeddings.py`** | Built-in asymmetric query/document prefix presets (`embeddinggemma`, `nomic-embed`, `mxbai-embed`, `snowflake-arctic-embed`, `e5`, `qwen3-embedding`), custom prefix formatting, and `/api/show` dimension detection with Matryoshka (MRL) truncation support. |
+| **`rag/documents.py`** | Supported extension/filename whitelists, deterministic directory walking (`EXCLUDED_RAG_DIRS`, symlink exclusion, `MAX_INDEXED_FILES = 2000`), SHA-256 hashing, `utf-8-sig` decoding, and pure-Python `pypdf` page-preserving PDF extraction (`MAX_PDF_PAGES = 1000`, `MAX_RAG_FILE_SIZE = 10 MB`). |
+| **`rag/splitter.py`** | Structure-aware splitting for Python (including indented `def`/`async def`), JSX/TSX (`JSFrameworkTextSplitter`), multi-language code, fence-aware Markdown with heading breadcrumbs, JSON (`convert_lists=True`), header-repeating CSV, script/style-stripped HTML with headings, and page-preserving PDF. |
+| **`rag/retrieval.py`** | Pure Qdrant payload/filter/query/selection helpers: `TEXT_INDEX_SCHEMA` (BM25 `scoring=True`), deterministic UUID5 point IDs, `source_prefixes` path-prefix pushdown, MMR `NearestQuery`, per-source diversity capping, and overlap-deduplicated neighbor merging. |
+| **`rag/manager.py`** | `RAGManager`: local Qdrant lifecycle, schema v2 metadata & in-place v1 BM25 upgrade on load, dimension/model mismatch checks, incremental `file_hash` + `index_sig` indexing with 100-chunk multi-file batching and safe `--prune`, hybrid RRF (`k=60`) / dense / lexical queries, and single-call batch neighbor retrieval. |
+| **`rag/commands.py`** | Shared CLI and REPL command handlers (`list`, `create`, `delete`, `load`, `unload`, `status`, `add`, `files`, `remove`). |
+| **`rag/session.py`** | Process-level active `RAGManager` state and the `open_rag_session` async context manager. |
+| **`agent/rag_tools.py`** | XML `<retrieved_chunks>` formatting with indirect prompt-injection boundary escaping, adaptive `num_ctx` character budgeting (~25% of `num_ctx`, floored at 4,000 chars), atomic offloading to `/agent/artifacts/rag/{batch_id}.md`, and stealth-mode inline truncation. |
+| **`agent/middleware.py` (`RAGMiddleware`)** | Dynamic per-model-call middleware gating `rag_search`, syncing active `num_ctx`, and injecting the cached `# ACTIVE RAG KNOWLEDGE BASE` manifest plus customizable `# RAG POLICY` without rebuilding the agent graph or restarting MCP servers on `/rag load`/`unload`/`delete`. |
+
+* **Subagent Integration**: `RAGMiddleware` and `rag_search` are attached automatically to the main agent and the built-in `general-purpose` subagent (enabling context quarantine for the bundled `rag-research` skill), while custom subagents opt in explicitly via `use_rag: true` in `settings.yaml`.
+
+Learn more in the [Local RAG Engine Guide](rag.md).
+
+---
+
+### 7. Streaming UI, Reasoning Traces & Prompt Queue
 
 The terminal user interface is engineered for real-time responsiveness and high-throughput streaming:
 
@@ -207,7 +230,8 @@ Ollama Agent is engineered with security and operational safety at its core:
 | **Filesystem Sandboxing & Permissions** | Path validation restricts workspace operations to the current working directory, while declarative `FilesystemPermission` rules deny writes on `/system_skills/**`, `/agent/AGENTS.md`, and `/project/**` and optionally interrupt reads/writes on mounted virtual routes. | Prevents unauthorized traversal (`../../`) outside the project root, blocks writes to read-only skills and instruction files, and supports targeted HITL approval prompts on mounted agent routes. |
 | **Tool Execution Timeouts** | All shell invocations and tool calls execute under strict configurable timeouts. | Runaway scripts, infinite loops, or hung network requests are automatically killed. |
 | **Subprocess Stderr Isolation** | Background tool processes (e.g., MCP server stderr) redirect to `~/.ollama-agent/mcp.log`. | Stderr noise and crash dumps never corrupt your active terminal workspace. |
-| **Stealth Mode** | Volatile in-memory checkpointer bypasses SQLite writes. | Run sensitive queries without leaving traces in local session databases. |
+| **RAG Indirect Prompt-Injection Boundary** | `rag_search` frames passages in `<retrieved_chunks>` XML with attribute and tag escaping (`agent/rag_tools.py`), paired with `# RAG POLICY` untrusted-data rules injected by `RAGMiddleware`. | Prevents malicious instructions or fake `<chunk>` tags inside indexed documents/PDFs from hijacking agent behavior. |
+| **Stealth Mode** | Volatile in-memory checkpointer bypasses SQLite writes, and `rag_search` truncates oversized results inline instead of offloading to `/agent/artifacts/rag/`. | Run sensitive queries with zero conversation logs or RAG artifacts written to disk. |
 
 ---
 
@@ -218,15 +242,16 @@ Ollama Agent is engineered with security and operational safety at its core:
 | **User Interface** | Terminal workspace (REPL) & one-shot execution (CLI). | `ollama-agent [flags]`, keyboard shortcuts, slash commands. |
 | **Runtime & Graph** | Stateful turn execution, prompt queue, and lifecycle reload. | `/reload`, `/clear`, `/session new`, `/queue`. |
 | **Control & Safety** | Docked HITL approval panel, declarative `hitl` policies, `ask_user`, context tracking, 85% compaction. | `settings.yaml` (`hitl.*`), `subagents[].interrupt_on`, `/yolo [on\|off]`, `/context set <size>`. |
-| **Memory & Knowledge** | Multi-tier rules (`AGENTS.md`, `MEMORY.md`), `LiveMemoryMiddleware`, episodic search, local RAG. | Natural-language consolidation via `memory-consolidator` skill, `/session search`, `/rag load <name>`. |
-| **Tool Ecosystem** | Shell execution, file editing, and external MCP servers. | `~/.ollama-agent/mcp.json`, `/mcp reload`, `/skill list`. |
-| **LLM Backend** | Native Ollama inference, context auto-detection, API-driven reasoning controls. | `/model set <name>`, `/effort [<level>]`, `/params set <k> <v>`. |
-| **Storage Layer** | SQLite session persistence (`history.db`) and Qdrant vector storage. | `~/.ollama-agent/history.db`, `~/.ollama-agent/rag/`. |
+| **Memory & Knowledge** | Multi-tier rules (`AGENTS.md`, `MEMORY.md`), `LiveMemoryMiddleware`, episodic search, `RAGMiddleware` + hybrid local RAG (BM25 + dense RRF), `rag-research` skill. | Natural-language consolidation via `memory-consolidator`, `/session search`, `/rag load <name>` (zero reload). |
+| **Tool Ecosystem** | Shell execution, file editing, `rag_search` (`rag_tools.py`), and external MCP servers. | `~/.ollama-agent/mcp.json`, `/mcp reload`, `/skill list`, `subagents[].use_rag`. |
+| **LLM Backend** | Native Ollama inference, context & embedding-dim auto-detection, API-driven reasoning controls. | `/model set <name>`, `/effort [<level>]`, `/params set <k> <v>`. |
+| **Storage Layer** | SQLite session persistence (`history.db`), embedded Qdrant v2 collections (`rag/`), and offloaded artifacts (`artifacts/`). | `~/.ollama-agent/history.db`, `~/.ollama-agent/rag/`, `~/.ollama-agent/artifacts/`. |
 
 ---
 
 ## Next Steps
 
+* **Local RAG Engine**: Explore hybrid BM25 + dense retrieval, PDF/code chunking, and dynamic middleware in the [Local RAG Engine Guide](rag.md).
 * **Interactive REPL & CLI**: Master terminal controls and commands in the [CLI & REPL Guide](cli_repl.md).
 * **System Configuration**: Fine-tune models, context sizes, and tool timeouts in the [Configuration Guide](configuration.md).
 * **Extend with MCP**: Connect external developer tools and data sources in the [Model Context Protocol Guide](mcp.md).

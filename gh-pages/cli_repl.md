@@ -198,7 +198,7 @@ sequenceDiagram
     Agent->>REPL: Begin streaming Response B
 ```
 
-* **Immediate Commands**: Fast inspection commands (such as `/model list`, `/effort`, `/context`, `/params list`, `/session list`, `/queue`, and `/yolo`) execute immediately in the viewport without waiting for active generation to finish.
+* **Immediate Commands**: Fast inspection commands (such as `/model list`, `/effort`, `/context`, `/params list`, `/session list`, `/rag status`, `/rag list`, `/rag files`, `/queue`, and `/yolo`) execute immediately in the viewport without waiting for active generation to finish.
 * **Queued Prompts**: Normal chat prompts, state-reloading commands (`/model set`, `/context set`, `/stealth`), and task executions are placed in the FIFO queue so they run cleanly after active generation or approval finishes.
 * **Queue Panel**: When items are waiting, a persistent queue card appears above the input box showing pending prompt positions and snippets.
 * **Queue Management**:
@@ -274,6 +274,7 @@ When you need confidential interactions without saving chat logs or state checkp
 * **In REPL**: Toggle dynamically with `/stealth`, `/stealth on`, or `/stealth off`.
 * **Visual Cue**: The header displays a purple `STEALTH: ON` badge, and the prompt chevron turns **purple**.
 * *(If both YOLO and Stealth are enabled, the prompt chevron turns **amber / warm gold**).*
+* **Zero Disk Offloading for RAG**: While stealth mode is active, oversized `rag_search` responses are truncated inline to fit the context budget instead of being written to `~/.ollama-agent/artifacts/rag/`.
 
 ---
 
@@ -338,14 +339,18 @@ Slash commands provide complete control over model parameters, persistent sessio
 
 | Command | Subcommands / Syntax | Description |
 | :--- | :--- | :--- |
-| `/rag status` | `/rag status` | Show active RAG database name, indexed chunks, and embedding configuration. |
-| `/rag list` | `/rag list` | List all local vector databases. See [Local RAG Engine](rag.md). |
-| `/rag search` | `/rag search <query>` | Query the active knowledge base directly to inspect retrieved context chunks. |
-| `/rag create` | `/rag create <name>` | Create a new vector database collection. |
-| `/rag load` | `/rag load <name>` | Load a vector database into the active session. |
-| `/rag unload` | `/rag unload` | Unload the current database from the active session. |
-| `/rag add` | `/rag add <path> [--dir]` | Index a file or directory tree into the active RAG collection. |
-| `/rag delete` | `/rag delete <name>` | Delete a RAG vector database collection. |
+| `/rag status` | `/rag status` *(or `/rag`)* | Show the active RAG database name and any embedder model mismatch warning. |
+| `/rag list` | `/rag list` | List all local vector databases (showing chunk count for the active DB). See [Local RAG Engine](rag.md). |
+| `/rag create` | `/rag create <name>` | Create a new schema v2 Qdrant database collection. |
+| `/rag load` | `/rag load <name>` | Load a vector database into the active session dynamically (zero graph reload). |
+| `/rag unload` | `/rag unload` | Unload the current database and hide `rag_search` dynamically (zero graph reload). |
+| `/rag add` | `/rag add <path> [--dir [--prune]]` | Incrementally index a file or directory tree; `--prune` removes indexed files deleted under the directory. |
+| `/rag files` | `/rag files` | List all indexed source files and chunk counts in the active RAG database. |
+| `/rag remove` | `/rag remove <path>` | Remove all indexed chunks for a specific source file from the active RAG database. |
+| `/rag delete` | `/rag delete <name>` | Unload if active and permanently delete a RAG database (zero graph reload). |
+
+!!! tip "Zero-Reload RAG Switching"
+    `/rag load`, `/rag unload`, and `/rag delete` take effect immediately on the next model call via `RAGMiddleware`—switching knowledge bases never rebuilds the agent graph or restarts active MCP servers.
 
 ### Prompt Queue & Operational Toggles
 
@@ -358,7 +363,7 @@ Slash commands provide complete control over model parameters, persistent sessio
 | `/stealth` | `/stealth [on \| off]` | Toggle or set Stealth mode (runs in-memory without saving SQLite logs). |
 | `/mcp list` | `/mcp list` | Check connection status of configured MCP tool servers. See [MCP Guide](mcp.md). |
 | `/mcp reload` | `/mcp reload` | Reconnect MCP servers and rebuild tool definitions mid-session. |
-| `/agents list` | `/agents list` | List configured specialized subagents and their capabilities. See [Subagents](subagents.md). |
+| `/agents list` | `/agents list` | List configured specialized subagents with their model, context window, `RAG` opt-in column (`yes`/`-`), and MCP servers. See [Subagents](subagents.md). |
 
 ---
 
@@ -455,15 +460,22 @@ ollama-agent rag list
 # Create a new RAG database collection
 ollama-agent rag create project-docs
 
-# Ingest a single file or an entire directory
-ollama-agent rag add project-docs ./docs/architecture.md
+# Ingest a single file, an entire directory, or sync deletions with --prune
+ollama-agent rag add project-docs ./docs/architecture.pdf
 ollama-agent rag add project-docs ./src --dir
+ollama-agent rag add project-docs ./src --dir --prune
+
+# Inspect indexed source files and chunk counts
+ollama-agent rag files project-docs
+
+# Remove a single indexed file from the collection
+ollama-agent rag remove project-docs ./docs/architecture.pdf
 
 # Delete a collection
 ollama-agent rag delete project-docs
 ```
 
-For chunking strategies and embedding models, see [Local RAG Engine](rag.md).
+For hybrid retrieval, structure-aware chunking, and embedding configuration, see [Local RAG Engine](rag.md).
 
 ### `skill`: Procedural Skills
 
