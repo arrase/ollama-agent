@@ -173,11 +173,11 @@ Reference local files or folders directly in your prompts with autocompletion:
 ### 🧩 Tasks, Skills & Local RAG
 - **Saved Tasks**: Reusable YAML prompt templates with Jinja2 expressions (`~/.ollama-agent/tasks/`), input type validation, and CLI execution (`ollama-agent task run <id>`).
 - **Agent Skills**: Modular procedural workflows adhering to the open [Agent Skills specification](https://agentskills.io/specification).
-- **Local RAG Engine**: Embed and index documents into local Qdrant collections using Ollama embeddings (`ollama pull embeddinggemma-2:740m`), retrieved automatically via the `rag_search` tool.
+- **Local RAG Engine**: Hybrid local search (dense cosine + BM25 RRF) in embedded Qdrant with Ollama embeddings (`ollama pull embeddinggemma-2:740m`, asymmetric model prefixes, auto-detected dimensions & Matryoshka truncation), native PDF ingestion and structure-aware chunking (code, Markdown, JSON, CSV, HTML), SHA-256 incremental indexing (`--prune`), zero-reload live switching (`RAGMiddleware`), prompt-injection-hardened `rag_search` with adaptive context offloading, and the built-in `rag-research` skill.
 
 ### 🔌 Model Context Protocol (MCP) & Subagents
 - **MCP Extensibility**: Connect external tools over `stdio`, `http`, and `sse` transports declared in `~/.ollama-agent/mcp.json`.
-- **Specialized Subagents**: Configure isolated subagents in `settings.yaml` with their own model, system prompt, context window, and dedicated MCP tool servers, with real-time subagent tool streaming.
+- **Specialized Subagents**: Configure isolated subagents in `settings.yaml` with their own model, system prompt, context window, opt-in RAG access (`use_rag: true`), and dedicated MCP tool servers, with real-time subagent tool streaming.
 
 ---
 
@@ -195,7 +195,7 @@ Reference local files or folders directly in your prompts with autocompletion:
 | `/session` | `/session [list \| resume <id> \| new]` | Manage chat threads, resume past conversations, or start fresh. |
 | `/task` | `/task [list \| run <id> \| create]` | List, run with variables (`key=val`), or create saved YAML tasks. |
 | `/skill` | `/skill [list \| show <name> \| create]` | Inspect, create, or manage modular Agent Skills. |
-| `/rag` | `/rag [status \| list \| load <db>]` | Inspect status, list vector databases, or attach knowledge bases. |
+| `/rag` | `/rag [status \| list \| load <db> \| add <path> [--dir [--prune]] \| files \| remove <path>]` | Manage local RAG databases, incremental indexing, and live zero-reload switching. |
 | `/agents` | `/agents [list]` | List specialized subagents and their assigned models/tools. |
 | `/mcp` | `/mcp [list \| reload]` | Check MCP server connection health or reload tool definitions live. |
 | `/yolo` | `/yolo [on \| off]` | Toggle confirmation bypass for autonomous execution. |
@@ -226,7 +226,7 @@ For complete architecture diagrams, configuration manuals, and development guide
 - 🔌 **[Model Context Protocol (MCP)](https://arrase.github.io/ollama-agent/mcp/)** — External tool servers, stdio/SSE transports, and live reloading.
 - 🤖 **[Specialized Subagents](https://arrase.github.io/ollama-agent/subagents/)** — Isolated subagent graphs, dedicated models, and exclusive MCP tools.
 - 🧠 **[Memory & Guidelines](https://arrase.github.io/ollama-agent/memory/)** — `AGENTS.md` project rules, `MEMORY.md` user preferences, SQLite sessions, and episodic memory.
-- 📚 **[Local RAG Guide](https://arrase.github.io/ollama-agent/rag/)** — Qdrant vector store management, Ollama embeddings, chunking, and semantic search.
+- 📚 **[Local RAG Guide](https://arrase.github.io/ollama-agent/rag/)** — Hybrid BM25 + dense Qdrant search, PDF & structure-aware chunking, incremental indexing, and dynamic RAG middleware.
 - ⚙️ **[Configuration Reference](https://arrase.github.io/ollama-agent/configuration/)** — Complete `settings.yaml` schema, parameter precedence, context resolution, and LangSmith.
 - 🏗️ **[System Architecture](https://arrase.github.io/ollama-agent/architecture/)** — DeepAgents orchestration, SQLite checkpoints, streaming parsers, and compaction engine.
 - 🛠️ **[Developer Guide](https://arrase.github.io/ollama-agent/developer_guide/)** — Contributing guidelines, local environment setup, and test suite execution.
