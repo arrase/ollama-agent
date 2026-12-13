@@ -24,9 +24,9 @@ from ollama_agent.rag.manager import (
     SUPPORTED_RAG_FILENAMES,
     RAGError,
     RAGManager,
-    _generate_point_id,
     _validate_name,
 )
+from ollama_agent.rag.retrieval import generate_point_id
 from ollama_agent.settings import RAGSettings
 
 
@@ -98,9 +98,9 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
             _validate_name("invalid name with spaces")
 
     def test_generate_point_id_deterministic(self) -> None:
-        id1 = _generate_point_id("/path/to/file.py", 0)
-        id2 = _generate_point_id("/path/to/file.py", 0)
-        id3 = _generate_point_id("/path/to/file.py", 1)
+        id1 = generate_point_id("/path/to/file.py", 0)
+        id2 = generate_point_id("/path/to/file.py", 0)
+        id3 = generate_point_id("/path/to/file.py", 1)
 
         assert id1 == id2
         assert id1 != id3
@@ -741,7 +741,7 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
                 collection_name=RAGManager.COLLECTION_NAME,
                 points=[
                     PointStruct(
-                        id=_generate_point_id("/legacy/doc.txt", 0),
+                        id=generate_point_id("/legacy/doc.txt", 0),
                         vector=[1.0, 0.0, 0.0, 0.0],
                         payload={
                             "content": "legacy_v1_unique_identifier stored before upgrade",
@@ -1454,12 +1454,12 @@ class TestRAGManager(unittest.IsolatedAsyncioTestCase):
                 collection_name=RAGManager.COLLECTION_NAME,
                 points=[
                     PointStruct(
-                        id=_generate_point_id("/repo/src/a.py", 0),
+                        id=generate_point_id("/repo/src/a.py", 0),
                         vector=[1.0, 0.0, 0.0, 0.0],
                         payload={"content": "legacy_token a", "filename": "a.py", "source": "/repo/src/a.py"},
                     ),
                     PointStruct(
-                        id=_generate_point_id("/repo/src2/b.py", 0),
+                        id=generate_point_id("/repo/src2/b.py", 0),
                         vector=[1.0, 0.0, 0.0, 0.0],
                         payload={"content": "legacy_token b", "filename": "b.py", "source": "/repo/src2/b.py"},
                     ),

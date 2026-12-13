@@ -18,6 +18,8 @@ from ..settings import Settings
 from ..streaming import run_non_interactive
 from .commands.dispatch import DOMAIN_ERRORS, dispatch_cli_subcommand
 
+_RAG_DATABASE_HELP = "Name of the RAG database"
+
 
 def _positive_seconds(value: str) -> int:
     """argparse type for a strictly positive number of seconds."""
@@ -204,7 +206,7 @@ def _add_rag_subcommands(subparsers: argparse._SubParsersAction[argparse.Argumen
     rag_delete.add_argument("name", type=str, help=_("Name or prefix of the database to delete"))
 
     rag_add = rag_sub.add_parser("add", help=_("Add file(s) to a RAG database"))
-    rag_add.add_argument("database", type=str, help=_("Name of the RAG database"))
+    rag_add.add_argument("database", type=str, help=_(_RAG_DATABASE_HELP))
     rag_add.add_argument("path", type=str, help=_("File or directory path to add"))
     rag_add.add_argument(
         "--dir",
@@ -218,10 +220,10 @@ def _add_rag_subcommands(subparsers: argparse._SubParsersAction[argparse.Argumen
     )
 
     rag_files = rag_sub.add_parser("files", help=_("List indexed files in a RAG database"))
-    rag_files.add_argument("database", type=str, help=_("Name of the RAG database"))
+    rag_files.add_argument("database", type=str, help=_(_RAG_DATABASE_HELP))
 
     rag_remove = rag_sub.add_parser("remove", help=_("Remove an indexed file from a RAG database"))
-    rag_remove.add_argument("database", type=str, help=_("Name of the RAG database"))
+    rag_remove.add_argument("database", type=str, help=_(_RAG_DATABASE_HELP))
     rag_remove.add_argument("path", type=str, help=_("Indexed file path to remove"))
 
 

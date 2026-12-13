@@ -33,7 +33,8 @@ class REPLProtocol(Protocol):
     def active_rag_database(self) -> str | None: ...
 
     @property
-    def active_rag_warning(self) -> str | None: ...
+    def active_rag_warning(self) -> str | None:
+        """Return the active RAG embedding model mismatch warning, if any."""
 
     def list_rag_database_names(self) -> list[str]: ...
 

@@ -14,6 +14,7 @@ from ..core.models import (
 from ..i18n import _
 from .errors import RAGError
 
+_TEXT_PLACEHOLDER = "{text}"
 _DOCUMENT_PLACEHOLDER_RE = re.compile(r"\{(?:title|text)\}")
 
 
@@ -35,8 +36,8 @@ class ResolvedEmbeddingSpec:
 
 
 _DEFAULT_PREFIXES = EmbeddingPrefixes(
-    query_template="{text}",
-    document_template="{text}",
+    query_template=_TEXT_PLACEHOLDER,
+    document_template=_TEXT_PLACEHOLDER,
 )
 _EMBEDDINGGEMMA_PREFIXES = EmbeddingPrefixes(
     query_template="task: search result | query: {text}",
@@ -48,7 +49,7 @@ _NOMIC_PREFIXES = EmbeddingPrefixes(
 )
 _RETRIEVAL_INSTRUCTION_PREFIXES = EmbeddingPrefixes(
     query_template="Represent this sentence for searching relevant passages: {text}",
-    document_template="{text}",
+    document_template=_TEXT_PLACEHOLDER,
 )
 _E5_PREFIXES = EmbeddingPrefixes(
     query_template="query: {text}",
@@ -58,7 +59,7 @@ _QWEN3_PREFIXES = EmbeddingPrefixes(
     query_template=(
         "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: {text}"
     ),
-    document_template="{text}",
+    document_template=_TEXT_PLACEHOLDER,
 )
 
 _PREFIX_PRESETS: tuple[tuple[tuple[str, ...], EmbeddingPrefixes], ...] = (
@@ -89,7 +90,7 @@ def _preset_for_model(model: str) -> EmbeddingPrefixes:
 def _override_template(override: str, fallback: str) -> str:
     if not override:
         return fallback
-    return override if "{text}" in override else f"{override}{{text}}"
+    return override if _TEXT_PLACEHOLDER in override else f"{override}{_TEXT_PLACEHOLDER}"
 
 
 def resolve_embedding_prefixes(
@@ -108,12 +109,12 @@ def resolve_embedding_prefixes(
 
 def format_query_text(query: str, prefixes: EmbeddingPrefixes) -> str:
     """Format a query string using the configured query template without brace interpolation errors."""
-    return prefixes.query_template.replace("{text}", query)
+    return prefixes.query_template.replace(_TEXT_PLACEHOLDER, query)
 
 
 def format_document_text(content: str, title: str, prefixes: EmbeddingPrefixes) -> str:
     """Format a document chunk using the configured document template without brace interpolation errors."""
-    values = {"{title}": title, "{text}": content}
+    values = {"{title}": title, _TEXT_PLACEHOLDER: content}
     return _DOCUMENT_PLACEHOLDER_RE.sub(lambda match: values[match.group(0)], prefixes.document_template)
 
 

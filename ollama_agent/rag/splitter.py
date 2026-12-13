@@ -50,9 +50,9 @@ _CODE_LANGUAGE_BY_EXT: dict[str, Language] = {
 }
 
 _MD_LINE_RE = re.compile(r"[^\n]*\n|[^\n]+")
-_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(?:(`{3,})[^`]*|(~{3,}).*)$")
-_FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
-_MD_HEADING_RE = re.compile(r"^[ ]{0,3}(#{1,4})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(?:(`{3,})[^`]*$|(~{3,}))")
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+_MD_HEADING_RE = re.compile(r"^ {0,3}(#{1,4})[ \t]+")
 _MARKDOWN_SUBSPLIT_SEPARATORS: tuple[str, ...] = ("\n```\n", "\n~~~\n", "\n\n", "\n", " ", "")
 
 _HTML_SKIP_TAGS: frozenset[str] = frozenset({"script", "style", "noscript"})
@@ -155,19 +155,24 @@ def _split_with_splitter(
     splitter: RecursiveCharacterTextSplitter,
     *,
     base_offset: int = 0,
-    base_line: int = 1,
+    base_line: int | None = 1,
     section: str | None = None,
+    page: int | None = None,
 ) -> list[_RawChunk]:
     """Split *text* with *splitter* and attach accurate line spans."""
-    offsets = _newline_offsets(text)
+    offsets = _newline_offsets(text) if base_line is not None else []
     raw_chunks: list[_RawChunk] = []
     for item in splitter.create_documents([text]):
         content = item.page_content
         if not content.strip():
             continue
         local_start = int(item.metadata["start_index"])
-        global_start = base_offset + local_start if local_start >= 0 else -1
-        start_line, end_line = _line_span(offsets, local_start, len(content), base_line=base_line)
+        global_start = base_offset + local_start if base_offset >= 0 and local_start >= 0 else -1
+        start_line, end_line = (
+            _line_span(offsets, local_start, len(content), base_line=base_line)
+            if base_line is not None
+            else (None, None)
+        )
         raw_chunks.append(
             _RawChunk(
                 content=content,
@@ -175,6 +180,7 @@ def _split_with_splitter(
                 start_line=start_line,
                 end_line=end_line,
                 section=section,
+                page=page,
             )
         )
     return raw_chunks
@@ -199,24 +205,13 @@ def _enforce_chunk_limit(
     for raw in raw_chunks:
         if len(raw.content) <= chunk_size:
             bounded.append(raw)
-            continue
-        offsets = _newline_offsets(raw.content) if raw.start_line is not None else None
-        for item in splitter.create_documents([raw.content]):
-            content = item.page_content
-            if not content.strip():
-                continue
-            local_start = int(item.metadata["start_index"])
-            global_start = raw.start_index + local_start if (raw.start_index >= 0 and local_start >= 0) else -1
-            if offsets is not None and raw.start_line is not None:
-                start_line, end_line = _line_span(offsets, local_start, len(content), base_line=raw.start_line)
-            else:
-                start_line, end_line = None, None
-            bounded.append(
-                _RawChunk(
-                    content=content,
-                    start_index=global_start,
-                    start_line=start_line,
-                    end_line=end_line,
+        else:
+            bounded.extend(
+                _split_with_splitter(
+                    raw.content,
+                    splitter,
+                    base_offset=raw.start_index,
+                    base_line=raw.start_line,
                     section=raw.section,
                     page=raw.page,
                 )
@@ -316,10 +311,31 @@ def _update_fence_state(raw_line: str, fence: tuple[str, int] | None) -> tuple[s
 
 def _match_md_heading(raw_line: str) -> tuple[int, str] | None:
     """Parse an ATX Markdown heading (`#` to `####`) from *raw_line*."""
-    match = _MD_HEADING_RE.match(raw_line.rstrip("\r\n"))
+    line = raw_line.rstrip("\r\n")
+    match = _MD_HEADING_RE.match(line)
     if match is None:
         return None
-    return (len(match.group(1)), match.group(2))
+    title = line[match.end() :].rstrip(" \t")
+    stripped = title.rstrip("#")
+    if stripped != title and (not stripped or stripped[-1] in " \t"):
+        title = stripped.rstrip(" \t")
+    return (len(match.group(1)), title) if title else None
+
+
+def _heading_outside_fence(
+    raw_line: str,
+    fence: tuple[str, int] | None,
+) -> tuple[tuple[str, int] | None, tuple[int, str] | None]:
+    """Advance fence state for *raw_line* and return `(next_fence, heading)`."""
+    next_fence = _update_fence_state(raw_line, fence)
+    if fence is not None or next_fence is not None:
+        return (next_fence, None)
+    return (None, _match_md_heading(raw_line))
+
+
+def _should_flush_section(heading_stack: list[tuple[int, str]], level: int, *, has_body: bool) -> bool:
+    """Return whether a new heading at *level* must flush the current buffered section."""
+    return has_body or (bool(heading_stack) and level <= heading_stack[-1][0])
 
 
 def _update_heading_stack(stack: list[tuple[int, str]], level: int, title: str) -> None:
@@ -355,35 +371,30 @@ def _split_markdown_sections(text: str) -> list[_MarkdownSection]:
     has_body = False
     base_offset = 0
     base_line = 1
-    offset = 0
 
     for line_no, match in enumerate(_MD_LINE_RE.finditer(text), start=1):
         raw_line = match.group(0)
-        in_fence = fence is not None
-        fence = _update_fence_state(raw_line, fence)
-        heading = None if (in_fence or fence is not None) else _match_md_heading(raw_line)
+        fence, heading = _heading_outside_fence(raw_line, fence)
 
-        if heading is not None:
-            level, title = heading
-            if has_body or (heading_stack and level <= heading_stack[-1][0]):
-                _flush_markdown_section(sections, buf, base_offset, base_line, heading_stack)
-                buf = []
-                has_body = False
-            if not buf or (not has_body and not heading_stack):
-                buf = []
-                base_offset = offset
-                base_line = line_no
-            _update_heading_stack(heading_stack, level, title)
-            buf.append(raw_line)
-        else:
+        if heading is None:
             if not buf:
-                base_offset = offset
+                base_offset = match.start()
                 base_line = line_no
             buf.append(raw_line)
-            if raw_line.strip():
-                has_body = True
+            has_body = has_body or bool(raw_line.strip())
+            continue
 
-        offset += len(raw_line)
+        level, title = heading
+        if _should_flush_section(heading_stack, level, has_body=has_body):
+            _flush_markdown_section(sections, buf, base_offset, base_line, heading_stack)
+            buf = []
+            has_body = False
+        if not buf or not heading_stack:
+            buf = []
+            base_offset = match.start()
+            base_line = line_no
+        _update_heading_stack(heading_stack, level, title)
+        buf.append(raw_line)
 
     _flush_markdown_section(sections, buf, base_offset, base_line, heading_stack)
     return sections

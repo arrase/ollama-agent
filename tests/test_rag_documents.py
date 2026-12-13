@@ -575,6 +575,33 @@ class TestMarkdownSplitter:
         for chunk in chunks:
             assert md[chunk.start_index : chunk.start_index + len(chunk.content)] == chunk.content
 
+    def test_markdown_atx_closing_hashes_empty_headings_and_tilde_info_strings(self) -> None:
+        md = (
+            "   \n"
+            "# Overview ##   \n"
+            "Intro.\n"
+            "## C#\n"
+            "Body about C#.\n"
+            "##   \n"
+            "## ###\n"
+            "~~~foo~bar\n"
+            "# not a heading inside tilde fence\n"
+            "~~~\n"
+            "## Trailing ### \t\n"
+            "Final body.\n"
+        )
+        chunks = split_document(_make_doc(md, ".md"), chunk_size=300, chunk_overlap=0)
+        _assert_chunk_sequence(chunks)
+        assert [c.section for c in chunks] == [
+            "Overview",
+            "Overview > C#",
+            "Overview > Trailing",
+        ]
+        assert chunks[0].start_line == 2
+        assert "# not a heading inside tilde fence" in chunks[1].content
+        for chunk in chunks:
+            assert md[chunk.start_index : chunk.start_index + len(chunk.content)] == chunk.content
+
 
 class TestJSONSplitter:
     """Tests for structural JSON splitting and fallback behavior."""

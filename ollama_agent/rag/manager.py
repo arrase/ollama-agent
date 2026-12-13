@@ -63,7 +63,6 @@ from .retrieval import (
     collect_neighbor_ids,
     format_corpus_manifest,
     format_hit,
-    generate_point_id,
     is_int,
     merge_neighbors,
     neighbor_span,
@@ -79,14 +78,13 @@ logger = logging.getLogger(__name__)
 _EMBEDDING_BATCH_SIZE = 100
 _SCROLL_BATCH_SIZE = 256
 _SCHEMA_VERSION = 2
+_LOG_FAILED_INDEX = "Failed to index %s: %s"
 _TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
     httpx.ConnectError,
     httpx.TimeoutException,
     ConnectionError,
     TimeoutError,
 )
-
-_generate_point_id = generate_point_id
 
 
 def _validate_name(name: str) -> str:
@@ -675,7 +673,7 @@ class RAGManager:
         except RAGError as e:
             if self._client is not client:
                 raise
-            logger.warning("Failed to index %s: %s", doc.path, e)
+            logger.warning(_LOG_FAILED_INDEX, doc.path, e)
             results["failed"] += 1
             return
         results["added"] += 1
@@ -714,7 +712,7 @@ class RAGManager:
             except RAGError as e:
                 if self._client is not client:
                     raise
-                logger.warning("Failed to index %s: %s", doc.path, e)
+                logger.warning(_LOG_FAILED_INDEX, doc.path, e)
                 results["failed"] += 1
                 continue
             results["added"] += 1
@@ -744,7 +742,7 @@ class RAGManager:
                 chunk_overlap=self.settings.chunk_overlap,
             )
         except RAGError as e:
-            logger.warning("Failed to index %s: %s", file_path, e)
+            logger.warning(_LOG_FAILED_INDEX, file_path, e)
             results["failed"] += 1
             seen_sources.add(source)
             return None
