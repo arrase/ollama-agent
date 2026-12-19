@@ -101,6 +101,7 @@ class SingleFileReadOnlyBackend(BackendProtocol):
         glob: str | None = None,
         *,
         max_count: int | None = None,
+        ignore_case: bool = False,
     ) -> GrepResult:
         if path not in (None, "/", self._virtual_path):
             return GrepResult(matches=[])
@@ -111,7 +112,7 @@ class SingleFileReadOnlyBackend(BackendProtocol):
                 return GrepResult(error=str(exc))
             if not matcher(self._name):
                 return GrepResult(matches=[])
-        result = self._delegate.grep(pattern, path=self._delegate_path, max_count=max_count)
+        result = self._delegate.grep(pattern, path=self._delegate_path, max_count=max_count, ignore_case=ignore_case)
         if result.error or not result.matches:
             return result
         remapped = [GrepMatch(path=self._virtual_path, line=m["line"], text=m["text"]) for m in result.matches]
@@ -177,8 +178,16 @@ class _ExcludedSubdirBackend(FilesystemBackend):
         *,
         max_count: int | None = None,
         context_lines: int = 0,
+        ignore_case: bool = False,
     ) -> GrepResult:
-        res = super().grep(pattern, path, glob, max_count=max_count, context_lines=context_lines)
+        res = super().grep(
+            pattern,
+            path,
+            glob,
+            max_count=max_count,
+            context_lines=context_lines,
+            ignore_case=ignore_case,
+        )
         if res.matches is not None:
             res.matches = [m for m in res.matches if not self._is_excluded_vpath(m["path"])]
         return res
