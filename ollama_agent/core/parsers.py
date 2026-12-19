@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from langchain_core.messages import AIMessageChunk
+from langchain_core.messages import BaseMessage
 
 _SPECIAL_CHAR_RE = re.compile(r"[`<\n]")
 _CODE_SPECIAL_RE = re.compile(r"[`\n]")
@@ -182,7 +182,7 @@ class ThinkTagParser:
             return [{"type": f"{kind}_delta", "content": buf}]
         return []
 
-    def process_chunk(self, chunk: AIMessageChunk, *, hide_reasoning: bool) -> list[dict[str, Any]]:
+    def process_chunk(self, chunk: BaseMessage, *, hide_reasoning: bool) -> list[dict[str, Any]]:
         """Convert incoming chunk into delta events.
 
         A single chunk may carry *both* ``reasoning_content`` and ``content`` (Ollama

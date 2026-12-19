@@ -17,6 +17,7 @@ from deepagents import FilesystemPermission, create_deep_agent
 from deepagents.backends.protocol import BackendProtocol
 from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT
 from deepagents.middleware.summarization import create_summarization_tool_middleware
+from langchain.agents.middleware.types import AgentMiddleware
 from langchain_core.messages.utils import count_tokens_approximately
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -319,6 +320,12 @@ class AgentRuntime:
             interactive_tools = [ask_user] if ask_enabled else []
             tools: list[Any] = [*BUILTIN_TOOLS, *interactive_tools, rag_search, *mcp_tools]
             rag_mw = RAGMiddleware(default_top_k=self.settings.rag.default_top_k)
+            middleware: list[AgentMiddleware[Any, Any, Any]] = [
+                create_summarization_tool_middleware(model, bundle.backend),
+                stream_tool_events_mw,
+                bundle.memory_mw,
+                rag_mw,
+            ]
             graph = create_deep_agent(
                 model=model,
                 tools=tools,
@@ -328,12 +335,7 @@ class AgentRuntime:
                 skills=cast(Any, SKILL_ROOTS),
                 permissions=bundle.permissions,
                 checkpointer=checkpointer,
-                middleware=[
-                    create_summarization_tool_middleware(model, bundle.backend),
-                    stream_tool_events_mw,
-                    bundle.memory_mw,
-                    rag_mw,
-                ],
+                middleware=middleware,
                 name="ollama-agent",
                 interrupt_on=interrupt_on,
                 subagents=cast(Any, _assemble_subagents(subagents, bundle.memory_mw, rag_mw)),
