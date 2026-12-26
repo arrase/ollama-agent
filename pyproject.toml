@@ -42,7 +42,7 @@ test = [
 dev = [
     "ollama-agent[test]",
     "ruff==0.17.4",
-    "mypy>=2.4.1",
+    "mypy>=2.5.0",
 ]
 docs = ["mkdocs-material>=9.8.2"]
 
